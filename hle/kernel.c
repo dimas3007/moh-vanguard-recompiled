@@ -707,3 +707,69 @@ void hle_InitSys(EEContext *ctx) {
     (void)ctx;
     printf("[HLE] _InitSys (0x004A0208) bypassed (native PC kernel HLE active)\n");
 }
+
+/* setjmp/longjmp bridge (see tools/recomp.py SETJMP_FUNCS). Each recompiled `jal setjmp` site
+ * takes a host setjmp in its own C frame and registers it here under the guest
+ * jmp_buf address; hle_longjmp restores the guest registers as the libc longjmp at 0x00472AAC
+ * does, then jumps back to that host frame. */
+#define MAX_SETJMP 64
+static struct { uint32_t guest_buf; void *host_jb; void *fiber; } g_setjmp[MAX_SETJMP];
+static int g_setjmp_next = 0;
+
+void moh_setjmp_register(EEContext *ctx, uint32_t guest_buf, void *host_jb) {
+    (void)ctx;
+    void *fiber = GetCurrentFiber();
+    for (int i = 0; i < MAX_SETJMP; i++) {
+        if (g_setjmp[i].guest_buf == guest_buf && g_setjmp[i].fiber == fiber) {
+            g_setjmp[i].host_jb = host_jb;
+            return;
+        }
+    }
+    g_setjmp[g_setjmp_next].guest_buf = guest_buf;
+    g_setjmp[g_setjmp_next].host_jb = host_jb;
+    g_setjmp[g_setjmp_next].fiber = fiber;
+    g_setjmp_next = (g_setjmp_next + 1) % MAX_SETJMP;
+}
+
+void hle_longjmp(EEContext *ctx) {
+    uint32_t buf = ctx->r[4].u32[0];
+    int32_t val = ctx->r[5].s32[0];
+    void *jb = NULL;
+    void *fiber = GetCurrentFiber();
+    for (int i = 0; i < MAX_SETJMP; i++)
+        if (g_setjmp[i].guest_buf == buf && g_setjmp[i].fiber == fiber) { jb = g_setjmp[i].host_jb; break; }
+    static int logs = 0;
+    if (logs++ < 32) {
+        /* Lua 5.0.1 luaD_rawrunprotected keeps its lua_State* 0x200 bytes above the lua_longjmp
+         * (buf = &lj.b = lj + 16), so L = [buf + 0x1F0]. The error object is L->top[-1]
+         * (TObject = {int tt; Value v}, 8 bytes; tt 4 = string, chars at TString + 16). */
+        char msg[160] = "?";
+        uint32_t L = ee_rd32(ctx, buf + 0x1F0u);
+        if (L >= 0x00100000u && L < 0x02000000u) {
+            uint32_t top = ee_rd32(ctx, L + 8u);
+            if (top >= 0x00100008u && top < 0x02000000u && ee_rd32(ctx, top - 8u) == 4u) {
+                uint32_t ts = ee_rd32(ctx, top - 4u);
+                if (ts >= 0x00100000u && ts < 0x02000000u) {
+                    int n = 0;
+                    for (; n < (int)sizeof(msg) - 1; n++) {
+                        char c = (char)ee_rd8(ctx, ts + 16u + (uint32_t)n);
+                        if (!c) break;
+                        msg[n] = (c >= 32 && c < 127) ? c : '.';
+                    }
+                    msg[n] = 0;
+                }
+            }
+        }
+        printf("[KERNEL] longjmp(buf=0x%08X, val=%d) ra=0x%08X -> %s; Lua error: %s\n", buf, val,
+               ctx->r[31].u32[0], jb ? "host frame" : "NO SETJMP FRAME", msg);
+    }
+    /* Same layout as the guest setjmp at 0x00472A44: sq s0-s7 at 0x00..0x70, sq fp at 0x80,
+     * swc1 f20-f31 at 0x90..0xBC, sq sp at 0xC0, sq ra at 0xD0. */
+    for (int i = 0; i < 8; i++) ee_lq(ctx, 16 + i, buf + (uint32_t)i * 16u);
+    ee_lq(ctx, 30, buf + 0x80u);
+    for (int i = 0; i < 12; i++) ctx->f[20 + i].u = ee_rd32(ctx, buf + 0x90u + (uint32_t)i * 4u);
+    ee_lq(ctx, 29, buf + 0xC0u);
+    ee_lq(ctx, 31, buf + 0xD0u);
+    ctx->r[2].s64[0] = val ? val : 1;
+    if (jb) longjmp(*(jmp_buf *)jb, 1);
+}

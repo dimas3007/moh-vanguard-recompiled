@@ -31,7 +31,16 @@ HLE_OVERRIDES = {
     # FX bank unload: its load (0x00367470) is stubbed, so the bank object was never built
     # and freeing its child lists reads garbage counts (crash 0x27BDFFC0 entering a level).
     0x003672F8: "hle_snd_fx_unload_noop",
+    # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
+    # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
+    0x00472AAC: "hle_longjmp",
 }
+
+# libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
+# longjmp, so every `jal setjmp` site also takes a host setjmp in that C frame and
+# registers it for the guest jmp_buf address. Lua's luaD_rawrunprotected (0x004173F8) relies on
+# this: without it a Lua error "returns" from longjmp and luaD_throw calls a NULL panic handler.
+SETJMP_FUNCS = {0x00472A44}
 
 
 # Debug: MOH_RECOMP_TRACE="0x0036CD04,0x0036CD50" prints registers when those instructions run.
@@ -362,6 +371,7 @@ def recompile_function(fn_info, text, text_base, known_funcs):
             else:
                 pc += 4
 
+    ds_split = False
     lines = [f"void {name}(EEContext *ctx) {{", "    EEU128 *r = ctx->r;"]
     if has_indirect_jr:
         lines.append("    uint32_t _jt;")
@@ -390,10 +400,16 @@ def recompile_function(fn_info, text, text_base, known_funcs):
             pc += 4
             continue
 
-        # Read delay slot
+        # Read delay slot. It can lie past `end` when the analysis started the next partition at
+        # this delay slot (e.g. 0x00258C7C, the `addiu $sp,$sp,0x10` of a `jr $ra`): it still
+        # executes here, and the fallthrough continues after it (see ds_split below).
         if pc + 4 < end:
             dw = struct.unpack_from("<I", text, off + 4)[0]
             dstmt = translate_nonbranch(dw, pc + 4)
+        elif pc + 4 - text_base < len(text):
+            dw = struct.unpack_from("<I", text, off + 4)[0]
+            dstmt = translate_nonbranch(dw, pc + 4) + " /* delay slot in next partition */"
+            ds_split = True
         else:
             dstmt = "/* eof delay */"
 
@@ -427,7 +443,19 @@ def recompile_function(fn_info, text, text_base, known_funcs):
             tgt = br["target"]
             lines.append(f"    r[31].u64[0] = 0x{pc + 8:08X}u;")
             lines.append(f"    {dstmt}")
-            if tgt in known_funcs:
+            if tgt in SETJMP_FUNCS:
+                # Host setjmp from <setjmp.h> (mingw: SEH-unwinding longjmp). clang's
+                # __builtin_setjmp/__builtin_longjmp restores a wrong frame on win64: locals read
+                # after the resume are garbage (crash right after the first Lua error).
+                lines.append("    {")
+                lines.append("        jmp_buf _jb;")
+                lines.append("        if (setjmp(_jb) == 0) {")
+                lines.append("            moh_setjmp_register(ctx, r[4].u32[0], (void *)_jb);")
+                lines.append(f"            {known_funcs.get(tgt, 'fn_%08X' % tgt)}(ctx);")
+                lines.append("        }")
+                lines.append("        r = ctx->r; /* resumed by hle_longjmp: guest registers restored */")
+                lines.append("    }")
+            elif tgt in known_funcs:
                 lines.append(f"    {known_funcs[tgt]}(ctx);")
             else:
                 lines.append(f"    moh_dispatch(ctx, 0x{tgt:08X}u);")
@@ -450,9 +478,12 @@ def recompile_function(fn_info, text, text_base, known_funcs):
 
         pc += 8
 
-    # Fallthrough to next function if control reaches end without returning
-    if end in known_funcs:
-        lines.append(f"    {known_funcs[end]}(ctx);")
+    # Fallthrough to next function if control reaches end without returning. After a branch whose
+    # delay slot opened the next partition, continue past that delay slot (main() adds an entry
+    # at end + 4 for this).
+    cont = end + 4 if ds_split else end
+    if cont in known_funcs:
+        lines.append(f"    {known_funcs[cont]}(ctx);")
     lines.append("}")
     return "\n".join(lines)
 
@@ -469,13 +500,36 @@ def main():
     functions = analysis["functions"]
     known_funcs = {fn["addr"]: fn["name"] for fn in functions}
 
+    # A partition that ends with a branch whose delay slot is the first instruction of the next
+    # partition continues, after that branch, at next + 4. Make sure an entry exists there.
+    extra = []
+    for idx, fn in enumerate(functions[:-1]):
+        pc, end = fn["addr"], fn["end"]
+        split = False
+        while pc < end:
+            if classify_branch(struct.unpack_from("<I", text, pc - text_base)[0], pc):
+                split = pc + 4 >= end
+                pc += 8
+            else:
+                pc += 4
+        nxt = functions[idx + 1]
+        if split and nxt["addr"] == end and end + 4 < nxt["end"] and end + 4 not in known_funcs:
+            extra.append({"addr": end + 4, "end": nxt["end"], "size": nxt["end"] - end - 4,
+                          "name": f"fn_{end + 4:08X}", "is_indirect": False})
+    if extra:
+        functions = sorted(functions + extra, key=lambda f: f["addr"])
+        for fn in extra:
+            known_funcs[fn["addr"]] = fn["name"]
+        print(f"Added {len(extra)} continuation entries after split delay slots")
+
     os.makedirs(OUT_DIR, exist_ok=True)
 
     # 1. Header with all declarations
     decls_path = os.path.join(OUT_DIR, "recomp_decls.h")
     with open(decls_path, "w", encoding="utf-8", newline="\n") as hf:
-        hf.write("#pragma once\n#include \"ee_ctx.h\"\n\n")
-        hf.write("void moh_dispatch(EEContext *ctx, uint32_t pc);\n\n")
+        hf.write("#pragma once\n#include <setjmp.h>\n#include \"ee_ctx.h\"\n\n")
+        hf.write("void moh_dispatch(EEContext *ctx, uint32_t pc);\n")
+        hf.write("void moh_setjmp_register(EEContext *ctx, uint32_t guest_buf, void *host_jb);\n\n")
         for fn in functions:
             hf.write(f"void {fn['name']}(EEContext *ctx);\n")
 

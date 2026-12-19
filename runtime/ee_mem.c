@@ -14,6 +14,75 @@ typedef struct {
 static DmaChan g_dma_vif1, g_dma_gif;
 uint32_t g_dmac_stat = 0;
 
+/* DMAC channels 8 (fromSPR, 0x1000D000) and 9 (toSPR, 0x1000D400), run synchronously when
+ * CHCR.STR is set. EA Sound's thread (0x0036C700) saves the scratchpad with fromSPR, borrows
+ * it, then restores it with toSPR (0x0036B600 / 0x0036B6A8). Without these transfers the
+ * sound thread, which preempts the main thread, wipes the main thread's scratchpad data: the
+ * level-start A* open list at 0x70000000 (fn_0023A230) then pops garbage and crashes. */
+typedef struct { uint32_t chcr, madr, qwc, tadr, sadr; } SprDmaChan;
+static SprDmaChan g_dma_spr[2]; /* [0] = ch8 fromSPR, [1] = ch9 toSPR */
+
+static void spr_dma_copy(EEContext *ctx, int to_spr, uint32_t madr, uint32_t sadr, uint32_t qwc) {
+    for (uint32_t i = 0; i < qwc; i++) {
+        uint8_t *m = ee_ptr(ctx, madr + i * 16u);
+        uint8_t *sp = ctx->spr + ((sadr + i * 16u) & (EE_SPR_SIZE - 16u));
+        if (!m) continue;
+        if (to_spr) memcpy(sp, m, 16); else memcpy(m, sp, 16);
+    }
+}
+
+static void spr_dma_kick(EEContext *ctx, int ch) {
+    SprDmaChan *c = &g_dma_spr[ch];
+    int to_spr = (ch == 1);
+    uint32_t mode = (c->chcr >> 2) & 3u;
+    if (mode == 0) { /* normal */
+        spr_dma_copy(ctx, to_spr, c->madr, c->sadr, c->qwc & 0xFFFFu);
+        c->madr += (c->qwc & 0xFFFFu) * 16u;
+        c->sadr += (c->qwc & 0xFFFFu) * 16u;
+        c->qwc = 0;
+    } else if (mode == 1 && to_spr) { /* source chain: tags in RAM */
+        for (int guard = 0; guard < 4096; guard++) {
+            uint32_t tagp = c->tadr;
+            uint64_t tag = ee_rd64(ctx, tagp);
+            uint32_t qwc = (uint32_t)(tag & 0xFFFFu), id = (uint32_t)(tag >> 28) & 7u;
+            uint32_t addr = (uint32_t)(tag >> 32) & 0xFFFFFFF0u;
+            if (c->chcr & 0x40u) { /* TTE: the tag qword goes to SPR first */
+                spr_dma_copy(ctx, 1, tagp, c->sadr, 1);
+                c->sadr += 16u;
+            }
+            uint32_t data = (id == 1 || id == 2 || id == 7) ? tagp + 16u : addr;
+            spr_dma_copy(ctx, 1, data, c->sadr, qwc);
+            c->sadr += qwc * 16u;
+            c->chcr = (c->chcr & 0x0000FFFFu) | (uint32_t)(tag & 0xFFFF0000u);
+            if (id == 1) c->tadr = data + qwc * 16u;          /* cnt */
+            else if (id == 2) c->tadr = addr;                 /* next */
+            else if (id == 3 || id == 4) c->tadr = tagp + 16u; /* ref / refs */
+            else break;                                       /* refe / end / call / ret */
+            if ((c->chcr & 0x80u) && (tag & 0x80000000u)) break; /* TIE + IRQ */
+        }
+        c->qwc = 0;
+    } else if (mode == 1) { /* destination chain: tags in SPR */
+        for (int guard = 0; guard < 4096; guard++) {
+            uint64_t tag;
+            memcpy(&tag, ctx->spr + (c->sadr & (EE_SPR_SIZE - 16u)), 8);
+            c->sadr += 16u;
+            uint32_t qwc = (uint32_t)(tag & 0xFFFFu), id = (uint32_t)(tag >> 28) & 7u;
+            uint32_t addr = (uint32_t)(tag >> 32) & 0xFFFFFFF0u;
+            spr_dma_copy(ctx, 0, addr, c->sadr, qwc);
+            c->sadr += qwc * 16u;
+            c->madr = addr + qwc * 16u;
+            if (id == 7 || ((c->chcr & 0x80u) && (tag & 0x80000000u))) break; /* end / IRQ */
+        }
+        c->qwc = 0;
+    } else {
+        static int warn = 0;
+        if (warn++ < 8) fprintf(stderr, "[DMA-SPR] ch%d unsupported mode %u chcr=0x%08X\n", 8 + ch, mode, c->chcr);
+    }
+    c->chcr &= ~0x100u;
+    g_dmac_stat |= 1u << (8 + ch);
+    moh_fire_dmac(ctx, 8u + (uint32_t)ch);
+}
+
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
 typedef struct {
     uint32_t mode;
@@ -108,6 +177,18 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
     if (phys == 0x1000E010u) {
         extern uint32_t g_dmac_stat;
         return g_dmac_stat;
+    }
+    /* DMAC Channels 8/9: fromSPR / toSPR */
+    if ((phys & 0xFFFFFB00u) == 0x1000D000u) {
+        SprDmaChan *c = &g_dma_spr[(phys >> 10) & 1u];
+        switch (phys & 0xFFu) {
+            case 0x00: return c->chcr;
+            case 0x10: return c->madr;
+            case 0x20: return c->qwc;
+            case 0x30: return c->tadr;
+            case 0x80: return c->sadr;
+            default: return 0;
+        }
     }
 
     /* DMAC / INTC / VIF / GIF stub reads */
@@ -213,6 +294,19 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
             case 0x10: g_dma_gif.madr = val; return;
             case 0x20: g_dma_gif.qwc  = val; return;
             case 0x30: g_dma_gif.tadr = val; return;
+            default: return;
+        }
+    }
+    /* DMAC Channels 8/9: fromSPR / toSPR */
+    if ((phys & 0xFFFFFB00u) == 0x1000D000u) {
+        int ch = (int)((phys >> 10) & 1u);
+        SprDmaChan *c = &g_dma_spr[ch];
+        switch (phys & 0xFFu) {
+            case 0x00: c->chcr = val; if (val & 0x100u) spr_dma_kick(ctx, ch); return;
+            case 0x10: c->madr = val; return;
+            case 0x20: c->qwc  = val & 0xFFFFu; return;
+            case 0x30: c->tadr = val; return;
+            case 0x80: c->sadr = val & 0x3FF0u; return;
             default: return;
         }
     }
