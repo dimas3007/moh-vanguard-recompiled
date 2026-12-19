@@ -309,7 +309,8 @@ static void moh_t1_due(EEContext *ctx, LARGE_INTEGER now) {
  * stay at 59.94 Hz / 100 Hz (base fired VBLANK on every such poll: about 3x too many, and
  * Timer 1 twice). what: 1 = VBLANK, 2 = Timer 1. */
 void moh_hw_poll(EEContext *ctx, int what) {
-    if (!g_main_ctx || ctx->in_intc) return;
+    /* Same gate as moh_irq_poll: no handlers inside a DI section or an alarm callback. */
+    if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) return;
     LARGE_INTEGER now;
     moh_hw_timebase(&now);
     if (what == 1) moh_vblank_due(ctx, now);
