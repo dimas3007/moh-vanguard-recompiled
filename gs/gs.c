@@ -86,6 +86,11 @@ typedef struct {
     float    s, t, q;
 } GsVtx;
 
+/* PATH3 pacing during movies (see p3_pump below) */
+static int g_p3_pump_req;
+static void p3_draw_used_tex(uint32_t tbp);
+static void p3_flush_all(void);
+
 static GsVtx g_vq[4];
 static int   g_vq_len = 0;
 
@@ -342,6 +347,7 @@ void gs_priv_wr64(uint32_t phys, uint64_t val) {
         case 0x12000080u: g_display1 = val; break;
         case 0x12000090u: { /* DISPFB2: front-buffer swap -> snapshot tear-free frame! */
             g_dispfb2 = val;
+            p3_flush_all();
             gs_stat_flush(val);
             if (!g_gpu_mode) {
                 uint32_t fbp = (uint32_t)(val & 0x1FFu);
@@ -734,6 +740,7 @@ static void gs_draw_sprite(GsVtx v0, GsVtx v1) {
     int textured = (int)((ep >> 4) & 1u);
     int use_uv   = (int)((ep >> 8) & 1u);
     gs_stat_prim(textured);
+    if (textured) p3_draw_used_tex(g_tex_tbp);
 
     /* Native Hardware GPU Draw-List Emission (1920x1080 wgpu DX12/Vulkan) */
     if (g_gpu_mode) {
@@ -825,6 +832,7 @@ static void gs_draw_tri(GsVtx v0, GsVtx v1, GsVtx v2) {
     int use_uv   = (int)((ep >> 8) & 1u);
     int gouraud  = (int)((ep >> 3) & 1u);
     gs_stat_prim(textured);
+    if (textured) p3_draw_used_tex(g_tex_tbp);
 
     if (g_gpu_mode) {
         if (g_frame_fbp == 0x8Cu) g_gpu_seen_8c = 1;
@@ -1095,7 +1103,8 @@ static void gs_write_reg(uint8_t reg, uint64_t val) {
 }
 
 static uint32_t gs_gif_feed_inner(const uint8_t *data, uint32_t qwc, int stop_at_eop);
-static uint32_t gs_gif_feed_timed(const uint8_t *data, uint32_t qwc, int stop_at_eop) {
+static void p3_pump(void);
+static uint32_t gs_gif_feed_timed_raw(const uint8_t *data, uint32_t qwc, int stop_at_eop) {
     if (g_stats_on > 0) {
         LARGE_INTEGER a, b;
         QueryPerformanceCounter(&a);
@@ -1105,6 +1114,12 @@ static uint32_t gs_gif_feed_timed(const uint8_t *data, uint32_t qwc, int stop_at
         return n;
     }
     return gs_gif_feed_inner(data, qwc, stop_at_eop);
+}
+
+static uint32_t gs_gif_feed_timed(const uint8_t *data, uint32_t qwc, int stop_at_eop) {
+    uint32_t n = gs_gif_feed_timed_raw(data, qwc, stop_at_eop);
+    if (g_p3_pump_req) p3_pump();   /* a draw used a texture PATH3 is waiting to overwrite */
+    return n;
 }
 
 /* PATH2/PATH3 stream: may hold several packets back to back. */
@@ -1238,12 +1253,124 @@ static void gif_stream_push(uint32_t *qwc_io, const void *src, uint32_t qwc) {
     *qwc_io = need;
 }
 
+/* ---- PATH3 pacing during movies ----
+ * The movie player (hle/ipu.c) uploads the 40 16x448 columns of a frame through PATH3 into 5
+ * texture slots in turn, and draws the columns through PATH1 (one VU1 XGKICK per column). On the
+ * PS2, GIF arbitration interleaves the two paths, so each column is drawn before its slot is
+ * reused. Here a GIF DMA runs to completion when kicked, which leaves the last 5 columns in the
+ * slots. While a movie plays, the PATH3 stream is queued instead and fed one upload at a time; an
+ * upload stops while its destination still holds an earlier upload of the same kick that no draw
+ * has used yet. Each textured draw releases its texture and the queue resumes after that packet.
+ * The rest is fed at the next GIF kick or frame flip. */
+#include "ipu.h"   /* ipu_movie_active() */
+static uint8_t *g_p3q = NULL;
+static uint32_t g_p3q_cap = 0, g_p3q_qwc = 0, g_p3q_pos = 0;
+static uint32_t g_p3_held[16];
+static int g_p3_nheld = 0, g_p3_feeding = 0;
+
+/* Length of the next PATH3 segment (GIF tags up to an IMAGE tag's data or an EOP), and the BITBLTBUF
+ * destination it sets (-1 if none). */
+static uint32_t p3_segment(const uint8_t *d, uint32_t avail, int32_t *dbp) {
+    uint32_t pos = 0;
+    *dbp = -1;
+    while (pos < avail) {
+        uint64_t lo, hi;
+        memcpy(&lo, d + pos * 16u, 8);
+        memcpy(&hi, d + pos * 16u + 8, 8);
+        pos++;
+        uint32_t nloop = (uint32_t)(lo & 0x7FFFu), flg = (uint32_t)((lo >> 58) & 3u);
+        uint32_t nreg = (uint32_t)((lo >> 60) & 0xFu);
+        int eop = (int)((lo >> 15) & 1u);
+        if (nreg == 0) nreg = 16;
+        if (flg == 0) {
+            for (uint32_t k = 0; k < nloop * nreg && pos < avail; k++, pos++) {
+                if (((hi >> ((k % nreg) * 4)) & 0xFu) == 0x0Eu) {
+                    uint64_t qlo, qhi;
+                    memcpy(&qlo, d + pos * 16u, 8);
+                    memcpy(&qhi, d + pos * 16u + 8, 8);
+                    if ((qhi & 0xFFu) == 0x50u) *dbp = (int32_t)((qlo >> 32) & 0x3FFFu);
+                }
+            }
+        } else if (flg == 1) {
+            pos += (nloop * nreg + 1u) / 2u;
+        } else {
+            pos += nloop;
+            if (pos > avail) pos = avail;
+            return pos;
+        }
+        if (pos > avail) pos = avail;
+        if (eop) return pos;
+    }
+    return pos;
+}
+
+static void p3_feed(const uint8_t *d, uint32_t qwc) {
+    g_p3_feeding = 1;
+    gs_gif_feed_timed_raw(d, qwc, 0);
+    g_p3_feeding = 0;
+}
+
+static void p3_pump(void) {
+    g_p3_pump_req = 0;
+    if (g_p3_feeding) return;
+    while (g_p3q_pos < g_p3q_qwc) {
+        int32_t dbp;
+        uint32_t n = p3_segment(g_p3q + g_p3q_pos * 16u, g_p3q_qwc - g_p3q_pos, &dbp);
+        if (n == 0) { g_p3q_pos = g_p3q_qwc; break; }
+        if (dbp >= 0) {
+            int held = 0;
+            for (int k = 0; k < g_p3_nheld; k++) if (g_p3_held[k] == (uint32_t)dbp) held = 1;
+            if (held) return;                         /* wait for a draw to use that slot */
+            if (g_p3_nheld < 16) g_p3_held[g_p3_nheld++] = (uint32_t)dbp;
+        }
+        p3_feed(g_p3q + g_p3q_pos * 16u, n);
+        g_p3q_pos += n;
+    }
+    g_p3q_pos = g_p3q_qwc = 0;
+    g_p3_nheld = 0;
+}
+
+static void p3_draw_used_tex(uint32_t tbp) {
+    if (g_p3q_pos >= g_p3q_qwc) return;
+    for (int k = 0; k < g_p3_nheld; k++) {
+        if (g_p3_held[k] == tbp) {
+            g_p3_held[k] = g_p3_held[--g_p3_nheld];
+            g_p3_pump_req = 1;
+            return;
+        }
+    }
+}
+
+static void p3_flush_all(void) {
+    if (g_p3q_pos < g_p3q_qwc && !g_p3_feeding) p3_feed(g_p3q + g_p3q_pos * 16u, g_p3q_qwc - g_p3q_pos);
+    g_p3q_pos = g_p3q_qwc = 0;
+    g_p3_nheld = 0;
+    g_p3_pump_req = 0;
+}
+
+static int p3_queue(const uint8_t *d, uint32_t qwc) {
+    if (!ipu_movie_active()) return 0;
+    if (qwc > g_p3q_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_p3q, (size_t)qwc * 16u);
+        if (!nb) return 0;
+        g_p3q = nb;
+        g_p3q_cap = qwc;
+    }
+    memcpy(g_p3q, d, (size_t)qwc * 16u);
+    g_p3q_qwc = qwc;
+    g_p3q_pos = 0;
+    g_p3_nheld = 0;
+    p3_pump();
+    return 1;
+}
+
 void gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr) {
     g_gif_kicks++;
     uint32_t mode = (chcr >> 2) & 3u;
+    p3_flush_all();
     if (mode == 0) { /* Normal mode */
         uint8_t *p = ee_ptr(ctx, madr);
-        if (p && qwc > 0) gs_gif_feed(p, qwc);
+        if (p && qwc > 0 && !p3_queue(p, qwc)) gs_gif_feed(p, qwc);
         return;
     }
     /* Chain mode: flatten CNT/REF/NEXT/REFE/END into one contiguous GIF stream */
@@ -1280,7 +1407,7 @@ void gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc,
             break;
         }
     }
-    if (total_qwc > 0) {
+    if (total_qwc > 0 && !p3_queue(g_gif_stream, total_qwc)) {
         gs_gif_feed(g_gif_stream, total_qwc);
     }
 }

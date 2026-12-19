@@ -339,6 +339,10 @@ void moh_fire_intc(EEContext *ctx, uint32_t cause) {
     ctx->in_intc = 0;
 }
 
+/* AddDmacHandler's 4th argument, passed to the handler in $a1 (the movie player's ch3 handler
+ * keeps its chunk counter there). */
+static uint32_t g_dmac_handler_arg[16];
+
 void moh_fire_dmac(EEContext *ctx, uint32_t channel) {
     if (channel >= 16 || ctx->dmac_handlers[channel] == 0) return;
     if (ctx->in_intc) {
@@ -355,6 +359,7 @@ void moh_fire_dmac(EEContext *ctx, uint32_t channel) {
                 EECpuSave sv;
                 EE_CPU_SAVE(ctx, sv);
                 ctx->r[4].u64[0] = ch;
+                ctx->r[5].u64[0] = g_dmac_handler_arg[ch];
                 moh_dispatch(ctx, ctx->dmac_handlers[ch]);
                 EE_CPU_RESTORE(ctx, sv);
             }
@@ -386,7 +391,7 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
             break;
         case 0x12: /* AddDmacHandler(channel, handler, next) */
             printf("[KERNEL] AddDmacHandler(channel=%u, handler=0x%08X, next=%d)\n", a0, a1, (int32_t)a2);
-            if (a0 < 16) ctx->dmac_handlers[a0] = a1;
+            if (a0 < 16) { ctx->dmac_handlers[a0] = a1; g_dmac_handler_arg[a0] = a3; }
             ctx->r[2].s64[0] = 1;
             break;
         case 0x14: /* _EnableIntc(cause) */

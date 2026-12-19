@@ -9,6 +9,7 @@
 #include "iso9660.h"
 #include "input_fps.h"
 #include "recomp_decls.h"
+#include "ipu.h"
 
 extern void moh_signal_sema(EEContext *ctx, int sid);
 
@@ -148,6 +149,9 @@ void hle_pad_refresh(EEContext *ctx) {
  * +0x24: server (4) -> we store the bound SID here!
  */
 #define CDATA_SERVER_OFF 0x24u
+
+/* FILEIO fds of open movie files (bit per fd): the IPU emulation runs while any is open. */
+static uint64_t s_movie_fd;
 
 static uint32_t g_iop_heap_ptr = 0x00100000u;
 
@@ -367,16 +371,32 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ret = -1;
                 if (sp) {
                     const char *fname = (const char *)(sp + 20);
-                    /* Skip PS2 IPU MPEG-2 (.mpc) intro FMVs cleanly until native video decode is added */
-                    if (strstr(fname, ".mpc") || strstr(fname, ".MPC")) {
+                    /* Movies (.mpc) are skipped by default: the open fails and the game moves on.
+                     * MOH_FMV=1 plays them through the IPU emulation (hle/ipu.c), except
+                     * titleVid.mpc: with the title menu background clip playing, the 48 kHz
+                     * mixer thread calls through a null voice table (0x366EC0, probably the clip's
+                     * audio stream, while audio is stubbed). MOH_FMV=2 plays all movies.
+                     * MOH_FMV=<text> (not a number) plays only the movies whose name contains it,
+                     * e.g. MOH_FMV=husIntro. */
+                    const char *fmv_env = getenv("MOH_FMV");
+                    char *fmv_end = NULL;
+                    long fmv_num = (fmv_env && *fmv_env) ? strtol(fmv_env, &fmv_end, 10) : 0;
+                    int fmv_named = fmv_env && *fmv_env && *fmv_end != '\0';
+                    int fmv_mode = fmv_named ? 2 : (int)fmv_num;
+                    int is_mpc = strstr(fname, ".mpc") || strstr(fname, ".MPC");
+                    int is_title = strstr(fname, "titleVid") || strstr(fname, "TITLEVID");
+                    if (is_mpc && (fmv_mode <= 0 || (fmv_mode == 1 && is_title) ||
+                                   (fmv_named && !strstr(fname, fmv_env)))) {
                         ret = -1;
                         printf("      [FILEIO] skip FMV '%s' -> fd=-1\n", fname);
                     } else {
                         ret = iso_fd_open(fname);
                         printf("      [FILEIO] open('%s') -> fd=%d\n", fname, ret);
+                        if (is_mpc && ret >= 0 && ret < 64) { s_movie_fd |= 1ull << ret; ipu_movie_file(1); }
                     }
                 }
             } else if (rpc_num == 1 && send_ptr) { /* sceClose: fd=w3 */
+                if (w3 < 64u && (s_movie_fd >> w3) & 1u) { s_movie_fd &= ~(1ull << w3); ipu_movie_file(-1); }
                 ret = iso_fd_close((int)w3);
             } else if (rpc_num == 2 && send_ptr) { /* sceRead: fd=w3, buf=w4, len=w5 */
                 uint8_t *dst = ee_ptr(ctx, w4);

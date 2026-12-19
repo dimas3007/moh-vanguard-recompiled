@@ -5,6 +5,7 @@
 #include "ee_mem.h"
 #include "gs.h"
 #include "vif1.h"
+#include "ipu.h"
 
 /* DMAC channel registers (VIF1 = 0x10009000, GIF = 0x1000A000) */
 typedef struct {
@@ -56,6 +57,12 @@ static uint32_t timer_current_count(int idx) {
 uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
     uint32_t phys = addr & 0x1FFFFFFFu;
     (void)ctx;
+
+    /* IPU, IPU FIFOs, IPU DMA ch3/ch4 and scratchpad DMA ch8/ch9 (hle/ipu.c) */
+    if (ipu_owns_addr(phys)) {
+        uint32_t v;
+        if (ipu_mmio_rd32(ctx, phys, &v)) return v;
+    }
 
     /* EE Timers T0..T3 */
     if (phys <= 0x10001830u && (phys & 0xFFFF0000u) == 0x10000000u) {
@@ -152,6 +159,8 @@ uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr) {
 void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     uint32_t phys = addr & 0x1FFFFFFFu;
 
+    if (ipu_owns_addr(phys) && ipu_mmio_wr32(ctx, phys, val)) return;
+
     if (phys <= 0x10001830u && (phys & 0xFFFF0000u) == 0x10000000u) {
         int idx = (phys >> 11) & 3;
         uint32_t reg = phys & 0xFFu;
@@ -246,6 +255,7 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
 void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
     uint32_t phys = addr & 0x1FFFFFFFu;
     (void)ctx;
+    if (ipu_owns_addr(phys) && ipu_mmio_wr64(ctx, phys, val)) return;
     if ((phys & 0xFFFF0000u) == 0x12000000u) {
         gs_priv_wr64(phys, val);
         return;

@@ -8,9 +8,14 @@ uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr);
 void     ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val);
 void     ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val);
 
+/* 0x20000000 (uncached) and 0x30000000 (uncached accelerated) mirror RAM too: mask 0x0FFFFFFF
+ * there, or 0x3xxxxxxx would become 0x1xxxxxxx and fall into MMIO (the movie player writes its
+ * bitstream there, with sb/sw/sd/sq). */
+#define EE_PHYS_MASK(addr) ((((addr) >> 29) == 1u) ? 0x0FFFFFFFu : 0x1FFFFFFFu)
+
 static inline uint8_t *ee_ptr(EEContext *ctx, uint32_t addr) {
-    /* Strip uncached / KSEG0 / KSEG1 mirrors */
-    uint32_t phys = addr & 0x1FFFFFFFu;
+    /* Strip uncached / KSEG0 / KSEG1 mirrors (and the 0x2/0x3 uncached RAM mirrors) */
+    uint32_t phys = addr & EE_PHYS_MASK(addr);
     if ((addr & 0xFFFFC000u) == 0x70000000u) {
         return ctx->spr + (addr & (EE_SPR_SIZE - 1u));
     }
