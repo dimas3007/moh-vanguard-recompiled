@@ -224,6 +224,7 @@ static DWORD WINAPI gui_test_yes_thread(LPVOID param) {
 
 static DWORD WINAPI game_thread_proc(LPVOID param) {
     EEContext *ctx = (EEContext *)param;
+    ee_fpu_set_host_mode();
     printf("[BOOT] Game thread jumping to moh_entry (0x0010A008)...\n");
     fflush(stdout);
     moh_entry(ctx);

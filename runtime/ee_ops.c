@@ -3,6 +3,21 @@
 #include <string.h>
 #include "ee_ctx.h"
 #include "ee_mem.h"
+#include "ee_fpu.h"
+#include <stdlib.h>
+#include <xmmintrin.h>
+
+/* PS2 FPU/VU arithmetic rounds toward zero and has no denormals. Match PCSX2's default EE/VU
+ * MXCSR (0xFFC0: all exceptions masked, round toward zero, FTZ, DAZ) on the calling host
+ * thread/fiber. MOH_FPU_NEAREST=1 keeps the host default (round to nearest) for A/B tests. */
+void ee_fpu_set_host_mode(void) {
+    static int nearest = -1;
+    if (nearest < 0) {
+        const char *e = getenv("MOH_FPU_NEAREST");
+        nearest = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (!nearest) _mm_setcsr(0xFFC0u);
+}
 
 void ee_div(EEContext *ctx, int32_t a, int32_t b) {
     if (b == 0) {
@@ -43,7 +58,21 @@ void ee_exec_cop0(EEContext *ctx, uint32_t pc, uint32_t word) {
             ctx->r[rt].s64[0] = (int64_t)(int32_t)synthetic_count;
             return;
         }
+        if (rd == 12) {
+            /* Status: user-mode value with EIE (bit 16) mirroring di/ei. The libkernel/libc
+             * critical sections (e.g. DIntr 0x0049FFA8, malloc 0x0049BBC8) test EIE and only
+             * disable interrupts when it reads as set; reading 0 left them unprotected against
+             * the back-edge IRQ poll / preemption in hle/kernel.c. */
+            uint32_t st = 0x70020C11u | (g_moh_ei ? 0x00010000u : 0u);
+            ctx->r[rt].s64[0] = (int64_t)(int32_t)st;
+            return;
+        }
         ctx->r[rt].u64[0] = 0;
+        return;
+    }
+    if (rs == 4 && rd == 12) {
+        /* mtc0 Status: only EIE is modelled (0x004A0558 restores the saved EIE this way) */
+        g_moh_ei = (ctx->r[rt].u32[0] >> 16) & 1u;
         return;
     }
     /* DI/EI gate interrupt delivery at moh_irq_poll; mtc0 / eret are ignored in user-mode HLE */

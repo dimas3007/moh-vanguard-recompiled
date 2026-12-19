@@ -299,7 +299,9 @@ void ee_lwr(EEContext *ctx, int rt, uint32_t addr) {
     uint32_t cur = ctx->r[rt].u32[0];
     uint32_t mask = (shift == 0u) ? 0u : (0xFFFFFF00u << (24u - shift));
     uint32_t res = (cur & mask) | (mem >> shift);
-    ctx->r[rt].s64[0] = (int64_t)(int32_t)res;
+    /* Only the aligned case (whole word loaded) sign-extends; otherwise bits 63..32 are kept */
+    if (shift == 0u) ctx->r[rt].s64[0] = (int64_t)(int32_t)res;
+    else ctx->r[rt].u32[0] = res;
 }
 
 void ee_swl(EEContext *ctx, int rt, uint32_t addr) {
