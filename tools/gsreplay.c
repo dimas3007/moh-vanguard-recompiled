@@ -53,6 +53,10 @@ static double now_ms(void) {
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 }
 
+static double ft_ms(FILETIME k, FILETIME u) {
+    return (double)((((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime)) / 10000.0;
+}
+
 static int in_list(const char *list, unsigned v) {
     if (!list) return 0;
     const char *p = list;
@@ -137,7 +141,12 @@ int main(int argc, char **argv) {
             return 3;
         }
     }
-    printf("summary flips=%u feeds=%llu qw=%llu gs_ms=%.1f (%.2f ms/flip) combined=%016llx\n", flips,
-           (unsigned long long)feeds, (unsigned long long)qw, t_gs, flips ? t_gs / flips : 0.0, (unsigned long long)combined);
+    FILETIME c, e, k, u;
+    double main_cpu = 0, proc_cpu = 0;
+    if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) main_cpu = ft_ms(k, u);
+    if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) proc_cpu = ft_ms(k, u);
+    printf("summary flips=%u feeds=%llu qw=%llu gs_ms=%.1f (%.2f ms/flip) main_cpu_ms=%.0f process_cpu_ms=%.0f combined=%016llx\n", flips,
+           (unsigned long long)feeds, (unsigned long long)qw, t_gs, flips ? t_gs / flips : 0.0, main_cpu, proc_cpu,
+           (unsigned long long)combined);
     return 0;
 }
