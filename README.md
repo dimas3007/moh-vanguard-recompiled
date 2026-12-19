@@ -34,6 +34,15 @@ Set-Location render
 cargo build --release --target x86_64-pc-windows-gnullvm
 ```
 
+On a host toolchain `stable-x86_64-pc-windows-gnu`, a from-scratch build (empty `render/target`)
+also links host build scripts (`proc-macro2`, `serde_core`, ...) for `x86_64-pc-windows-gnu`.
+Cargo then uses the first `x86_64-w64-mingw32-gcc` on `PATH`. When that is LLVM-MinGW's clang
+wrapper, the link fails with `unable to find library -lgcc_eh`. Point the host linker at the
+Rust toolchain's own self-contained gcc before `cargo build`:
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$(rustc --print sysroot)\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe"
+```
+
 ### Step 2 — Extract, Analyze, Recompile & Build Standalone EXE
 ```powershell
 python tools\extract_iso.py
