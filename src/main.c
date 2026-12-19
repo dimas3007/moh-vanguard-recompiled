@@ -343,6 +343,10 @@ int main(int argc, char **argv) {
     }
 
     gs_init();
+    {
+        extern void audio_set_device_default(int on);
+        audio_set_device_default(!headless); /* hle/audio.c: speakers on for the window build */
+    }
     if (iso_mount(iso_path) != 0 && !headless) {
         char msg[512];
         snprintf(msg, sizeof(msg), "Gagal membuka ISO:\n%s\n\nPastikan file 'Medal of Honor - Vanguard (USA).iso' tersedia.", iso_path);

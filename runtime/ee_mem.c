@@ -14,6 +14,56 @@ typedef struct {
 static DmaChan g_dma_vif1, g_dma_gif;
 uint32_t g_dmac_stat = 0;
 
+/* Scratchpad DMA: channel 8 fromSPR (0x1000D000) and channel 9 toSPR (0x1000D400).
+ * EA's sound library (EALayer3 music decoder, mixer) moves its working buffers and tables
+ * with these. Transfers complete synchronously when CHCR.STR is written. */
+typedef struct { uint32_t chcr, madr, qwc, tadr, sadr; } SprChan;
+static SprChan g_dma_spr[2];
+
+static void spr_copy(EEContext *ctx, int to_spr, uint32_t madr, uint32_t *sadr, uint32_t qwc) {
+    for (uint32_t q = 0; q < qwc; q++) {
+        uint8_t *m = ee_ptr(ctx, (madr + q * 16u) & 0x1FFFFFF0u);
+        uint8_t *sp = ctx->spr + (*sadr & (EE_SPR_SIZE - 16u));
+        if (m) { if (to_spr) memcpy(sp, m, 16); else memcpy(m, sp, 16); }
+        *sadr = (*sadr + 16u) & (EE_SPR_SIZE - 16u);
+    }
+}
+
+static void spr_dma_kick(EEContext *ctx, int ch) {
+    SprChan *c = &g_dma_spr[ch - 8];
+    int to_spr = ch == 9;
+    uint32_t mode = (c->chcr >> 2) & 3u;
+    if (mode == 1 && to_spr) {   /* source chain */
+        for (int guard = 0; guard < 4096; guard++) {
+            if (c->qwc) { spr_copy(ctx, 1, c->madr, &c->sadr, c->qwc); c->madr += c->qwc * 16u; c->qwc = 0; }
+            uint8_t *t = ee_ptr(ctx, c->tadr & 0x1FFFFFF0u);
+            if (!t) break;
+            uint32_t tag0, tag1;
+            memcpy(&tag0, t, 4); memcpy(&tag1, t + 4, 4);
+            uint32_t id = (tag0 >> 28) & 7u, n = tag0 & 0xFFFFu, addr = tag1 & 0x7FFFFFF0u;
+            int end = (id == 0 || id == 7) || ((tag0 >> 31) && (c->chcr & 0x80u));
+            switch (id) {
+                case 0: c->madr = addr; c->tadr += 16u; break;          /* refe */
+                case 1: c->madr = c->tadr + 16u; c->tadr = c->madr + n * 16u; break; /* cnt */
+                case 2: c->madr = c->tadr + 16u; c->tadr = addr; break; /* next */
+                case 3: case 4: c->madr = addr; c->tadr += 16u; break;  /* ref / refs */
+                case 7: c->madr = c->tadr + 16u; break;                 /* end */
+                default: end = 1; n = 0; break;                         /* call/ret: unused here */
+            }
+            spr_copy(ctx, 1, c->madr, &c->sadr, n);
+            c->madr += n * 16u;
+            if (end) break;
+        }
+    } else {                     /* normal (and fromSPR in any mode) */
+        spr_copy(ctx, to_spr, c->madr, &c->sadr, c->qwc);
+        c->madr += c->qwc * 16u;
+    }
+    c->qwc = 0;
+    c->chcr &= ~0x100u;
+    g_dmac_stat |= 1u << ch;
+    moh_fire_dmac(ctx, (uint32_t)ch);
+}
+
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
 typedef struct {
     uint32_t mode;
@@ -82,6 +132,19 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
     /* VIF1 registers (0x10003C00..0x10003D00) */
     if ((phys & 0xFFFFFF00u) == 0x10003C00u) {
         return vif1_rd32(phys);
+    }
+
+    /* DMAC Channels 8/9: fromSPR / toSPR */
+    if ((phys & 0xFFFFFB00u) == 0x1000D000u) {
+        SprChan *c = &g_dma_spr[(phys >> 10) & 1u];
+        switch (phys & 0xFFu) {
+            case 0x00: return c->chcr;
+            case 0x10: return c->madr;
+            case 0x20: return c->qwc;
+            case 0x30: return c->tadr;
+            case 0x80: return c->sadr;
+            default: return 0;
+        }
     }
 
     /* DMAC Channel 1: VIF1 (0x10009000..0x10009050) */
@@ -165,6 +228,20 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     if ((phys & 0xFFFFFF00u) == 0x10003C00u) {
         vif1_wr32(phys, val);
         return;
+    }
+
+    /* DMAC Channels 8/9: fromSPR / toSPR */
+    if ((phys & 0xFFFFFB00u) == 0x1000D000u) {
+        int ch = 8 + (int)((phys >> 10) & 1u);
+        SprChan *c = &g_dma_spr[ch - 8];
+        switch (phys & 0xFFu) {
+            case 0x00: c->chcr = val; if (val & 0x100u) spr_dma_kick(ctx, ch); return;
+            case 0x10: c->madr = val; return;
+            case 0x20: c->qwc = val & 0xFFFFu; return;
+            case 0x30: c->tadr = val; return;
+            case 0x80: c->sadr = val & (EE_SPR_SIZE - 16u); return;
+            default: return;
+        }
     }
 
     /* DMAC Channel 1: VIF1 (0x10009000..0x10009050) */

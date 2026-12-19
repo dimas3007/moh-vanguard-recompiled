@@ -159,13 +159,21 @@ void moh_irq_poll(EEContext *ctx) {
     g_moh_irq_pending = 0;
     if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) return;
     moh_deliver_interrupts(ctx, 0);
-    int cur_prio = g_threads[g_cur_tid].prio;
-    for (int i = 1; i < MAX_EE_THREADS; i++) {
-        if (i != g_cur_tid && g_threads[i].state == TH_READY && g_threads[i].fiber &&
-            g_threads[i].prio < cur_prio) {
-            moh_schedule(ctx);
-            break;
+    for (int round = 0; ; round++) {
+        int cur_prio = g_threads[g_cur_tid].prio;
+        for (int i = 1; i < MAX_EE_THREADS; i++) {
+            if (i != g_cur_tid && g_threads[i].state == TH_READY && g_threads[i].fiber &&
+                g_threads[i].prio < cur_prio) {
+                moh_schedule(ctx);
+                break;
+            }
         }
+        /* Sound ticks need the EE sound thread to answer each one (hle/iop.c); when polls are
+         * sparse, run a few tick/answer rounds here so audio keeps up with the wall clock. */
+        extern int iop_tick_due(void);
+        extern void hle_sif_pump_iop(EEContext *ctx);
+        if (round >= 6 || !iop_tick_due()) break;
+        hle_sif_pump_iop(ctx);
     }
 }
 
@@ -647,8 +655,11 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
             ctx->r[2].s64[0] = -1;
             break;
         case 0x77: /* SifSetDma */
-        case -0x77:
+        case -0x77: {
+            extern void iop_ee_set_dma(EEContext *ctx, uint32_t list, uint32_t count);
+            iop_ee_set_dma(ctx, a0, a1); /* EE -> IOP RAM (hle/iop.c) */
             ctx->r[2].s64[0] = 1;
+        }
             break;
         case 0x79: { /* SifSetReg */
             ctx->sif_regs[a0 & 0x1Fu] = a1;
