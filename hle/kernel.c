@@ -171,6 +171,7 @@ void moh_irq_poll(EEContext *ctx) {
 
 static VOID WINAPI moh_fiber_entry(LPVOID param) {
     MohThread *t = (MohThread *)param;
+    ee_fpu_set_host_mode();
     uint32_t a0 = t->ctx.r[4].u32[0];
     uint32_t tf = a0 ? ee_rd32(&t->ctx, a0 + 4) : 0;
     uint32_t ta = a0 ? ee_rd32(&t->ctx, a0 + 8) : 0;

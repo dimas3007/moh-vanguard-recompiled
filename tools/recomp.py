@@ -194,39 +194,43 @@ def translate_nonbranch(word, pc):
     if op == 0x11:
         if rs == 0x00:  # mfc1
             return emit_wr_gpr_s32(rt, f"(int32_t)ctx->f[{rd}].u")
-        if rs == 0x02:  # cfc1
-            return emit_wr_gpr_s32(rt, f"(int32_t)(({rd} == 31) ? ctx->fcr31 : 0x2E00u)")
+        if rs == 0x02:  # cfc1 (FCR16..31 read as FCR31, FCR0..15 as FCR0 = 0x2E30, like PCSX2)
+            return emit_wr_gpr_s32(rt, f"(int32_t)ctx->fcr31" if rd >= 16 else "(int32_t)0x2E30")
         if rs == 0x04:  # mtc1
             return f"ctx->f[{rd}].u = r[{rt}].u32[0];"
         if rs == 0x06:  # ctc1
-            return f"if ({rd} == 31) ctx->fcr31 = r[{rt}].u32[0];"
-        if rs == 0x10:  # S-format
+            return f"ctx->fcr31 = r[{rt}].u32[0];" if rd >= 16 else "/* ctc1 to read-only FCR */"
+        if rs == 0x10:  # S-format: PS2 non-IEEE semantics in runtime/ee_fpu.h
             fs, ft, fd = rd, rt, sa
-            if fn == 0x00: return f"ctx->f[{fd}].f = ctx->f[{fs}].f + ctx->f[{ft}].f;"
-            if fn == 0x01: return f"ctx->f[{fd}].f = ctx->f[{fs}].f - ctx->f[{ft}].f;"
-            if fn == 0x02: return f"ctx->f[{fd}].f = ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x03: return f"ctx->f[{fd}].f = ctx->f[{fs}].f / ctx->f[{ft}].f;"
-            if fn == 0x04: return f"ctx->f[{fd}].f = sqrtf(fabsf(ctx->f[{ft}].f));"
-            if fn == 0x05: return f"ctx->f[{fd}].f = fabsf(ctx->f[{fs}].f);"
-            if fn == 0x06: return f"ctx->f[{fd}].u = ctx->f[{fs}].u;"
-            if fn == 0x07: return f"ctx->f[{fd}].u = ctx->f[{fs}].u ^ 0x80000000u;"
-            if fn == 0x16: return f"ctx->f[{fd}].f = ctx->f[{fs}].f / sqrtf(fabsf(ctx->f[{ft}].f));"
-            if fn == 0x18: return f"ctx->facc = ctx->f[{fs}].f + ctx->f[{ft}].f;"
-            if fn == 0x19: return f"ctx->facc = ctx->f[{fs}].f - ctx->f[{ft}].f;"
-            if fn == 0x1A: return f"ctx->facc = ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x1C: return f"ctx->f[{fd}].f = ctx->facc + ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x1D: return f"ctx->f[{fd}].f = ctx->facc - ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x1E: return f"ctx->facc = ctx->facc + ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x1F: return f"ctx->facc = ctx->facc - ctx->f[{fs}].f * ctx->f[{ft}].f;"
-            if fn == 0x24: return f"ctx->f[{fd}].s = (int32_t)ctx->f[{fs}].f;"
-            if fn == 0x28: return f"ctx->f[{fd}].f = (ctx->f[{fs}].f >= ctx->f[{ft}].f) ? ctx->f[{fs}].f : ctx->f[{ft}].f;"
-            if fn == 0x29: return f"ctx->f[{fd}].f = (ctx->f[{fs}].f <= ctx->f[{ft}].f) ? ctx->f[{fs}].f : ctx->f[{ft}].f;"
-            if fn == 0x30: return "ctx->fcr31 &= ~0x00800000u;"
-            if fn == 0x32: return f"if (ctx->f[{fs}].f == ctx->f[{ft}].f) ctx->fcr31 |= 0x00800000u; else ctx->fcr31 &= ~0x00800000u;"
-            if fn == 0x34: return f"if (ctx->f[{fs}].f < ctx->f[{ft}].f) ctx->fcr31 |= 0x00800000u; else ctx->fcr31 &= ~0x00800000u;"
-            if fn == 0x36: return f"if (ctx->f[{fs}].f <= ctx->f[{ft}].f) ctx->fcr31 |= 0x00800000u; else ctx->fcr31 &= ~0x00800000u;"
+            s_ops = {
+                0x00: f"fpu_add(ctx, {fd}, {fs}, {ft});",
+                0x01: f"fpu_sub(ctx, {fd}, {fs}, {ft});",
+                0x02: f"fpu_mul(ctx, {fd}, {fs}, {ft});",
+                0x03: f"fpu_div(ctx, {fd}, {fs}, {ft});",
+                0x04: f"fpu_sqrt(ctx, {fd}, {ft});",
+                0x05: f"fpu_abs(ctx, {fd}, {fs});",
+                0x06: f"ctx->f[{fd}].u = ctx->f[{fs}].u;",
+                0x07: f"fpu_neg(ctx, {fd}, {fs});",
+                0x16: f"fpu_rsqrt(ctx, {fd}, {fs}, {ft});",
+                0x18: f"fpu_adda(ctx, {fs}, {ft});",
+                0x19: f"fpu_suba(ctx, {fs}, {ft});",
+                0x1A: f"fpu_mula(ctx, {fs}, {ft});",
+                0x1C: f"fpu_madd(ctx, {fd}, {fs}, {ft});",
+                0x1D: f"fpu_msub(ctx, {fd}, {fs}, {ft});",
+                0x1E: f"fpu_madda(ctx, {fs}, {ft});",
+                0x1F: f"fpu_msuba(ctx, {fs}, {ft});",
+                0x24: f"fpu_cvt_w_s(ctx, {fd}, {fs});",
+                0x28: f"fpu_max(ctx, {fd}, {fs}, {ft});",
+                0x29: f"fpu_min(ctx, {fd}, {fs}, {ft});",
+                0x30: "ctx->fcr31 &= ~0x00800000u;",  # c.f
+                0x32: f"fpu_c_eq(ctx, {fs}, {ft});",
+                0x34: f"fpu_c_lt(ctx, {fs}, {ft});",
+                0x36: f"fpu_c_le(ctx, {fs}, {ft});",
+            }
+            if fn in s_ops:
+                return s_ops[fn]
         if rs == 0x14 and fn == 0x20:  # cvt.s.w
-            return f"ctx->f[{sa}].f = (float)ctx->f[{rd}].s;"
+            return f"fpu_cvt_s_w(ctx, {sa}, {rd});"
         return f"ee_unimpl(ctx, 0x{pc:08X}u, 0x{word:08X}u);"
 
     # COP2 (VU0 macro mode, op == 0x12)
@@ -437,7 +441,11 @@ def recompile_function(fn_info, text, text_base, known_funcs):
             link_stmt = f"r[31].u64[0] = 0x{pc + 8:08X}u; " if kind == "cond_link" else ""
             jmp_stmt = emit_jump_target(tgt, pc)
             if br["likely"]:
-                lines.append(f"    if ({cond}) {{ {link_stmt}{dstmt} {jmp_stmt} }}")
+                # bltzall/bgezall link even when not taken (only the delay slot is annulled)
+                if link_stmt:
+                    lines.append(f"    {{ int _c = ({cond}); {link_stmt}if (_c) {{ {dstmt} {jmp_stmt} }} }}")
+                else:
+                    lines.append(f"    if ({cond}) {{ {dstmt} {jmp_stmt} }}")
             else:
                 lines.append(f"    {{ int _c = ({cond}); {link_stmt}{dstmt} if (_c) {{ {jmp_stmt} }} }}")
 
@@ -488,6 +496,7 @@ def main():
             "#include <math.h>\n",
             "#include \"ee_ctx.h\"\n",
             "#include \"ee_mem.h\"\n",
+            "#include \"ee_fpu.h\"\n",
             "#include \"recomp_decls.h\"\n\n",
         ]
         for fn in chunk:

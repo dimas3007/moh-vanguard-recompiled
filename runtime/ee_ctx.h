@@ -86,6 +86,7 @@ int  ee_cop2_cond(EEContext *ctx);
 void ee_lqc2(EEContext *ctx, int rt, uint32_t addr);
 void ee_sqc2(EEContext *ctx, int rt, uint32_t addr);
 void ee_unimpl(EEContext *ctx, uint32_t pc, uint32_t word);
+void ee_fpu_set_host_mode(void); /* host MXCSR = PS2 rounding (call on each EE thread/fiber) */
 
 /* HLE hooks */
 void moh_syscall(EEContext *ctx, uint32_t pc);
