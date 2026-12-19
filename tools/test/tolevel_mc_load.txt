@@ -1,0 +1,17 @@
+frames 450
+press start 1000
+frames 350
+press down 1000
+frames 60
+press cross 1000
+frames 400
+dump build/mc_load_menu.ppm
+press cross 1000
+frames 150
+press cross 1000
+frames 150
+press cross 1000
+frames 150
+press cross 1000
+wait 180000
+dump build/mc_level.ppm

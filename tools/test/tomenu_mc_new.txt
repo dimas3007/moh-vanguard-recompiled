@@ -1,0 +1,12 @@
+frames 200
+press start 1000
+frames 150
+press cross 1000
+frames 150
+press start 1000
+frames 150
+press cross 1000
+frames 300
+press cross 1000
+frames 400
+dump build/mc_new_menu.ppm

@@ -35,6 +35,16 @@ In the profile dialogs ("Do you want to save your profile?") the highlighted opt
 with CROSS; the CIRCLE=Yes rule only holds for dialogs that show button icons. When the host is
 loaded, hold buttons longer (`press cross 1000`): a 200 ms press can fall between game frames.
 
+The boot flow depends on the card folder, so the old `tomenuF.txt` / `tolevel.txt` no longer fit.
+Use the memcard scripts with a per-run `MOH_MEMCARD_DIR`:
+
+- `tools/test/tomenu_mc_new.txt` / `tolevel_mc_new.txt`: empty card folder. Creates the default
+  profile ("Keegan"), saves it, then main menu (and Single Player, Veteran, level 1_1).
+- `tools/test/tomenu_mc_load.txt` / `tolevel_mc_load.txt`: card that already holds that profile.
+  Loads it, then main menu (and level 1_1).
+
+They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
+
 ## Open blockers
 
 1. Crash after the difficulty screen: `FATAL: unmapped indirect call target 0x27BDFFC0
