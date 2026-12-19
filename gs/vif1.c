@@ -10,6 +10,7 @@
 static uint32_t g_vif1_stat = 0;
 static uint32_t g_vif1_mark = 0;
 static uint32_t g_vif1_code = 0;
+static uint32_t g_vif1_num = 0;
 static uint32_t g_vif1_cycle = 0;
 static uint32_t g_vif1_mask = 0;
 static uint32_t g_vif1_mode = 0;
@@ -27,8 +28,19 @@ static uint64_t g_vif1_direct_qwc = 0;
 static uint64_t g_vif1_mscal_cnt = 0;
 static int      g_vif1_irq_pending = 0;
 
+/* A VIF command whose data did not fit in one DMA transfer is kept here and completed with the
+ * next transfer (the VIF waits for more data on hardware). */
+static uint32_t *g_vif1_carry = NULL;
+static uint32_t  g_vif1_carry_len = 0, g_vif1_carry_cap = 0;
+
+/* MOH_VIF_STATS=1: command / unpack format histogram every 2000 DMA kicks */
+static int      g_vif_stats = -1;
+static uint64_t g_vst_cmd[128];
+static uint64_t g_vst_upk[32];  /* (cmd & 0x1F): m bit + vn/vl */
+static uint64_t g_vst_fill, g_vst_skip, g_vst_mode[4], g_vst_ibit, g_vst_carry, g_vst_badupk, g_vst_fbrst;
+
 void vif1_init(void) {
-    g_vif1_stat = g_vif1_mark = g_vif1_code = 0;
+    g_vif1_stat = g_vif1_mark = g_vif1_code = g_vif1_num = 0;
     g_vif1_cycle = g_vif1_mask = g_vif1_mode = 0;
     g_vif1_base = g_vif1_ofst = g_vif1_tops = g_vif1_itop = g_vif1_top = g_vif1_dbf = 0;
     memset(g_vif1_row, 0, sizeof(g_vif1_row));
@@ -36,19 +48,28 @@ void vif1_init(void) {
     vu1_init();
     g_vif1_kicks = g_vif1_direct_qwc = g_vif1_mscal_cnt = 0;
     g_vif1_irq_pending = 0;
+    g_vif1_carry_len = 0;
+    if (g_vif_stats < 0) {
+        const char *s = getenv("MOH_VIF_STATS");
+        g_vif_stats = (s && *s && *s != '0') ? 1 : 0;
+    }
 }
 
 uint32_t vif1_rd32(uint32_t phys) {
     switch (phys) {
-        case 0x10003C00u: return g_vif1_stat;
+        case 0x10003C00u: /* STAT: VPS=0 (idle, VU1 runs synchronously), MRK bit 6, DBF bit 7, FQC=0 */
+            return (g_vif1_stat & ~0x80u) | (g_vif1_dbf ? 0x80u : 0u);
         case 0x10003C30u: return g_vif1_mark;
         case 0x10003C40u: return g_vif1_cycle;
         case 0x10003C50u: return g_vif1_mode;
+        case 0x10003C60u: return g_vif1_num;
+        case 0x10003C70u: return g_vif1_mask;
         case 0x10003C80u: return g_vif1_code;
-        case 0x10003C90u: return g_vif1_itop;
+        case 0x10003C90u: return g_vif1_itop; /* ITOPS */
         case 0x10003CA0u: return g_vif1_base;
         case 0x10003CB0u: return g_vif1_ofst;
         case 0x10003CC0u: return g_vif1_tops;
+        case 0x10003CD0u: return g_vu1.itop;  /* ITOP latched at MSCAL */
         case 0x10003CE0u: return g_vif1_top;
         default: return 0;
     }
@@ -57,30 +78,183 @@ uint32_t vif1_rd32(uint32_t phys) {
 void vif1_wr32(uint32_t phys, uint32_t val) {
     switch (phys) {
         case 0x10003C10u: /* VIF1_FBRST */
-            if (val & 1u) vif1_init();
+            if (val & 1u) {
+                /* RST resets the VIF1 command state only: CYCLE/MASK/ROW/COL/BASE/OFST/TOPS and
+                 * VU1 code/data memory are kept (PCSX2 vif1FBRST) */
+                g_vif1_carry_len = 0;
+                g_vif1_stat &= ~(0x1F000000u | 0x800u | 0x100u | 0x400u | 0x200u | 0x3u);
+                g_vif1_irq_pending = 0;
+                g_vst_fbrst++;
+            }
+            if (val & 8u) g_vif1_stat &= ~0xF00u; /* STC: clear stall / interrupt status */
             break;
         case 0x10003C20u: /* VIF1_ERR */
             break;
         case 0x10003C30u: /* VIF1_MARK */
-            g_vif1_mark = val;
+            g_vif1_mark = val & 0xFFFFu;
             g_vif1_stat &= ~0x40u;
             break;
         default: break;
     }
 }
 
-static void vif1_parse_words(const uint32_t *words, uint32_t count) {
+static const uint32_t k_upk_elem_bytes[16] = {
+    4, 2, 1, 0,   /* S-32, S-16, S-8 */
+    8, 4, 2, 0,   /* V2 */
+    12, 6, 3, 0,  /* V3 */
+    16, 8, 4, 2   /* V4, V4-5 */
+};
+
+/* CL/WL of the CYCLE register. WL=0 means 256. CYCLE=0 (power-on value, before the first STCYCL)
+ * is treated as CL=WL=1: the game's boot-time UNPACKs carry full data with CYCLE still 0. */
+static void vif1_cycle_cl_wl(uint32_t *cl, uint32_t *wl) {
+    *cl = g_vif1_cycle & 0xFFu;
+    *wl = (g_vif1_cycle >> 8) & 0xFFu;
+    if (*cl == 0 && *wl == 0) { *cl = 1; *wl = 1; return; }
+    if (*wl == 0) *wl = 256u;
+}
+
+/* Number of 32-bit words of data that follow an UNPACK code */
+static uint32_t vif1_unpack_words(uint32_t cmd, uint32_t num, uint32_t cl, uint32_t wl) {
+    uint32_t eb = k_upk_elem_bytes[cmd & 0xFu];
+    uint32_t n;
+    if (wl <= cl) n = num;
+    else n = cl * (num / wl) + ((num % wl) < cl ? (num % wl) : cl);
+    return (n * eb + 3u) / 4u;
+}
+
+static inline uint32_t vif1_read_comp(const uint8_t *src, uint32_t byte_pos, uint32_t max_bytes, uint32_t vl, int usn) {
+    if (vl == 0) {
+        if (byte_pos + 4u > max_bytes) return 0;
+        uint32_t v; memcpy(&v, src + byte_pos, 4); return v;
+    } else if (vl == 1) {
+        if (byte_pos + 2u > max_bytes) return 0;
+        uint16_t h; memcpy(&h, src + byte_pos, 2);
+        return usn ? (uint32_t)h : (uint32_t)(int32_t)(int16_t)h;
+    } else {
+        if (byte_pos + 1u > max_bytes) return 0;
+        uint8_t b = src[byte_pos];
+        return usn ? (uint32_t)b : (uint32_t)(int32_t)(int8_t)b;
+    }
+}
+
+static void vif1_do_unpack(uint32_t cmd, uint32_t num_field, uint32_t imm, const uint32_t *data, uint32_t data_words) {
+    uint32_t vn  = (cmd >> 2) & 3u;
+    uint32_t vl  = cmd & 3u;
+    int      m   = (int)((cmd >> 4) & 1u);
+    int      usn = (int)((imm >> 14) & 1u);
+    int      flg = (int)((imm >> 15) & 1u);
+    uint32_t addr = (imm & 0x3FFu) + (flg ? g_vif1_tops : 0u);
+    uint32_t num  = (num_field == 0) ? 256u : num_field;
+    uint32_t cl, wl;
+    vif1_cycle_cl_wl(&cl, &wl);
+    uint32_t eb = k_upk_elem_bytes[cmd & 0xFu];
+    int fill = (cl < wl);
+    uint32_t mode = (vl == 3 && vn == 3) ? 0u : g_vif1_mode; /* V4-5 ignores MODE */
+
+    if (g_vif_stats > 0) {
+        g_vst_upk[cmd & 0x1Fu]++;
+        if (fill) g_vst_fill++; else if (cl > wl) g_vst_skip++;
+        g_vst_mode[g_vif1_mode & 3]++;
+        if (eb == 0) g_vst_badupk++;
+    }
+    if (eb == 0) return; /* invalid format (vl=3 with vn<3) */
+
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t max_bytes = data_words * 4u;
+    uint32_t byte_pos = 0;
+    uint32_t cyc = 0; /* position inside the CL/WL write cycle */
+
+    for (uint32_t e = 0; e < num; e++) {
+        uint32_t q[4];
+        if (vl == 3) { /* V4-5: 16-bit RGBA5551 */
+            uint32_t p = vif1_read_comp(src, byte_pos, max_bytes, 1, 1);
+            q[0] = (p & 31u) << 3;
+            q[1] = ((p >> 5) & 31u) << 3;
+            q[2] = ((p >> 10) & 31u) << 3;
+            q[3] = ((p >> 15) & 1u) << 7;
+        } else {
+            uint32_t cs = 4u >> vl; /* component size in bytes */
+            if (vn == 0) {          /* S: replicated */
+                q[0] = q[1] = q[2] = q[3] = vif1_read_comp(src, byte_pos, max_bytes, vl, usn);
+            } else if (vn == 1) {   /* V2: x y x y */
+                q[0] = q[2] = vif1_read_comp(src, byte_pos, max_bytes, vl, usn);
+                q[1] = q[3] = vif1_read_comp(src, byte_pos + cs, max_bytes, vl, usn);
+            } else {                /* V3: w = first component of the next vector; V4 */
+                for (uint32_t c = 0; c < 4; c++) q[c] = vif1_read_comp(src, byte_pos + c * cs, max_bytes, vl, usn);
+            }
+        }
+        uint32_t dst_idx = addr & 0x3FFu;
+        uint32_t wrow = cyc > 3u ? 3u : cyc; /* mask / COL row = position inside the write cycle */
+        uint32_t mrow = m ? (g_vif1_mask >> (wrow * 8u)) & 0xFFu : 0u;
+        for (int c = 0; c < 4; c++) {
+            uint32_t m_bits = (mrow >> (c * 2)) & 3u;
+            if (m_bits == 0) {
+                uint32_t v = q[c];
+                if (mode == 1) v += g_vif1_row[c];                               /* offset */
+                else if (mode == 2) { v += g_vif1_row[c]; g_vif1_row[c] = v; }   /* difference */
+                else if (mode == 3) g_vif1_row[c] = v;
+                g_vu1.mem[dst_idx].u[c] = v;
+            }
+            else if (m_bits == 1) g_vu1.mem[dst_idx].u[c] = g_vif1_row[c];
+            else if (m_bits == 2) g_vu1.mem[dst_idx].u[c] = g_vif1_col[wrow];
+            /* 3: write-protected */
+        }
+        addr++;
+        cyc++;
+        if (!fill) {
+            byte_pos += eb;
+            if (cyc >= wl) { addr += cl - wl; cyc = 0; }
+        } else {
+            if (cyc <= cl) byte_pos += eb; /* positions CL..WL-1 repeat the next (unconsumed) element */
+            if (cyc >= wl) cyc = 0;
+        }
+    }
+    g_vif1_num = 0;
+}
+
+
+/* Words a command needs including its code word; 0 if unknown (treated as 1). */
+static uint32_t vif1_cmd_words(uint32_t w) {
+    uint32_t cmd = (w >> 24) & 0x7Fu;
+    uint32_t num = (w >> 16) & 0xFFu;
+    uint32_t imm = w & 0xFFFFu;
+    if (cmd == 0x20) return 2;
+    if (cmd == 0x30 || cmd == 0x31) return 5;
+    if (cmd == 0x4A) return 1u + ((num == 0) ? 256u : num) * 2u;
+    if (cmd == 0x50 || cmd == 0x51) return 1u + ((imm == 0) ? 65536u : imm) * 4u;
+    if (cmd >= 0x60) {
+        uint32_t cl, wl;
+        vif1_cycle_cl_wl(&cl, &wl);
+        return 1u + vif1_unpack_words(cmd, (num == 0) ? 256u : num, cl, wl);
+    }
+    return 1;
+}
+
+/* Returns the number of words consumed; stops early (leaving the rest) if the last command is
+ * incomplete. */
+static uint32_t vif1_parse_words(const uint32_t *words, uint32_t count) {
     uint32_t i = 0;
     while (i < count) {
-        uint32_t w = words[i++];
+        uint32_t w = words[i];
+        uint32_t need = vif1_cmd_words(w);
+        if (need > count - i) return i; /* incomplete: wait for the next transfer */
+        i++;
         g_vif1_code = w;
-        if (w & 0x80000000u) {
-            g_vif1_irq_pending = 1;
-        }
         uint32_t cmd = (w >> 24) & 0x7Fu;
         uint32_t num = (w >> 16) & 0xFFu;
         uint32_t imm = w & 0xFFFFu;
+        if (w & 0x80000000u) {
+            g_vif1_irq_pending = 1;
+            g_vif1_stat |= 0x800u; /* INT */
+            if (g_vif_stats > 0) g_vst_ibit++;
+        }
+        if (g_vif_stats > 0) g_vst_cmd[cmd]++;
 
+        if (g_vif_stats > 0 && ((cmd > 0x07 && cmd < 0x10) || cmd == 0x12 || cmd == 0x16 || (cmd > 0x17 && cmd < 0x20) || (cmd > 0x20 && cmd < 0x30) || (cmd > 0x31 && cmd < 0x4A) || (cmd > 0x4A && cmd < 0x50) || (cmd > 0x51 && cmd < 0x60))) {
+            static int bad_shown = 0;
+            if (bad_shown++ < 20) printf("[VIFSTAT] invalid VIF code %08X at word %u/%u (prev code %08X)\n", w, i - 1u, count, i >= 2 ? words[i - 2] : 0);
+        }
         if (cmd == 0x00) { /* NOP */
             continue;
         } else if (cmd == 0x01) { /* STCYCL */
@@ -96,7 +270,7 @@ static void vif1_parse_words(const uint32_t *words, uint32_t count) {
         } else if (cmd == 0x05) { /* STMOD */
             g_vif1_mode = imm & 3u;
         } else if (cmd == 0x06) { /* MSKPATH3 */
-            /* ignore */
+            /* PATH3 masking has no effect: GIF transfers are processed synchronously */
         } else if (cmd == 0x07) { /* MARK */
             g_vif1_mark = imm;
             g_vif1_stat |= 0x40u;
@@ -112,104 +286,27 @@ static void vif1_parse_words(const uint32_t *words, uint32_t count) {
             g_vu1.itop = g_vif1_itop;
             vu1_run(imm, cmd == 0x17);
         } else if (cmd == 0x20) { /* STMASK */
-            if (i < count) g_vif1_mask = words[i++];
+            g_vif1_mask = words[i++];
         } else if (cmd == 0x30) { /* STROW */
-            for (int k = 0; k < 4 && i < count; k++) g_vif1_row[k] = words[i++];
+            for (int k = 0; k < 4; k++) g_vif1_row[k] = words[i++];
         } else if (cmd == 0x31) { /* STCOL */
-            for (int k = 0; k < 4 && i < count; k++) g_vif1_col[k] = words[i++];
+            for (int k = 0; k < 4; k++) g_vif1_col[k] = words[i++];
         } else if (cmd == 0x4A) { /* MPG: upload VU1 microcode */
-            uint32_t dw_cnt = (num == 0) ? 256u : num; /* 64-bit instructions */
-            uint32_t w_cnt = dw_cnt * 2u;
+            uint32_t w_cnt = need - 1u;
             uint32_t addr = (imm * 8u) & 0x3FFFu;
-            uint32_t avail = (i + w_cnt <= count) ? w_cnt : (count - i);
-            vu1_write_code(addr, (const uint8_t *)&words[i], avail * 4u);
-            i += avail;
-        } else if (cmd == 0x50 || cmd == 0x51) { /* DIRECT / DIRECTHL: feed GIF directly! */
-            uint32_t qwc = (imm == 0) ? 65536u : imm;
-            uint32_t w_cnt = qwc * 4u;
-            uint32_t avail_q = (count - i) / 4u;
-            if (qwc > avail_q) qwc = avail_q;
-            if (qwc > 0) {
-                g_vif1_direct_qwc += qwc;
-                gs_gif_feed((const uint8_t *)&words[i], qwc);
-            }
-            i += (w_cnt <= count - i) ? w_cnt : (count - i);
+            vu1_write_code(addr, (const uint8_t *)&words[i], w_cnt * 4u);
+            i += w_cnt;
+        } else if (cmd == 0x50 || cmd == 0x51) { /* DIRECT / DIRECTHL: feed GIF directly */
+            uint32_t qwc = (need - 1u) / 4u;
+            g_vif1_direct_qwc += qwc;
+            gs_gif_feed((const uint8_t *)&words[i], qwc);
+            i += need - 1u;
         } else if (cmd >= 0x60) { /* UNPACK -> VU1 data memory */
-            uint32_t vn  = (cmd >> 2) & 3u;
-            uint32_t vl  = cmd & 3u;
-            int      m   = (int)((cmd >> 4) & 1u);
-            int      usn = (int)((imm >> 14) & 1u);
-            int      flg = (int)((imm >> 15) & 1u);
-            uint32_t addr = (imm & 0x3FFu) + (flg ? g_vif1_tops : 0u);
-            uint32_t elems = (num == 0) ? 256u : num;
-            uint32_t comps = vn + 1u;
-            uint32_t cl = g_vif1_cycle & 0xFFu;
-            uint32_t wl = (g_vif1_cycle >> 8) & 0xFFu;
-            if (wl == 0) wl = 1;
-            if (cl == 0) cl = 1;
-
-            const uint8_t *src = (const uint8_t *)&words[i];
-            uint32_t max_bytes = (count - i) * 4u;
-            uint32_t byte_pos = 0;
-
-            for (uint32_t e = 0; e < elems; e++) {
-                uint32_t q[4] = {0, 0, 0, 0};
-                if (vl == 3) { /* V4-5: 16-bit RGBA5551 */
-                    if (byte_pos + 2u <= max_bytes) {
-                        uint16_t p;
-                        memcpy(&p, src + byte_pos, 2);
-                        byte_pos += 2u;
-                        q[0] = (p & 31u) << 3;
-                        q[1] = ((p >> 5) & 31u) << 3;
-                        q[2] = ((p >> 10) & 31u) << 3;
-                        q[3] = ((p >> 15) & 1u) << 7;
-                    }
-                } else {
-                    for (uint32_t c = 0; c < comps; c++) {
-                        uint32_t v = 0;
-                        if (vl == 0 && byte_pos + 4u <= max_bytes) {
-                            memcpy(&v, src + byte_pos, 4);
-                            byte_pos += 4u;
-                        } else if (vl == 1 && byte_pos + 2u <= max_bytes) {
-                            uint16_t h;
-                            memcpy(&h, src + byte_pos, 2);
-                            byte_pos += 2u;
-                            v = usn ? (uint32_t)h : (uint32_t)(int32_t)(int16_t)h;
-                        } else if (vl == 2 && byte_pos + 1u <= max_bytes) {
-                            uint8_t b = src[byte_pos++];
-                            v = usn ? (uint32_t)b : (uint32_t)(int32_t)(int8_t)b;
-                        }
-                        q[c] = v;
-                    }
-                    if (vn == 0) { q[1] = q[2] = q[3] = q[0]; } /* S-format replicates */
-                }
-                uint32_t dst_idx = addr & 0x3FFu;
-                uint32_t wrow = e % wl; /* mask / COL row = position inside the write cycle */
-                if (wrow > 3u) wrow = 3u;
-                for (int c = 0; c < 4; c++) {
-                    if (vl != 3 && vn < 3 && c > (int)vn && vn != 0) {
-                        /* V2/V3: lanes past the data keep memory contents unless masked */
-                        uint32_t mb = m ? ((g_vif1_mask >> (wrow * 8u + c * 2u)) & 3u) : 3u;
-                        if (mb == 1) g_vu1.mem[dst_idx].u[c] = g_vif1_row[c];
-                        else if (mb == 2) g_vu1.mem[dst_idx].u[c] = g_vif1_col[wrow];
-                        continue;
-                    }
-                    uint32_t m_bits = m ? ((g_vif1_mask >> (wrow * 8u + c * 2u)) & 3u) : 0u;
-                    if (m_bits == 0) {
-                        uint32_t v = q[c];
-                        if (g_vif1_mode == 1) v += g_vif1_row[c];                          /* offset */
-                        else if (g_vif1_mode == 2) { v += g_vif1_row[c]; g_vif1_row[c] = v; } /* difference */
-                        g_vu1.mem[dst_idx].u[c] = v;
-                    }
-                    else if (m_bits == 1) g_vu1.mem[dst_idx].u[c] = g_vif1_row[c];
-                    else if (m_bits == 2) g_vu1.mem[dst_idx].u[c] = g_vif1_col[wrow];
-                }
-                addr += (cl >= wl && ((e + 1u) % wl == 0)) ? (cl - wl + 1u) : 1u;
-            }
-            uint32_t w_cnt = (byte_pos + 3u) / 4u;
-            i += (w_cnt <= count - i) ? w_cnt : (count - i);
+            vif1_do_unpack(cmd, num, imm, &words[i], need - 1u);
+            i += need - 1u;
         }
     }
+    return i;
 }
 
 static uint32_t *g_vif1_stream = NULL;
@@ -230,90 +327,146 @@ static void vif1_stream_push(uint32_t *len_io, const void *src, uint32_t num_wor
     *len_io = need;
 }
 
+static void vif1_print_stats(void) {
+    printf("[VIFSTAT] kicks=%llu mscal=%llu direct_qwc=%llu cmds:", (unsigned long long)g_vif1_kicks,
+           (unsigned long long)g_vif1_mscal_cnt, (unsigned long long)g_vif1_direct_qwc);
+    for (int c = 0; c < 0x60; c++) if (g_vst_cmd[c]) printf(" %02X=%llu", c, (unsigned long long)g_vst_cmd[c]);
+    printf("\n[VIFSTAT] unpack:");
+    static const char *fmt[16] = { "S32","S16","S8","?3","V2_32","V2_16","V2_8","?7","V3_32","V3_16","V3_8","?B","V4_32","V4_16","V4_8","V4_5" };
+    for (int c = 0; c < 32; c++) if (g_vst_upk[c]) printf(" %s%s=%llu", fmt[c & 15], (c & 16) ? "m" : "", (unsigned long long)g_vst_upk[c]);
+    printf(" fill=%llu skip=%llu mode=%llu/%llu/%llu/%llu ibit=%llu carry=%llu bad=%llu fbrst_rst=%llu\n",
+           (unsigned long long)g_vst_fill, (unsigned long long)g_vst_skip,
+           (unsigned long long)g_vst_mode[0], (unsigned long long)g_vst_mode[1], (unsigned long long)g_vst_mode[2], (unsigned long long)g_vst_mode[3],
+           (unsigned long long)g_vst_ibit, (unsigned long long)g_vst_carry, (unsigned long long)g_vst_badupk, (unsigned long long)g_vst_fbrst);
+    fflush(stdout);
+}
+
 uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io) {
     g_vif1_kicks++;
     g_vif1_irq_pending = 0;
+    if (g_vif_stats < 0) {
+        const char *s = getenv("MOH_VIF_STATS");
+        g_vif_stats = (s && *s && *s != '0') ? 1 : 0;
+    }
+    {
+        static int trace_ui = -2;
+        if (trace_ui == -2) {
+            const char *s = getenv("MOH_VU_TRACE");
+            const char *u = getenv("MOH_VU_TRACE_UI");
+            trace_ui = (s && *s && *s != '0') ? (u ? (atoi(u) < 0 ? -3 : atoi(u)) : 3) : -1;
+        }
+        if (trace_ui == -3 && !g_vu1_trace_armed) g_vu1_trace_armed = 1; /* MOH_VU_TRACE_UI=-1: from boot */
+        if (trace_ui >= 0 && !g_vu1_trace_armed && ee_rd32(ctx, 0x004F0654u) == (uint32_t)trace_ui) {
+            g_vu1_trace_armed = 1;
+            printf("[VUTR] armed at VIF1 kick %llu\n", (unsigned long long)g_vif1_kicks);
+        }
+    }
 
     uint32_t mode = (chcr >> 2) & 3u;
     int tte = (int)((chcr >> 6) & 1u);
     int tie = (int)((chcr >> 7) & 1u);
     uint32_t last_tag_hi = 0x70000000u; /* default END tag */
+    uint32_t ret;
+
+    /* Unfinished command from the previous transfer goes first */
+    uint32_t stream_len = 0;
+    if (g_vif1_carry_len) {
+        vif1_stream_push(&stream_len, g_vif1_carry, g_vif1_carry_len);
+        g_vif1_carry_len = 0;
+    }
 
     if (mode == 0) { /* Normal mode */
         uint8_t *p = ee_ptr(ctx, madr);
-        if (p && qwc > 0) vif1_parse_words((const uint32_t *)p, qwc * 4u);
-        return (chcr & 0x0000FEFFu) | 0x70000000u;
-    }
+        if (p && qwc > 0) vif1_stream_push(&stream_len, p, qwc * 4u);
+        ret = (chcr & 0x0000FEFFu) | 0x70000000u;
+    } else {
+        /* Chain mode: flatten TTE + tag payloads into one contiguous VIF1 stream so DIRECT/UNPACK/MPG
+         * commands placed in TTE (tp+8) seamlessly consume the following REF/CNT payload! */
+        uint32_t cur_tadr = tadr_io ? *tadr_io : 0;
+        uint32_t call_stack[4] = {0};
+        int call_sp = 0;
+        int guard = 0;
+        while (guard++ < 8192) {
+            uint8_t *tp = ee_ptr(ctx, cur_tadr);
+            if (!tp) break;
+            uint64_t tag;
+            memcpy(&tag, tp, 8);
+            uint32_t t_qwc  = (uint32_t)(tag & 0xFFFFu);
+            uint32_t t_id   = (uint32_t)((tag >> 28) & 7u);
+            uint32_t t_irq  = (uint32_t)((tag >> 31) & 1u);
+            uint32_t t_addr = (uint32_t)((tag >> 32) & 0x7FFFFFF0u);
+            last_tag_hi = (uint32_t)(tag & 0xFFFF0000u);
 
-    /* Chain mode: flatten TTE + tag payloads into one contiguous VIF1 stream so DIRECT/UNPACK/MPG
-     * commands placed in TTE (tp+8) seamlessly consume the following REF/CNT payload! */
-    uint32_t stream_len = 0;
-    uint32_t cur_tadr = tadr_io ? *tadr_io : 0;
-    uint32_t call_stack[4] = {0};
-    int call_sp = 0;
-    int guard = 0;
-    while (guard++ < 8192) {
-        uint8_t *tp = ee_ptr(ctx, cur_tadr);
-        if (!tp) break;
-        uint64_t tag;
-        memcpy(&tag, tp, 8);
-        uint32_t t_qwc  = (uint32_t)(tag & 0xFFFFu);
-        uint32_t t_id   = (uint32_t)((tag >> 28) & 7u);
-        uint32_t t_irq  = (uint32_t)((tag >> 31) & 1u);
-        uint32_t t_addr = (uint32_t)((tag >> 32) & 0x7FFFFFF0u);
-        last_tag_hi = (uint32_t)(tag & 0xFFFF0000u);
+            if (tte) {
+                vif1_stream_push(&stream_len, tp + 8, 2);
+            }
 
-        if (tte) {
-            vif1_stream_push(&stream_len, tp + 8, 2);
+            int ended = 0;
+            if (t_id == 0) { /* REFE */
+                uint8_t *dp = ee_ptr(ctx, t_addr);
+                if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
+                cur_tadr += 16u;
+                ended = 1;
+            } else if (t_id == 1) { /* CNT */
+                if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
+                cur_tadr += 16u + t_qwc * 16u;
+            } else if (t_id == 2) { /* NEXT */
+                if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
+                cur_tadr = t_addr;
+            } else if (t_id == 3 || t_id == 4) { /* REF / REFS */
+                uint8_t *dp = ee_ptr(ctx, t_addr);
+                if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
+                cur_tadr += 16u;
+            } else if (t_id == 5) { /* CALL */
+                if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
+                if (call_sp < 4) call_stack[call_sp++] = cur_tadr + 16u + t_qwc * 16u;
+                cur_tadr = t_addr;
+            } else if (t_id == 6) { /* RET */
+                if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
+                if (call_sp > 0) cur_tadr = call_stack[--call_sp];
+                else ended = 1;
+            } else if (t_id == 7) { /* END */
+                if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
+                cur_tadr += 16u + t_qwc * 16u;
+                ended = 1;
+            }
+
+            if (tadr_io) *tadr_io = cur_tadr;
+
+            if (ended || (tie && t_irq)) {
+                break;
+            }
         }
-
-        int ended = 0;
-        if (t_id == 0) { /* REFE */
-            uint8_t *dp = ee_ptr(ctx, t_addr);
-            if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
-            cur_tadr += 16u;
-            ended = 1;
-        } else if (t_id == 1) { /* CNT */
-            if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
-            cur_tadr += 16u + t_qwc * 16u;
-        } else if (t_id == 2) { /* NEXT */
-            if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
-            cur_tadr = t_addr;
-        } else if (t_id == 3 || t_id == 4) { /* REF / REFS */
-            uint8_t *dp = ee_ptr(ctx, t_addr);
-            if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
-            cur_tadr += 16u;
-        } else if (t_id == 5) { /* CALL */
-            if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
-            if (call_sp < 4) call_stack[call_sp++] = cur_tadr + 16u + t_qwc * 16u;
-            cur_tadr = t_addr;
-        } else if (t_id == 6) { /* RET */
-            if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
-            if (call_sp > 0) cur_tadr = call_stack[--call_sp];
-            else ended = 1;
-        } else if (t_id == 7) { /* END */
-            if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
-            cur_tadr += 16u + t_qwc * 16u;
-            ended = 1;
-        }
-
-        if (tadr_io) *tadr_io = cur_tadr;
-
-        if (ended || (tie && t_irq)) {
-            break;
-        }
+        /* Return updated CHCR: STR=0 (idle), upper 16 bits = ACTUAL last DMA tag (bit 31 = t_irq) */
+        ret = (chcr & 0x0000FEFFu) | last_tag_hi;
     }
 
     if (stream_len > 0) {
-        vif1_parse_words(g_vif1_stream, stream_len);
+        uint32_t used = vif1_parse_words(g_vif1_stream, stream_len);
+        if (used < stream_len) {
+            uint32_t rest = stream_len - used;
+            if (rest > g_vif1_carry_cap) {
+                uint32_t *nb = (uint32_t *)realloc(g_vif1_carry, (size_t)rest * 4u);
+                if (nb) { g_vif1_carry = nb; g_vif1_carry_cap = rest; }
+            }
+            if (rest <= g_vif1_carry_cap) {
+                memcpy(g_vif1_carry, g_vif1_stream + used, (size_t)rest * 4u);
+                g_vif1_carry_len = rest;
+            }
+            if (g_vif_stats > 0) {
+                g_vst_carry++;
+                printf("[VIFSTAT] carry: code %08X needs %u words, %u available (kick %llu)\n", g_vif1_stream[used],
+                       vif1_cmd_words(g_vif1_stream[used]), rest, (unsigned long long)g_vif1_kicks);
+            }
+        }
     }
 
     if (g_vif1_irq_pending) {
         moh_fire_intc(ctx, 5u);
     }
 
-    /* Return updated CHCR: STR=0 (idle), upper 16 bits = ACTUAL last DMA tag (bit 31 = t_irq) */
-    return (chcr & 0x0000FEFFu) | last_tag_hi;
+    if (g_vif_stats > 0 && (g_vif1_kicks % 2000u) == 0) vif1_print_stats();
+    return ret;
 }
 
 uint64_t vif1_get_kick_count(void) { return g_vif1_kicks; }
