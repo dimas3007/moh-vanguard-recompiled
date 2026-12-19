@@ -1096,6 +1096,7 @@ struct MohApp {
     _fb_cb: FrameCallback,
     input: *mut MohFpsInput,
     keys_wasd: [bool; 4],
+    keys_look: [bool; 4],
     mouse_captured: bool,
     fullscreen: bool,
     cursor_norm: (f32, f32),
@@ -1105,7 +1106,94 @@ struct MohApp {
     left_click_bits: u16,
 }
 
+// DualShock 2 button bits as used by MohFpsInput.pad_buttons (active-high here; the HLE pad
+// code inverts them): SELECT L3 R3 START UP RIGHT DOWN LEFT L2 R2 L1 R1 TRI CIRCLE CROSS SQUARE.
+const PAD_SELECT: u16 = 1 << 0;
+const PAD_L3: u16 = 1 << 1;
+const PAD_R3: u16 = 1 << 2;
+const PAD_START: u16 = 1 << 3;
+const PAD_UP: u16 = 1 << 4;
+const PAD_RIGHT: u16 = 1 << 5;
+const PAD_DOWN: u16 = 1 << 6;
+const PAD_LEFT: u16 = 1 << 7;
+const PAD_L2: u16 = 1 << 8;
+const PAD_R2: u16 = 1 << 9;
+const PAD_L1: u16 = 1 << 10;
+const PAD_R1: u16 = 1 << 11;
+const PAD_TRIANGLE: u16 = 1 << 12;
+const PAD_CIRCLE: u16 = 1 << 13;
+const PAD_CROSS: u16 = 1 << 14;
+const PAD_SQUARE: u16 = 1 << 15;
+
+/// Keyboard -> pad button. WASD always drive the left stick; in menu mode (cursor free) they
+/// also press the D-pad so menus can be walked with them.
+///   Space: CROSS (jump / accept)      C, Left Ctrl, Backspace: CIRCLE (crouch / back)
+///   R: SQUARE (reload)                E, F: TRIANGLE (use / switch weapon)
+///   G: R2 (grenade)   Q: L2   Left Shift: L3 (sprint)   V: R3 (melee)
+///   Enter, P: START   Tab: SELECT   1-4: D-pad   Escape (cursor free): CIRCLE
+///   Arrows: D-pad with the cursor free, right stick (look) when the mouse is captured.
+fn key_bit(code: KeyCode, captured: bool) -> u16 {
+    match code {
+        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyP => PAD_START,
+        KeyCode::Tab => PAD_SELECT,
+        KeyCode::Space => PAD_CROSS,
+        KeyCode::KeyR => PAD_SQUARE,
+        KeyCode::KeyC | KeyCode::ControlLeft | KeyCode::Backspace => PAD_CIRCLE,
+        KeyCode::Escape => PAD_CIRCLE,
+        KeyCode::KeyE | KeyCode::KeyF => PAD_TRIANGLE,
+        KeyCode::KeyG => PAD_R2,
+        KeyCode::KeyQ => PAD_L2,
+        KeyCode::ShiftLeft => PAD_L3,
+        KeyCode::KeyV => PAD_R3,
+        KeyCode::Digit1 => PAD_UP,
+        KeyCode::Digit2 => PAD_RIGHT,
+        KeyCode::Digit3 => PAD_DOWN,
+        KeyCode::Digit4 => PAD_LEFT,
+        // Captured (FPS) mode: arrows are keyboard look on the right stick instead.
+        KeyCode::ArrowUp if !captured => PAD_UP,
+        KeyCode::ArrowRight if !captured => PAD_RIGHT,
+        KeyCode::ArrowDown if !captured => PAD_DOWN,
+        KeyCode::ArrowLeft if !captured => PAD_LEFT,
+        KeyCode::KeyW if !captured => PAD_UP,
+        KeyCode::KeyD if !captured => PAD_RIGHT,
+        KeyCode::KeyS if !captured => PAD_DOWN,
+        KeyCode::KeyA if !captured => PAD_LEFT,
+        _ => 0,
+    }
+}
+
 impl MohApp {
+    /// Drop every held input (focus loss, capture toggle) so no key stays stuck down.
+    fn release_all(&mut self) {
+        self.keys_wasd = [false; 4];
+        self.keys_look = [false; 4];
+        self.wheel_bit = 0;
+        self.wheel_pulse_frames = 0;
+        self.left_click_bits = 0;
+        if !self.input.is_null() {
+            unsafe {
+                (*self.input).pad_buttons = 0;
+                (*self.input).lx = 0.0;
+                (*self.input).ly = 0.0;
+                (*self.input).rx = 0.0;
+                (*self.input).ry = 0.0;
+                (*self.input).mouse_dx = 0.0;
+                (*self.input).mouse_dy = 0.0;
+            }
+        }
+    }
+
+    /// Short button pulse (mouse wheel): held for a few presenter frames, then released.
+    fn pulse(&mut self, bit: u16) {
+        if self.input.is_null() { return; }
+        unsafe {
+            if self.wheel_bit != 0 { (*self.input).pad_buttons &= !self.wheel_bit; }
+            (*self.input).pad_buttons |= bit;
+        }
+        self.wheel_bit = bit;
+        self.wheel_pulse_frames = 6;
+    }
+
     fn set_fps_capture(&mut self, enable: bool) {
         if let Some(gpu) = &self.gpu {
             if enable {
@@ -1119,6 +1207,8 @@ impl MohApp {
             }
             self.mouse_captured = enable;
         }
+        // WASD switch between D-pad and stick-only with the mode: start clean.
+        self.release_all();
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1175,22 +1265,21 @@ impl ApplicationHandler for MohApp {
                     (position.y as f32 / self.win_size.1).clamp(0.0, 1.0),
                 );
             }
+            WindowEvent::Focused(false) => {
+                // Alt-Tab etc.: key-up events go to the other window, so drop everything.
+                if self.mouse_captured { self.set_fps_capture(false); } else { self.release_all(); }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.mouse_captured && !self.input.is_null() {
+                if !self.input.is_null() {
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32,
                     };
                     if dy.abs() > 0.01 {
-                        let bit = if dy > 0.0 { 1u16 << 4 } else { 1u16 << 6 };
-                        unsafe {
-                            if self.wheel_bit != 0 {
-                                (*self.input).pad_buttons &= !self.wheel_bit;
-                            }
-                            (*self.input).pad_buttons |= bit;
-                        }
-                        self.wheel_bit = bit;
-                        self.wheel_pulse_frames = 4;
+                        // Menu mode: D-pad up/down. FPS mode: TRIANGLE (switch weapon).
+                        let bit = if self.mouse_captured { PAD_TRIANGLE }
+                                  else if dy > 0.0 { PAD_UP } else { PAD_DOWN };
+                        self.pulse(bit);
                     }
                 }
             }
@@ -1203,8 +1292,10 @@ impl ApplicationHandler for MohApp {
                 if !self.input.is_null() {
                     if self.mouse_captured {
                         let bit: u16 = match button {
-                            MouseButton::Left => 1 << 11,  // R1 (Fire)
-                            MouseButton::Right => 1 << 10, // L1 (ADS / Aim)
+                            MouseButton::Left => PAD_R1,    // fire
+                            MouseButton::Right => PAD_L1,   // aim down sights
+                            MouseButton::Back => PAD_L2,
+                            MouseButton::Forward => PAD_R2, // grenade
                             _ => 0,
                         };
                         unsafe {
@@ -1218,9 +1309,9 @@ impl ApplicationHandler for MohApp {
                                     let (cx, cy) = self.cursor_norm;
                                     // Aspect-correct 16:9 hit-box for "Yes" button on right half of dialogue
                                     let bits = if cx >= 0.52 && cx <= 0.72 && cy >= 0.54 && cy <= 0.72 {
-                                        1u16 << 13
+                                        PAD_CIRCLE
                                     } else {
-                                        1u16 << 14
+                                        PAD_CROSS
                                     };
                                     self.left_click_bits = bits;
                                     unsafe { (*self.input).pad_buttons |= bits; }
@@ -1230,7 +1321,7 @@ impl ApplicationHandler for MohApp {
                                 }
                             }
                             MouseButton::Right => {
-                                let bit = 1u16 << 13;
+                                let bit = PAD_CIRCLE;
                                 unsafe {
                                     if pressed { (*self.input).pad_buttons |= bit; }
                                     else { (*self.input).pad_buttons &= !bit; }
@@ -1261,28 +1352,15 @@ impl ApplicationHandler for MohApp {
                         KeyCode::KeyS => self.keys_wasd[1] = pressed,
                         KeyCode::KeyA => self.keys_wasd[2] = pressed,
                         KeyCode::KeyD => self.keys_wasd[3] = pressed,
+                        KeyCode::ArrowUp => self.keys_look[0] = pressed && self.mouse_captured,
+                        KeyCode::ArrowDown => self.keys_look[1] = pressed && self.mouse_captured,
+                        KeyCode::ArrowLeft => self.keys_look[2] = pressed && self.mouse_captured,
+                        KeyCode::ArrowRight => self.keys_look[3] = pressed && self.mouse_captured,
                         _ => {}
                     }
+                    if event.repeat { return; }
                     if !self.input.is_null() {
-                        let bit: u16 = match code {
-                            KeyCode::Enter | KeyCode::NumpadEnter => 1 << 3,
-                            KeyCode::KeyP => 1 << 3,
-                            KeyCode::Tab => 1 << 0,
-                            KeyCode::Space => 1 << 14,
-                            KeyCode::KeyR => 1 << 15,
-                            KeyCode::KeyC | KeyCode::ControlLeft | KeyCode::Backspace => 1 << 13,
-                            KeyCode::Escape => 1 << 13,
-                            KeyCode::KeyE | KeyCode::KeyF => 1 << 12,
-                            KeyCode::ArrowUp => 1 << 4,
-                            KeyCode::ArrowRight => 1 << 5,
-                            KeyCode::ArrowDown => 1 << 6,
-                            KeyCode::ArrowLeft => 1 << 7,
-                            KeyCode::KeyW if !self.mouse_captured => 1 << 4,
-                            KeyCode::KeyD if !self.mouse_captured => 1 << 5,
-                            KeyCode::KeyS if !self.mouse_captured => 1 << 6,
-                            KeyCode::KeyA if !self.mouse_captured => 1 << 7,
-                            _ => 0,
-                        };
+                        let bit = key_bit(code, self.mouse_captured);
                         unsafe {
                             if pressed { (*self.input).pad_buttons |= bit; }
                             else { (*self.input).pad_buttons &= !bit; }
@@ -1290,6 +1368,11 @@ impl ApplicationHandler for MohApp {
                                 - (if self.keys_wasd[0] { 1.0 } else { 0.0 });
                             (*self.input).lx = (if self.keys_wasd[3] { 1.0 } else { 0.0 })
                                 - (if self.keys_wasd[2] { 1.0 } else { 0.0 });
+                            // Keyboard look (captured mode); mouse motion adds on top in the HLE.
+                            (*self.input).ry = (if self.keys_look[1] { 1.0 } else { 0.0 })
+                                - (if self.keys_look[0] { 1.0 } else { 0.0 });
+                            (*self.input).rx = (if self.keys_look[3] { 1.0 } else { 0.0 })
+                                - (if self.keys_look[2] { 1.0 } else { 0.0 });
                         }
                     }
                 }
@@ -1352,6 +1435,7 @@ pub extern "C" fn moh_render_run_window(fb_cb: FrameCallback, input: *mut MohFps
         _fb_cb: fb_cb,
         input,
         keys_wasd: [false; 4],
+        keys_look: [false; 4],
         mouse_captured: false,
         fullscreen: false,
         cursor_norm: (0.5, 0.5),

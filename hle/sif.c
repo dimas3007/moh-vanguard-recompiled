@@ -17,8 +17,9 @@ MohFpsInput g_moh_fps_input = { 0.0f, 0.0f, 0.0022f, 0.0011f, 0, 0, 0.0f, 0.0f, 
 /* Tracked DualShock 2 DMA buffers registered via PADMAN PAD_OPEN (up to 2 ports) */
 static uint32_t g_pad_dma_buf[2] = { 0, 0 };
 
+/* DualShock 2 stick byte: 0x00 = left/up, 0x80 = centre, 0xFF = right/down. */
 static inline uint8_t clamp_stick(float v) {
-    int iv = 128 + (int)(v * 127.0f);
+    int iv = (int)((v + 1.0f) * 127.5f + 0.5f); /* -1 -> 0, 0 -> 128, 1 -> 255 */
     if (iv < 0) iv = 0;
     if (iv > 255) iv = 255;
     return (uint8_t)iv;
@@ -32,14 +33,14 @@ void hle_pad_refresh(EEContext *ctx) {
     float dy = g_moh_fps_input.mouse_dy;
     g_moh_fps_input.mouse_dx *= 0.25f;
     g_moh_fps_input.mouse_dy *= 0.25f;
-    float rx = dx * 0.08f;
-    float ry = dy * 0.08f;
+    /* rx/ry hold the direct right-stick value (script "stick", arrow-key look); mouse motion
+     * adds on top. Not written back, so a held stick value is not overwritten each tick. */
+    float rx = g_moh_fps_input.rx + dx * 0.08f;
+    float ry = g_moh_fps_input.ry + dy * 0.08f;
     if (rx < -1.0f) rx = -1.0f;
     if (rx >  1.0f) rx =  1.0f;
     if (ry < -1.0f) ry = -1.0f;
     if (ry >  1.0f) ry =  1.0f;
-    g_moh_fps_input.rx = rx;
-    g_moh_fps_input.ry = ry;
 
     uint16_t raw_btns = g_moh_fps_input.pad_buttons;
     /* Context-aware Enter (START bit 3):

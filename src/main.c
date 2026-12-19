@@ -34,6 +34,20 @@ void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *r
                 g_crash_ctx->r[4].u32[0], g_crash_ctx->r[5].u32[0], g_crash_ctx->r[2].u32[0],
                 (unsigned long long)g_crash_ctx->syscall_count);
     }
+    if (g_crash_ctx) {
+        /* Guest call chain hint: code addresses found on the guest stack (return addresses). */
+        uint32_t sp = g_crash_ctx->r[29].u32[0];
+        int found = 0;
+        fprintf(stderr, "Guest stack code ptrs:");
+        for (uint32_t off = 0; off < 0x1000u && found < 48; off += 4) {
+            uint32_t v = ee_rd32(g_crash_ctx, sp + off);
+            if (v >= 0x0010A000u && v < 0x004ED870u && (v & 3u) == 0) {
+                fprintf(stderr, " %X:%08X", off, v);
+                found++;
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     fflush(stderr);
     if (f) {
         fprintf(f, "\n=== [MOH CRASH: %s] ===\n", reason);
@@ -116,8 +130,15 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   wait <ms>                 sleep
  *   frames <n>                wait for n game frames (GIF kicks)
  *   press <button> [hold_ms]  tap a pad button (default hold 200 ms)
+ *   hold <button>             press and keep a pad button down
+ *   release <button>|all      let go of a held button (all: every button, sticks centred)
+ *   stick <lx> <ly> <rx> <ry> set both analog sticks, each axis -1..1 (0 = centre;
+ *                             ly -1 = forward/up, rx +1 = turn right); stays until changed
  *   dump <path.ppm>           dump the current framebuffer
  *   state                     print watchdog snapshot + threads
+ *   pad                       print the game's port-0 pad record (type, state, buttons, sticks)
+ *   memdump <addr> <len> <f>  write <len> bytes of guest RAM at <addr> (hex) to file <f>
+ *   live <file>               continue with commands appended to <file> as they arrive
  *   exit                      quit the process
  * Buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square */
 static const char *g_script_path = NULL;
@@ -135,7 +156,14 @@ static DWORD WINAPI script_driver(LPVOID param) {
     if (!f) { fprintf(stderr, "[SCRIPT] cannot open %s\n", g_script_path); ExitProcess(2); }
     char line[512];
     DWORD t0 = GetTickCount();
-    while (fgets(line, sizeof(line), f)) {
+    int live = 0;
+    for (;;) {
+        if (!fgets(line, sizeof(line), f)) {
+            if (!live) break;
+            clearerr(f); /* live mode: wait for more lines to be appended */
+            Sleep(250);
+            continue;
+        }
         char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
         char cmd[64] = {0}, arg[400] = {0};
@@ -158,6 +186,26 @@ static DWORD WINAPI script_driver(LPVOID param) {
             g_moh_fps_input.pad_buttons |= (uint16_t)(1u << bit);
             Sleep((DWORD)hold);
             g_moh_fps_input.pad_buttons &= (uint16_t)~(1u << bit);
+        } else if (strcmp(cmd, "hold") == 0 || strcmp(cmd, "release") == 0) {
+            int down = (cmd[0] == 'h');
+            if (!down && _stricmp(arg, "all") == 0) {
+                g_moh_fps_input.pad_buttons = 0;
+                g_moh_fps_input.lx = g_moh_fps_input.ly = 0.0f;
+                g_moh_fps_input.rx = g_moh_fps_input.ry = 0.0f;
+                continue;
+            }
+            int bit = script_button_bit(arg);
+            if (bit < 0) { fprintf(stderr, "[SCRIPT] unknown button %s\n", arg); continue; }
+            if (down) g_moh_fps_input.pad_buttons |= (uint16_t)(1u << bit);
+            else      g_moh_fps_input.pad_buttons &= (uint16_t)~(1u << bit);
+        } else if (strcmp(cmd, "stick") == 0) {
+            float lx = 0, ly = 0, rx = 0, ry = 0;
+            if (sscanf(line, "%*s %f %f %f %f", &lx, &ly, &rx, &ry) < 2) {
+                fprintf(stderr, "[SCRIPT] stick needs <lx> <ly> [<rx> <ry>]\n");
+                continue;
+            }
+            g_moh_fps_input.lx = lx; g_moh_fps_input.ly = ly;
+            g_moh_fps_input.rx = rx; g_moh_fps_input.ry = ry;
         } else if (strcmp(cmd, "dump") == 0) {
             gs_dump_ppm(arg);
         } else if (strcmp(cmd, "dumpfb") == 0) { /* dumpfb <fbp hex> <path> [fbw]: raw PSMCT32 buffer, 640x448 */
@@ -170,6 +218,30 @@ static DWORD WINAPI script_driver(LPVOID param) {
                    ctx->r[31].u32[0], ctx->r[29].u32[0], (unsigned long long)ctx->syscall_count,
                    (unsigned long long)gs_get_kick_count(), (unsigned long long)gs_get_draw_count());
             moh_dump_threads();
+        } else if (strcmp(cmd, "pad") == 0) { /* game-side pad record, port 0 slot 0 (fn_00354B50) */
+            printf("[SCRIPT] pad0 rec @0x0064AA80:");
+            for (int i = 0; i < 32; i++) printf(" %02X", ee_rd8(ctx, 0x0064AA80u + (uint32_t)i));
+            printf("\n");
+        } else if (strcmp(cmd, "memdump") == 0) { /* memdump <addr hex> <len hex> <file>: raw guest RAM */
+            unsigned addr = 0, len = 0;
+            char path[400] = {0};
+            if (sscanf(line, "%*s %x %x %399[^\r\n]", &addr, &len, path) == 3) {
+                FILE *mf = fopen(path, "wb");
+                if (mf) {
+                    for (unsigned i = 0; i < len; i++) fputc(ee_rd8(ctx, addr + i), mf);
+                    fclose(mf);
+                }
+            }
+        } else if (strcmp(cmd, "live") == 0) {
+            /* live <file>: keep reading commands appended to <file> (interactive control). */
+            char path[512] = {0};
+            if (sscanf(line, "%*s %511[^\r\n]", path) == 1) {
+                FILE *lf = fopen(path, "r");
+                if (!lf) { fprintf(stderr, "[SCRIPT] cannot open live file %s\n", path); continue; }
+                fclose(f);
+                f = lf;
+                live = 1;
+            }
         } else if (strcmp(cmd, "exit") == 0) {
             break;
         }
