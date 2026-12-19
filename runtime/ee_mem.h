@@ -19,14 +19,18 @@ extern uint8_t g_ee_spr[EE_SPR_SIZE];
 
 /* RAM (any KSEG/uncached mirror of 0x00000000..0x01FFFFFF) and scratchpad
  * (0x70000000..0x70003FFF) are disjoint after the 0x1FFFFFFF mask, so test RAM first. */
-#define EE_IS_RAM(addr) (((addr) & 0x1FFFFFFFu) < EE_RAM_SIZE)
+/* 0x20000000 (uncached) and 0x30000000 (uncached accelerated) mirror RAM too: mask 0x0FFFFFFF
+ * there, or 0x3xxxxxxx would become 0x1xxxxxxx and fall into MMIO (the movie player writes its
+ * bitstream there, with sb/sw/sd/sq). */
+#define EE_PHYS_MASK(addr) ((((addr) >> 29) == 1u) ? 0x0FFFFFFFu : 0x1FFFFFFFu)
+#define EE_IS_RAM(addr) (((addr) & EE_PHYS_MASK(addr)) < EE_RAM_SIZE)
 #define EE_RAM_PTR(addr) (g_ee_ram + ((addr) & (EE_RAM_SIZE - 1u)))
 #define EE_IS_SPR(addr) (((addr) & 0xFFFFC000u) == 0x70000000u)
 #define EE_SPR_PTR(addr) (g_ee_spr + ((addr) & (EE_SPR_SIZE - 1u)))
 
 static inline uint8_t *ee_ptr(EEContext *ctx, uint32_t addr) {
-    /* Strip uncached / KSEG0 / KSEG1 mirrors */
-    uint32_t phys = addr & 0x1FFFFFFFu;
+    /* Strip uncached / KSEG0 / KSEG1 mirrors (and the 0x2/0x3 uncached RAM mirrors) */
+    uint32_t phys = addr & EE_PHYS_MASK(addr);
     if (EE_LIKELY(phys < EE_RAM_SIZE)) {
         return ctx->ram + phys;
     }

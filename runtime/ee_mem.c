@@ -5,6 +5,7 @@
 #include "ee_mem.h"
 #include "gs.h"
 #include "vif1.h"
+#include "ipu.h"
 
 /* Guest EE RAM (32 MB) and scratchpad (16 KB); main() points ctx->ram / ctx->spr here. */
 __attribute__((aligned(4096))) uint8_t g_ee_ram[EE_RAM_SIZE];
@@ -28,7 +29,9 @@ static SprDmaChan g_dma_spr[2]; /* [0] = ch8 fromSPR, [1] = ch9 toSPR */
 
 static void spr_dma_copy(EEContext *ctx, int to_spr, uint32_t madr, uint32_t sadr, uint32_t qwc) {
     for (uint32_t i = 0; i < qwc; i++) {
-        uint8_t *m = ee_ptr(ctx, madr + i * 16u);
+        uint32_t ma = (madr + i * 16u) & ~15u;
+        /* MADR bit 31 selects the scratchpad for any DMA channel (PCSX2 dmaGetAddr) */
+        uint8_t *m = (ma & 0x80000000u) ? ctx->spr + (ma & (EE_SPR_SIZE - 16u)) : ee_ptr(ctx, ma);
         uint8_t *sp = ctx->spr + ((sadr + i * 16u) & (EE_SPR_SIZE - 16u));
         if (!m) continue;
         if (to_spr) memcpy(sp, m, 16); else memcpy(m, sp, 16);
@@ -142,6 +145,12 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
     uint32_t phys = addr & 0x1FFFFFFFu;
     (void)ctx;
 
+    /* IPU, IPU FIFOs, IPU DMA ch3/ch4 and scratchpad DMA ch8/ch9 (hle/ipu.c) */
+    if (ipu_owns_addr(phys)) {
+        uint32_t v;
+        if (ipu_mmio_rd32(ctx, phys, &v)) return v;
+    }
+
     /* EE Timers T0..T3 */
     if (phys <= 0x10001830u && (phys & 0xFFFF0000u) == 0x10000000u) {
         int idx = (phys >> 11) & 3;
@@ -248,6 +257,8 @@ uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr) {
 
 void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     uint32_t phys = addr & 0x1FFFFFFFu;
+
+    if (ipu_owns_addr(phys) && ipu_mmio_wr32(ctx, phys, val)) return;
 
     if (phys <= 0x10001830u && (phys & 0xFFFF0000u) == 0x10000000u) {
         int idx = (phys >> 11) & 3;
@@ -363,6 +374,7 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
 void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
     uint32_t phys = addr & 0x1FFFFFFFu;
     (void)ctx;
+    if (ipu_owns_addr(phys) && ipu_mmio_wr64(ctx, phys, val)) return;
     if ((phys & 0xFFFF0000u) == 0x12000000u) {
         gs_priv_wr64(phys, val);
         return;
