@@ -1,16 +1,20 @@
-# Status (2026-12-18)
+# Status (2026-12-19, after merging the ten area branches)
 
 ## What runs
 
-Boot, EA logo, "PRESS ANY BUTTON", profile creation, the memory card dialogs, the main menu and
-the difficulty screen. Reproduce headless with a script (see `src/main.c`, `--script`):
+Boot, EA logo movie (with `MOH_FMV=1`), "PRESS ANY BUTTON", profile creation and loading on the
+emulated memory card, the main menu, difficulty select, the level 1_1 loading screens (clean
+story text), and level 1_1 itself: the "July 10, 1943 / Somewhere off the coast of Sicily"
+captions, then in-game tutorial prompts ("Press .. to Flare Chute", "Press .. to Change
+Weapons") and the pause menu (MISSION OBJECTIVES). The old level-entry crash (null call at
+`ra=0x004173EC`, a Lua error thrown without a setjmp frame) is fixed by the setjmp/longjmp bridge;
+a 10-minute in-level run ends cleanly. Music and UI/level sound render through the emulated
+SNDDRV (check with `MOH_AUDIO_WAV=<file>`).
 
-    build\moh_vanguard.exe --script walk.txt
-
-Script commands: `wait <ms>`, `press <button> [hold_ms]`, `dump <file.ppm>`, `state`, `exit`.
-In the Yes/No dialogs (`ui_state` 12 at `0x004F0654`) CIRCLE answers Yes and CROSS answers No;
-START is remapped to CIRCLE there by `hle_pad_refresh`. Boot takes about 20 s before the first
-input is read, and every menu step needs 3 to 5 s; timing varies with host CPU load.
+Reproduce headless with a script (see `src/main.c`, `--script`), for example
+`tools/test/tolevel_mc_new.txt` with an empty `MOH_MEMCARD_DIR` (see "Memory card" below).
+Script commands: `wait`, `frames`, `press`, `hold`, `release`, `stick`, `pad`, `peek`, `dump`,
+`dumpfb`, `memdump`, `state`, `perf`, `prof`, `live`, `exit`.
 
 ## Fixed
 
@@ -47,20 +51,14 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 
 ## Open blockers
 
-1. Crash after the difficulty screen: `FATAL: unmapped indirect call target 0x27BDFFC0
-   (ra=0x00367390)`. `fn_003672F8` frees a resource's child lists; its loop count comes from
-   `fn_00370858` (big-endian read) and was `0x46580000` (a float), so the loop ran past the list.
-   The object at `s2` (`0x0066DF90`) holds stale data: likely a use-after-free or a race. Not
-   reproduced every run. Suspects: the 100 Hz `moh_t1_tick_thread`, which writes guest RAM
-   (`0x00510A14`, `0x00510A18`, `0x004EDB10`, the EAGL vblank counter, the pad buffers) from a
-   second host thread while the game thread runs; and the fiber scheduler's thread switches.
-   A PCSX2 trace of the same path would settle it (downhill-revived finding 024 does this).
-2. Graphics. The software GS (headless, `--headless`/`--script`) ignores `FRAME.FBMSK`, keeps Z
-   in a separate 640x448 array instead of VRAM, renders only PSMCT32 targets and has no
-   point/line primitives; old screens stay visible under new ones. The GPU path
-   (`gs_gpu_push_verts`) keeps only draws to `fbp 0x8C` (or `0x0` during boot) and drops the
-   rest, so render-to-texture, fades and post effects are lost: the "missing assets".
-3. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
+1. No 3D world in level 1_1: the GS receives only sprites (about 450 per frame: HUD, captions and
+   full-screen passes; `MOH_GS_STATS=1` shows `types=0/0/0/0/0/0/446`), so the screen is white
+   with HUD text. The VU1 world path produces no triangles; the vu report saw degenerate vertices
+   (all at the screen centre, huge w), which points at the matrices or input data (EE/VU0 side).
+2. The pause menu opens with START but neither START nor CROSS closes it in scripted runs.
+3. Speed: about 5-8 frames per second in the level; GS rasterization (`gs/gs.c`) is ~70% of a
+   frame. Level audio clips (peaks at 32765) and has gaps under heavy host load.
+4. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
    the copies inside the `.VIV` archives, so this is expected, not missing data.
 
 ## Compared with downhill-revived
