@@ -73,10 +73,26 @@ def main():
     render_lib = render_lib_gnullvm if os.path.isfile(render_lib_gnullvm) else render_lib_default
     has_render = os.path.isfile(render_lib)
 
-    # -O1 for fast initial compile of 49 large recompiled C files
-    cflags = ["-std=c11", "-O1", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow"] + includes
+    # -O2 (was -O1): a few percent faster recompiled code for ~10-20% longer full builds; the
+    # software rasterizer (gs/gs.c) measures the same at -O1..-O3 (tools/gsbench.py).
+    # MOH_OPT overrides the level (e.g. MOH_OPT=-O1 for a faster debug build) and
+    # MOH_EXTRA_CFLAGS appends flags (keep -ffp-contract=off with -march=native: FMA changes floats).
+    opt = os.environ.get("MOH_OPT", "-O2")
+    cflags = ["-std=c11", opt, "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow"] + includes
+    cflags += os.environ.get("MOH_EXTRA_CFLAGS", "").split()
     if has_render:
         cflags.append("-DMOH_HAS_WGPU_RENDER=1")
+
+    # Objects built with other flags are stale: rebuild everything when the flags change.
+    # Header dependencies are not tracked per file: touching runtime/, hle/ or gs/ *.h rebuilds
+    # all (ee_mem.h / ee_cop2.h are inlined into every recompiled unit).
+    stamp_path = os.path.join(OBJ_DIR, "cflags.stamp")
+    flag_sig = " ".join(cflags)
+    old_sig = open(stamp_path).read() if os.path.isfile(stamp_path) else ""
+    header_mtime = max([os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "runtime", "*.h"))] +
+                       [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "hle", "*.h"))] +
+                       [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "gs", "*.h"))] + [0])
+    force_all = old_sig != flag_sig
 
     print(f"Compiler : {clang}")
     print(f"Units    : {len(unique_sources)} C files")
@@ -89,7 +105,8 @@ def main():
         base = os.path.splitext(os.path.basename(src))[0]
         obj = os.path.join(OBJ_DIR, base + ".o")
         # Incremental skip if .o exists and is newer than .c
-        if os.path.isfile(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
+        if (not force_all and os.path.isfile(obj) and os.path.getmtime(obj) >= os.path.getmtime(src)
+                and os.path.getmtime(obj) >= header_mtime):
             return src, obj, 0, ""
         cmd = [clang, "-c", src, "-o", obj] + cflags
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -109,6 +126,10 @@ def main():
                 objs.append(obj)
                 if done % 10 == 0 or done == len(unique_sources):
                     print(f"  Compiled {done}/{len(unique_sources)} ({time.time() - t0:.1f}s)")
+
+    if not errors:
+        with open(stamp_path, "w") as sf:
+            sf.write(flag_sig)
 
     if errors:
         print(f"Build FAILED with {len(errors)} error(s).", file=sys.stderr)

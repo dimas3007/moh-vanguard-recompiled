@@ -6,6 +6,7 @@ dispatch table (recomp_table.c).
 """
 import json
 import os
+import re
 import struct
 import sys
 
@@ -494,7 +495,18 @@ def recompile_function(fn_info, text, text_base, known_funcs):
     if cont in known_funcs:
         lines.append(f"    {known_funcs[cont]}(ctx);")
     lines.append("}")
-    return "\n".join(lines)
+    return fold_zero_reg("\n".join(lines))
+
+
+# $zero is never written (every GPR write skips r0), so reads of it fold to a typed constant
+# instead of a load from ctx->r[0]: the compiler then drops "+ 0", "| 0" and "== 0" moves/tests.
+_ZERO_TYPES = {"u64": "uint64_t", "s64": "int64_t", "u32": "uint32_t", "s32": "int32_t",
+               "u16": "uint16_t", "s16": "int16_t", "u8": "uint8_t", "s8": "int8_t"}
+_ZERO_RE = re.compile(r"\br\[0\]\.(u64|s64|u32|s32|u16|s16|u8|s8)\[0\](?!\s*=[^=])")
+
+
+def fold_zero_reg(code):
+    return _ZERO_RE.sub(lambda m: f"(({_ZERO_TYPES[m.group(1)]})0)", code)
 
 
 def main():
@@ -618,18 +630,40 @@ static void moh_dispatch_describe(EEContext *ctx, const char *what, uint32_t add
             ds ? " [in a delay slot: not a call target]" : "",
             (addr & 3u) ? " [misaligned]" : "");
 }
+""")
+        hash_bits = max(10, (len(functions) * 2).bit_length())
+        tf.write(f"#define MOH_HASH_BITS {hash_bits}u\n")
+        tf.write("""/* Open-addressing hash (load <= 1/2) over g_moh_funcs, built on first use: an indirect call
+ * costs one or two probes instead of a ~15-step binary search over the whole table. */
+static MohFnEntry g_moh_hash[1u << MOH_HASH_BITS];
+static int g_moh_hash_ready = 0;
+
+static inline uint32_t moh_hash_slot(uint32_t pc) {
+    return (uint32_t)((pc >> 2) * 0x9E3779B1u) >> (32u - MOH_HASH_BITS);
+}
+
+static void moh_hash_build(void) {
+    const uint32_t mask = (1u << MOH_HASH_BITS) - 1u;
+    for (size_t i = 0; i < g_moh_func_count; i++) {
+        uint32_t h = moh_hash_slot(g_moh_funcs[i].addr);
+        while (g_moh_hash[h].fn && g_moh_hash[h].addr != g_moh_funcs[i].addr) h = (h + 1u) & mask;
+        g_moh_hash[h] = g_moh_funcs[i];
+    }
+    g_moh_hash_ready = 1;
+}
 
 void moh_dispatch(EEContext *ctx, uint32_t pc) {
-    size_t lo = 0, hi = g_moh_func_count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        uint32_t a = g_moh_funcs[mid].addr;
-        if (a == pc) {
-            g_moh_funcs[mid].fn(ctx);
-            return;
+    if (__builtin_expect(!g_moh_hash_ready, 0)) moh_hash_build();
+    {
+        const uint32_t mask = (1u << MOH_HASH_BITS) - 1u;
+        uint32_t h = moh_hash_slot(pc);
+        while (g_moh_hash[h].fn) {
+            if (g_moh_hash[h].addr == pc) {
+                g_moh_hash[h].fn(ctx);
+                return;
+            }
+            h = (h + 1u) & mask;
         }
-        if (a < pc) lo = mid + 1;
-        else hi = mid;
     }
     /* Fast-path for tiny unpartitioned C++ leaf virtual stubs (jr $ra + nop / li $v0, imm) */
     if (pc >= 0x0010A000u && pc < 0x004ED870u && (pc & 3u) == 0) {

@@ -79,12 +79,11 @@ void moh_fire_dmac(EEContext *ctx, uint32_t channel);
 void ee_div(EEContext *ctx, int32_t a, int32_t b);
 void ee_divu(EEContext *ctx, uint32_t a, uint32_t b);
 void ee_exec_cop0(EEContext *ctx, uint32_t pc, uint32_t word);
-void ee_exec_cop2(EEContext *ctx, uint32_t pc, uint32_t word);
+/* ee_exec_cop2 is static inline in ee_cop2.h (included by ee_mem.h) */
 void ee_exec_mmi(EEContext *ctx, uint32_t pc, uint32_t word);
 int  ee_cop0_cond(EEContext *ctx);
 int  ee_cop2_cond(EEContext *ctx);
-void ee_lqc2(EEContext *ctx, int rt, uint32_t addr);
-void ee_sqc2(EEContext *ctx, int rt, uint32_t addr);
+/* ee_lqc2 / ee_sqc2 are static inline in ee_mem.h */
 void ee_unimpl(EEContext *ctx, uint32_t pc, uint32_t word);
 void ee_fpu_set_host_mode(void); /* host MXCSR = PS2 rounding (call on each EE thread/fiber) */
 

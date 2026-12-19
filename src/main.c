@@ -143,6 +143,83 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  * Buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square */
 static const char *g_script_path = NULL;
 
+/* Sampling profiler (script commands "prof start" / "prof dump <path>"): a host thread
+ * suspends the game thread every ~1 ms and histograms its RIP. The dump lists
+ * "<rva hex> <count>" lines; symbolize with llvm-nm on the exe (tools/profsym.py). */
+#define PROF_HASH_BITS 20
+static HANDLE g_prof_target = NULL;
+static volatile int g_prof_on = 0;
+static uint64_t *g_prof_keys = NULL;
+static uint32_t *g_prof_counts = NULL;
+static uint64_t g_prof_samples = 0;
+
+static void prof_add(uint64_t rip) {
+    uint32_t mask = (1u << PROF_HASH_BITS) - 1u;
+    uint32_t h = (uint32_t)((rip * 0x9E3779B97F4A7C15ull) >> (64 - PROF_HASH_BITS));
+    for (uint32_t n = 0; n <= mask; n++, h = (h + 1u) & mask) {
+        if (g_prof_keys[h] == rip) { g_prof_counts[h]++; return; }
+        if (g_prof_keys[h] == 0) { g_prof_keys[h] = rip; g_prof_counts[h] = 1; return; }
+    }
+}
+
+static DWORD WINAPI prof_thread(LPVOID param) {
+    (void)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    for (;;) {
+        Sleep(1);
+        if (!g_prof_on) continue;
+        if (SuspendThread(g_prof_target) == (DWORD)-1) continue;
+        CONTEXT c;
+        memset(&c, 0, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(g_prof_target, &c) && g_prof_on) {
+            prof_add(c.Rip);
+            g_prof_samples++;
+        }
+        ResumeThread(g_prof_target);
+    }
+    return 0;
+}
+
+static void prof_command(const char *arg, const char *line) {
+    if (strcmp(arg, "start") == 0) {
+        if (!g_prof_keys) {
+            g_prof_keys = (uint64_t *)calloc((size_t)1 << PROF_HASH_BITS, sizeof(uint64_t));
+            g_prof_counts = (uint32_t *)calloc((size_t)1 << PROF_HASH_BITS, sizeof(uint32_t));
+            CreateThread(NULL, 0, prof_thread, NULL, 0, NULL);
+        }
+        g_prof_on = 1;
+    } else if (strcmp(arg, "dump") == 0 && g_prof_keys) {
+        char path[400] = {0};
+        g_prof_on = 0;
+        Sleep(20);
+        if (sscanf(line, "%*s %*s %399s", path) != 1) return;
+        FILE *f = fopen(path, "w");
+        if (!f) return;
+        uint64_t base = (uint64_t)(uintptr_t)GetModuleHandleA(NULL);
+        fprintf(f, "# samples %llu base %llX\n", (unsigned long long)g_prof_samples, (unsigned long long)base);
+        for (size_t i = 0; i < ((size_t)1 << PROF_HASH_BITS); i++) {
+            if (!g_prof_keys[i]) continue;
+            HMODULE mod = NULL;
+            char mname[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(uintptr_t)g_prof_keys[i], &mod) && mod != GetModuleHandleA(NULL)) {
+                /* Outside the exe (ntdll wait, ucrt memcpy, ...): "<rva> <count> <module>!<offset>" */
+                GetModuleFileNameA(mod, mname, MAX_PATH);
+                const char *bs = strrchr(mname, '\\');
+                fprintf(f, "%llX %u %s!%llX\n", (unsigned long long)(g_prof_keys[i] - base), g_prof_counts[i],
+                        bs ? bs + 1 : mname, (unsigned long long)(g_prof_keys[i] - (uint64_t)(uintptr_t)mod));
+                continue;
+            }
+            fprintf(f, "%llX %u\n", (unsigned long long)(g_prof_keys[i] - base), g_prof_counts[i]);
+        }
+        fclose(f);
+        memset(g_prof_keys, 0, ((size_t)1 << PROF_HASH_BITS) * sizeof(uint64_t));
+        memset(g_prof_counts, 0, ((size_t)1 << PROF_HASH_BITS) * sizeof(uint32_t));
+        g_prof_samples = 0;
+    }
+}
+
 static int script_button_bit(const char *name) {
     static const char *names[16] = { "select", "l3", "r3", "start", "up", "right", "down", "left",
                                      "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square" };
@@ -176,10 +253,12 @@ static DWORD WINAPI script_driver(LPVOID param) {
         if (strcmp(cmd, "wait") == 0) {
             Sleep((DWORD)atoi(arg));
         } else if (strcmp(cmd, "frames") == 0) {
-            /* Wait for N game frames (GIF kicks), at most 120 s: steps follow game speed. */
+            /* Wait for N game frames (GIF kicks), at most 120 s (or the optional third argument,
+             * in ms, for slow or heavily loaded hosts): steps follow game speed. */
             uint64_t target = gs_get_kick_count() + (uint64_t)atoi(arg);
+            DWORD limit = (n >= 3 && hold > 0) ? (DWORD)hold : 120000u;
             DWORD ts = GetTickCount();
-            while (gs_get_kick_count() < target && GetTickCount() - ts < 120000u) Sleep(5);
+            while (gs_get_kick_count() < target && GetTickCount() - ts < limit) Sleep(5);
         } else if (strcmp(cmd, "press") == 0) {
             int bit = script_button_bit(arg);
             if (bit < 0) { fprintf(stderr, "[SCRIPT] unknown button %s\n", arg); continue; }
@@ -242,6 +321,35 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 f = lf;
                 live = 1;
             }
+        } else if (strcmp(cmd, "perf") == 0) {
+            /* Game-thread CPU time per GIF kick since the previous "perf": a load-independent
+             * cost measure when other processes compete for the host CPU. */
+            static uint64_t last_cpu = 0, last_kicks = 0;
+            static DWORD last_wall = 0;
+            FILETIME ct, et, kt, ut;
+            uint64_t cpu = 0;
+            if (g_prof_target && GetThreadTimes(g_prof_target, &ct, &et, &kt, &ut)) {
+                cpu = ((((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) +
+                       (((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime)) / 10000u;
+            }
+            uint64_t kicks = gs_get_kick_count();
+            DWORD wall = GetTickCount();
+            if (last_wall) {
+                uint64_t dk = kicks - last_kicks;
+                printf("[PERF] kicks=%llu wall=%lums cpu=%llums -> %.2f kicks/s, %.2f cpu-ms/kick\n",
+                       (unsigned long long)dk, (unsigned long)(wall - last_wall),
+                       (unsigned long long)(cpu - last_cpu),
+                       dk * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
+                       dk ? (double)(cpu - last_cpu) / (double)dk : 0.0);
+            }
+            last_cpu = cpu; last_kicks = kicks; last_wall = wall;
+        } else if (strcmp(cmd, "peek") == 0) {
+            /* peek <hex addr>: print one guest word (e.g. 4EDB10 = VBLANK count the frame
+             * limiter at 0x0012ED38 waits on, 4EDB34 = VBLANKs per frame). */
+            uint32_t a = (uint32_t)strtoul(arg, NULL, 16);
+            printf("[PEEK] %08X = %08X (%u)\n", a, ee_rd32(ctx, a), ee_rd32(ctx, a));
+        } else if (strcmp(cmd, "prof") == 0) {
+            prof_command(arg, line);
         } else if (strcmp(cmd, "exit") == 0) {
             break;
         }
@@ -425,8 +533,9 @@ int main(int argc, char **argv) {
     EEContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     g_crash_ctx = &ctx;
-    ctx.ram = (uint8_t *)calloc(1, EE_RAM_SIZE);
-    ctx.spr = (uint8_t *)calloc(1, EE_SPR_SIZE);
+    /* Fixed arrays: the inline accessors in ee_mem.h address them without loading ctx->ram. */
+    ctx.ram = g_ee_ram;
+    ctx.spr = g_ee_spr;
     if (!ctx.ram || !ctx.spr) {
         fprintf(stderr, "[BOOT] ERROR: out of memory allocating 32MB guest RAM\n");
         return 1;
@@ -458,11 +567,11 @@ int main(int argc, char **argv) {
 #endif
     {
         (void)headless;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_prof_target,
+                        0, FALSE, DUPLICATE_SAME_ACCESS);
         CreateThread(NULL, 0, g_script_path ? script_driver : headless_watchdog, &ctx, 0, NULL);
         game_thread_proc(&ctx);
     }
 
-    free(ctx.ram);
-    free(ctx.spr);
     return 0;
 }
