@@ -352,33 +352,67 @@ static void moh_idle_pump(EEContext *ctx) { moh_deliver_interrupts(ctx, 1); }
 
 /* MOH_SYSCALL_STATS: one line every 10 s with the time spent idle (all threads blocked) and
  * the interrupts delivered in that window. */
-static uint64_t g_idle_ms = 0, g_polls = 0;
+static uint64_t g_idle_ms = 0, g_idle_us = 0, g_polls = 0;
+static volatile LONG64 g_timer_ticks;
 static void moh_periodic_stats(void) {
-    static uint64_t last_ms, last_idle, last_polls, last_vb, last_fired[32];
+    static uint64_t last_ms, last_idle, last_polls, last_vb, last_ticks, last_fired[32];
     static int enabled = -1;
     if (enabled < 0) enabled = getenv("MOH_SYSCALL_STATS") ? 1 : 0;
     if (!enabled) return;
     uint64_t now = GetTickCount64();
     if (last_ms == 0) { last_ms = now; return; }
     if (now - last_ms < 10000u) return;
-    printf("[KSTAT] %llums: idle=%llums polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X\n",
+    printf("[KSTAT] %llums: idle=%llums ticks=%llu polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X\n",
            (unsigned long long)(now - last_ms), (unsigned long long)(g_idle_ms - last_idle),
-           (unsigned long long)(g_polls - last_polls), (unsigned long long)(g_pump_vblanks - last_vb),
+           (unsigned long long)((uint64_t)g_timer_ticks - last_ticks), (unsigned long long)(g_polls - last_polls), (unsigned long long)(g_pump_vblanks - last_vb),
            (unsigned long long)(g_intc_fired[2] - last_fired[2]), (unsigned long long)(g_intc_fired[3] - last_fired[3]),
            (unsigned long long)(g_intc_fired[9] - last_fired[9]), (unsigned long long)(g_intc_fired[10] - last_fired[10]),
            g_cur_tid, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000000u) & 0xFFFFu : 0u);
-    last_ms = now; last_idle = g_idle_ms; last_polls = g_polls; last_vb = g_pump_vblanks;
+    last_ms = now; last_idle = g_idle_ms; last_polls = g_polls; last_ticks = (uint64_t)g_timer_ticks; last_vb = g_pump_vblanks;
     memcpy(last_fired, g_intc_fired, sizeof(last_fired));
 }
 
 volatile int g_moh_irq_pending = 0;
 
+/* Host 1 ms waits. Sleep(1) is only as fine as the system timer resolution, and Windows 11
+ * may ignore timeBeginPeriod(1) for a process it considers in the background (no visible
+ * window, as in headless --script runs): Sleep(1) then lasts 15.6 ms. The interrupt flag
+ * was set only 64 times a second, VBLANKs arrived in 16 ms bursts and the frame limiter
+ * needed about 4 VBLANKs per menu frame (15-16 GIF kicks/s instead of 20+). A
+ * high-resolution waitable timer (Windows 10 1803+) does not depend on the timer
+ * resolution; Sleep(1) stays as the fallback. */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static HANDLE moh_hr_timer_create(void) {
+    return CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+}
+static void moh_hr_wait_1ms(HANDLE t) {
+    LARGE_INTEGER due;
+    due.QuadPart = -10000; /* 1 ms, relative, in 100 ns units */
+    if (t && SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
+    else Sleep(1);
+}
+
+/* Ask Windows to honour the timer resolution and not to run the process in EcoQoS. */
+static void moh_host_timing_init(void) {
+    typedef BOOL (WINAPI *SetProcInfoFn)(HANDLE, int, LPVOID, DWORD);
+    struct { ULONG Version, ControlMask, StateMask; } st = { 1u, 0x1u | 0x4u, 0u };
+    /* ControlMask: EXECUTION_SPEED (1) | IGNORE_TIMER_RESOLUTION (4); StateMask 0 = off */
+    SetProcInfoFn fn = (SetProcInfoFn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation");
+    if (fn) fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+    timeBeginPeriod(1);
+}
+
 static DWORD WINAPI moh_irq_timer_thread(LPVOID param) {
     (void)param;
-    timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    HANDLE t = moh_hr_timer_create();
+    if (getenv("MOH_SYSCALL_STATS")) printf("[KERNEL] irq timer: %s\n", t ? "high-resolution waitable timer" : "Sleep(1)");
     for (;;) {
-        Sleep(1);
+        moh_hr_wait_1ms(t);
         g_moh_irq_pending = 1; /* only a flag: guest memory is touched by the game thread alone */
+        g_timer_ticks++;
     }
     return 0;
 }
@@ -437,9 +471,16 @@ static void moh_schedule(EEContext *cur_ctx) {
         if (!cur_ctx->stop_requested) {
             if (idle_since == 0) idle_since = now;
             if (!cur_blocked || now - idle_since < 2000u) {
+                static HANDLE idle_timer;
+                static int idle_timer_init;
+                LARGE_INTEGER t0, t1;
+                if (!idle_timer_init) { idle_timer_init = 1; idle_timer = moh_hr_timer_create(); }
                 moh_idle_pump(cur_ctx);
-                Sleep(1);
-                g_idle_ms++;
+                QueryPerformanceCounter(&t0);
+                moh_hr_wait_1ms(idle_timer); /* game thread only (fibers share it) */
+                QueryPerformanceCounter(&t1);
+                g_idle_us += (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / (g_qpf.QuadPart ? g_qpf.QuadPart : 1));
+                g_idle_ms = g_idle_us / 1000u;
                 moh_periodic_stats();
                 continue;
             }
@@ -736,6 +777,7 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
                 static int irq_timer_started = 0;
                 if (!irq_timer_started) {
                     irq_timer_started = 1;
+                    moh_host_timing_init();
                     CreateThread(NULL, 0, moh_irq_timer_thread, NULL, 0, NULL);
                 }
             }
