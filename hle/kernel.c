@@ -1164,6 +1164,14 @@ void moh_setjmp_register(EEContext *ctx, uint32_t guest_buf, void *host_jb) {
             return;
         }
     }
+    /* The guest stack grows down: entries of this fiber whose jmp_buf lies below the new one
+     * belong to frames that have returned. Drop them, so a long-lived outer frame (the top-level
+     * Lua pcall) is not pushed out of the ring by dead ones. */
+    for (int i = 0; i < MAX_SETJMP; i++)
+        if (g_setjmp[i].fiber == fiber && g_setjmp[i].guest_buf < guest_buf) g_setjmp[i].guest_buf = 0, g_setjmp[i].fiber = NULL;
+    for (int i = 0; i < MAX_SETJMP; i++) {
+        if (!g_setjmp[i].fiber) { g_setjmp_next = i; break; }
+    }
     g_setjmp[g_setjmp_next].guest_buf = guest_buf;
     g_setjmp[g_setjmp_next].host_jb = host_jb;
     g_setjmp[g_setjmp_next].fiber = fiber;
@@ -1211,4 +1219,9 @@ void hle_longjmp(EEContext *ctx) {
     ee_lq(ctx, 31, buf + 0xD0u);
     ctx->r[2].s64[0] = val ? val : 1;
     if (jb) longjmp(*(jmp_buf *)jb, 1);
+    /* No host frame: returning would resume luaD_throw with the guest registers already restored. */
+    fprintf(stderr, "FATAL: guest longjmp(buf=0x%08X) without a registered setjmp frame (ra=0x%08X)\n",
+            buf, ctx->r[31].u32[0]);
+    moh_write_crash_log("LONGJMP_NO_FRAME", ctx->r[31].u32[0], buf, NULL, 0);
+    exit(2);
 }
