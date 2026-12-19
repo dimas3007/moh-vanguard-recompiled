@@ -40,7 +40,11 @@ void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *r
         int found = 0;
         fprintf(stderr, "Guest stack code ptrs:");
         for (uint32_t off = 0; off < 0x1000u && found < 48; off += 4) {
-            uint32_t v = ee_rd32(g_crash_ctx, sp + off);
+            /* RAM/scratchpad only: ee_rd32 on a bad sp would run MMIO side effects */
+            const uint8_t *p = ee_ptr(g_crash_ctx, (sp + off) & ~3u);
+            if (!p) break;
+            uint32_t v;
+            memcpy(&v, p, 4);
             if (v >= 0x0010A000u && v < 0x004ED870u && (v & 3u) == 0) {
                 fprintf(stderr, " %X:%08X", off, v);
                 found++;
@@ -299,7 +303,8 @@ static DWORD WINAPI script_driver(LPVOID param) {
             moh_dump_threads();
         } else if (strcmp(cmd, "pad") == 0) { /* game-side pad record, port 0 slot 0 (fn_00354B50) */
             printf("[SCRIPT] pad0 rec @0x0064AA80:");
-            for (int i = 0; i < 32; i++) printf(" %02X", ee_rd8(ctx, 0x0064AA80u + (uint32_t)i));
+            const uint8_t *pr = ee_ptr(ctx, 0x0064AA80u);
+            for (int i = 0; i < 32 && pr; i++) printf(" %02X", pr[i]);
             printf("\n");
         } else if (strcmp(cmd, "memdump") == 0) { /* memdump <addr hex> <len hex> <file>: raw guest RAM */
             unsigned addr = 0, len = 0;
@@ -307,7 +312,11 @@ static DWORD WINAPI script_driver(LPVOID param) {
             if (sscanf(line, "%*s %x %x %399[^\r\n]", &addr, &len, path) == 3) {
                 FILE *mf = fopen(path, "wb");
                 if (mf) {
-                    for (unsigned i = 0; i < len; i++) fputc(ee_rd8(ctx, addr + i), mf);
+                    /* guest RAM/scratchpad only (this runs on the script thread: no MMIO) */
+                    for (unsigned i = 0; i < len; i++) {
+                        const uint8_t *p = ee_ptr(ctx, addr + i);
+                        fputc(p ? *p : 0, mf);
+                    }
                     fclose(mf);
                 }
             }
@@ -346,8 +355,12 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "peek") == 0) {
             /* peek <hex addr>: print one guest word (e.g. 4EDB10 = VBLANK count the frame
              * limiter at 0x0012ED38 waits on, 4EDB34 = VBLANKs per frame). */
-            uint32_t a = (uint32_t)strtoul(arg, NULL, 16);
-            printf("[PEEK] %08X = %08X (%u)\n", a, ee_rd32(ctx, a), ee_rd32(ctx, a));
+            uint32_t a = (uint32_t)strtoul(arg, NULL, 16) & ~3u;
+            const uint8_t *p = ee_ptr(ctx, a); /* RAM/scratchpad only: no MMIO from this thread */
+            uint32_t v = 0;
+            if (p) memcpy(&v, p, 4);
+            if (p) printf("[PEEK] %08X = %08X (%u)\n", a, v, v);
+            else printf("[PEEK] %08X unmapped (not RAM/scratchpad)\n", a);
         } else if (strcmp(cmd, "prof") == 0) {
             prof_command(arg, line);
         } else if (strcmp(cmd, "exit") == 0) {
