@@ -10,6 +10,8 @@
 #include "input_fps.h"
 #include "memcard.h"
 #include "recomp_decls.h"
+#include "iop.h"
+#include "spu2.h"
 
 extern void moh_signal_sema(EEContext *ctx, int sid);
 
@@ -176,11 +178,40 @@ void hle_sceSifAddCmdHandler(EEContext *ctx) {
 
 extern void moh_dispatch(EEContext *ctx, uint32_t pc);
 
+/* Run one EE SIF command handler on a packet (the EE side of an IOP -> EE sceSifSendCmd). */
+static void sif_dispatch_ee_cmd(EEContext *ctx, uint32_t cid, const uint8_t *data, uint32_t psize) {
+    if (cid >= MAX_SIF_CMD || !g_sif_cmd[cid].handler) return;
+    const uint32_t pkt = EE_RAM_SIZE - 0x100u;
+    uint8_t *p = ee_ptr(ctx, pkt);
+    if (!p) return;
+    memset(p, 0, 0x80);
+    memcpy(p, data, psize > 0x80u ? 0x80u : psize);
+    ctx->in_intc = 1;
+    EECpuSave sv;
+    EE_CPU_SAVE(ctx, sv);
+    ctx->r[4].u64[0] = pkt;
+    ctx->r[5].u64[0] = g_sif_cmd[cid].data;
+    ctx->r[31].u64[0] = 0;
+    moh_dispatch(ctx, g_sif_cmd[cid].handler);
+    EE_CPU_RESTORE(ctx, sv);
+    ctx->in_intc = 0;
+}
+
 void hle_sif_pump_iop(EEContext *ctx) {
     static LARGE_INTEGER freq, next;
     static uint32_t tick = 0;
     LARGE_INTEGER now;
-    if (!g_sif_cmd[1].handler || ctx->in_intc) return;
+    if (ctx->in_intc) return;
+    if (iop_snd_active()) {
+        /* The emulated SNDDRV produces the sound ticks (SIF cmd 1) itself, see hle/iop.c.
+         * At most one tick per call: the EE sound thread must run between ticks. */
+        uint32_t cid, psize;
+        uint8_t buf[0x80];
+        iop_advance(ctx, 8);
+        while (iop_pop_ee_packet(&cid, buf, &psize)) sif_dispatch_ee_cmd(ctx, cid, buf, psize);
+        return;
+    }
+    if (!g_sif_cmd[1].handler) return;
     QueryPerformanceCounter(&now);
     if (freq.QuadPart == 0) { QueryPerformanceFrequency(&freq); next = now; }
     if (now.QuadPart < next.QuadPart) return;
@@ -219,6 +250,7 @@ void hle_sceSifBindRpc(EEContext *ctx) {
     uint32_t sid    = ctx->r[5].u32[0];
     uint32_t mode   = ctx->r[6].u32[0];
     printf("[SIF] sceSifBindRpc(cd=0x%08X, sid=0x%08X, mode=%u)\n", cd_ptr, sid, mode);
+    if (sid == 0x00534E44u) iop_snd_load(); /* EA SNDDRV.IRX: run the real IOP driver */
     if (cd_ptr != 0) {
         /* Mark server as bound (non-zero = sid) */
         ee_wr32(ctx, cd_ptr + CDATA_SERVER_OFF, sid ? sid : 1u);
@@ -231,9 +263,30 @@ void hle_sceSifCheckStatRpc(EEContext *ctx) {
     ctx->r[2].s64[0] = 0; /* 0 = completed / idle */
 }
 
+/* EA SND9 EE->IOP transfer queue (0x0036E110: memtype a0, EE src a1, dst a2, size a3).
+ * The real one queues SIF DMA for its own thread, which notifies SNDDRV with SIF command 0
+ * (type 1: SPU2 RAM via an IOP bounce buffer and sceSdVoiceTrans; type 4: IOP RAM) and waits
+ * for SNDDRV's acknowledgement. Here the data lands synchronously: memtype 8 = SPU2 RAM (sound
+ * banks), 0x100 = IOP RAM. The handle stays 0 and hle_snd_dma_complete reports it done. */
 void hle_snd_dma_enqueue(EEContext *ctx) {
-    (void)ctx;
-    ctx->r[2].u64[0] = 0; /* Return null/completed EA Sound 9 DMA transfer handle */
+    uint32_t type = ctx->r[4].u32[0], src = ctx->r[5].u32[0], dst = ctx->r[6].u32[0];
+    int32_t size = (int32_t)ctx->r[7].u32[0];
+    uint8_t *s = ee_ptr(ctx, src);
+    if (s && size > 0) {
+        static int nlog = -1;
+        if (nlog < 0) nlog = getenv("MOH_AUDIO_LOG") ? 64 : 0;
+        if (nlog > 0 && nlog--)
+            printf("[SND] transfer type=0x%X src=0x%08X dst=0x%08X size=0x%X\n", type, src, dst, (uint32_t)size);
+        if (type == 8u && (dst & 0x1FFFFFu) + (uint32_t)size <= SPU2_RAM_SIZE) {
+            memcpy(&g_spu_ram[dst & 0x1FFFFFu], s, (size_t)size);
+        } else if (type == 0x100u && (dst & 0x1FFFFFu) + (uint32_t)size <= IOP_RAM_SIZE) {
+            memcpy(&g_iop_ram[dst & 0x1FFFFFu], s, (size_t)size);
+        } else {
+            static int warn = 0;
+            if (warn++ < 8) printf("[SND] unhandled transfer type=0x%X src=0x%08X dst=0x%08X size=0x%X\n", type, src, dst, (uint32_t)size);
+        }
+    }
+    ctx->r[2].u64[0] = 0;
 }
 
 void hle_snd_dma_complete(EEContext *ctx) {
@@ -307,9 +360,17 @@ void hle_sceSifCallRpc(EEContext *ctx) {
         case 0x80000003u: { /* IOPHEAP */
             if (rpc_num == 1 && recv_ptr) { /* sceSifAllocIopHeap(size) */
                 uint32_t sz = send_ptr ? ee_rd32(ctx, send_ptr) : 0x1000u;
-                uint32_t addr = g_iop_heap_ptr;
-                g_iop_heap_ptr = (g_iop_heap_ptr + sz + 0x3Fu) & ~0x3Fu;
+                uint32_t addr;
+                if (iop_enabled()) {
+                    addr = iop_heap_alloc(sz); /* shared with the emulated IOP (hle/iop.c) */
+                } else {
+                    addr = g_iop_heap_ptr;
+                    g_iop_heap_ptr = (g_iop_heap_ptr + sz + 0x3Fu) & ~0x3Fu;
+                }
                 ee_wr32(ctx, recv_ptr, addr);
+            } else if (rpc_num == 2 && send_ptr) { /* sceSifFreeIopHeap(addr) */
+                if (iop_enabled()) iop_heap_free(ee_rd32(ctx, send_ptr));
+                if (recv_ptr) ee_wr32(ctx, recv_ptr, 0u);
             }
             break;
         }
@@ -489,6 +550,7 @@ void hle_sceSifCallRpc(EEContext *ctx) {
             break;
         }
         case 0x00534E44u: /* EA SNDDRV.IRX ("\0SND" - EA Sound 9) */
+            if (iop_rpc_call(sid, rpc_num, ctx, send_ptr, send_size, recv_ptr, recv_size)) break;
             printf("      [SNDDRV] EA Sound 9 RPC fn=0x%X send=%u recv=%u\n", rpc_num, send_size, recv_size);
             if (recv_ptr && recv_size >= 4) {
                 ee_wr32(ctx, recv_ptr + 0, 1u); /* ready / OK */

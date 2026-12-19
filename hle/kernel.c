@@ -362,7 +362,15 @@ void moh_irq_poll(EEContext *ctx) {
     g_polls++;
     moh_deliver_interrupts(ctx, 0);
     moh_periodic_stats();
-    moh_maybe_preempt(ctx);
+    for (int round = 0; ; round++) {
+        moh_maybe_preempt(ctx);
+        /* Sound ticks need the EE sound thread to answer each one (hle/iop.c); when polls are
+         * sparse, run a few tick/answer rounds here so audio keeps up with the wall clock. */
+        extern int iop_tick_due(void);
+        extern void hle_sif_pump_iop(EEContext *ctx);
+        if (round >= 6 || !iop_tick_due()) break;
+        hle_sif_pump_iop(ctx);
+    }
 }
 
 static VOID WINAPI moh_fiber_entry(LPVOID param) {
@@ -1050,9 +1058,12 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
         case 0x76: /* sceSifDmaStat(id): < 0 = transfer finished (HLE transfers complete at once) */
             ret = -1;
             break;
-        case 0x77: /* sceSifSetDma(desc, count) -> transfer id, 0 if the queue is full */
+        case 0x77: { /* sceSifSetDma(desc, count) -> transfer id, 0 if the queue is full */
+            extern void iop_ee_set_dma(EEContext *ctx, uint32_t list, uint32_t count);
+            iop_ee_set_dma(ctx, a0, a1); /* EE -> IOP RAM (hle/iop.c) */
             ret = 1;
             break;
+        }
         case 0x78: /* sceSifSetDChain */
             break;
         case 0x79: { /* SifSetReg */
