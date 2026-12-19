@@ -390,8 +390,8 @@ def recompile_function(fn_info, text, text_base, known_funcs):
             pc += 4
             continue
 
-        # Read delay slot
-        if pc + 4 < end:
+        # Read delay slot (even past `end`: the CPU runs it whatever function starts there)
+        if pc + 4 - text_base < len(text):
             dw = struct.unpack_from("<I", text, off + 4)[0]
             dstmt = translate_nonbranch(dw, pc + 4)
         else:
@@ -514,8 +514,48 @@ def main():
         for fn in functions:
             tf.write(f"    {{ 0x{fn['addr']:08X}u, {fn['name']} }},\n")
         tf.write("};\n\n")
-        tf.write(f"static const size_t g_moh_func_count = {len(functions)}u;\n\n")
-        tf.write("""void moh_dispatch(EEContext *ctx, uint32_t pc) {
+        tf.write(f"static const size_t g_moh_func_count = {len(functions)}u;\n")
+        tf.write(f"static const uint32_t g_moh_text_base = 0x{text_base:08X}u;\n")
+        tf.write(f"static const uint32_t g_moh_text_end = 0x{text_base + len(text):08X}u;\n\n")
+        tf.write("""static int moh_is_branch_word(uint32_t w) {
+    uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
+    if (op == 1) return rt <= 3u || (rt >= 0x10u && rt <= 0x13u);
+    if ((op >= 2 && op <= 7) || (op >= 20 && op <= 23)) return 1;
+    if (op == 0 && ((w & 0x3Fu) == 8u || (w & 0x3Fu) == 9u)) return 1;
+    if (op >= 16 && op <= 18 && rs == 8u) return 1;
+    return 0;
+}
+
+/* Name the recompiled function that holds addr, for unmapped-call diagnostics. */
+static void moh_dispatch_describe(EEContext *ctx, const char *what, uint32_t addr) {
+    if (addr < g_moh_text_base || addr >= g_moh_text_end) {
+        fprintf(stderr, "  %s 0x%08X: outside .text (0x%08X..0x%08X)\\n", what, addr, g_moh_text_base, g_moh_text_end);
+        return;
+    }
+    size_t lo = 0, hi = g_moh_func_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (g_moh_funcs[mid].addr <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) {
+        fprintf(stderr, "  %s 0x%08X: before the first function\\n", what, addr);
+        return;
+    }
+    uint32_t fa = g_moh_funcs[lo - 1].addr;
+    uint32_t fe = (lo < g_moh_func_count) ? g_moh_funcs[lo].addr : g_moh_text_end;
+    uint32_t a = addr & ~3u;
+    uint32_t w = ee_rd32(ctx, a);
+    uint32_t prev = (a > g_moh_text_base) ? ee_rd32(ctx, a - 4u) : 0;
+    uint32_t prev2 = (a > g_moh_text_base + 4u) ? ee_rd32(ctx, a - 8u) : 0;
+    int ds = moh_is_branch_word(prev) && !moh_is_branch_word(prev2);
+    fprintf(stderr, "  %s 0x%08X: inside fn_%08X+0x%X (fn size 0x%X) insn=%08X prev=%08X%s%s\\n",
+            what, addr, fa, addr - fa, fe - fa, w, prev,
+            ds ? " [in a delay slot: not a call target]" : "",
+            (addr & 3u) ? " [misaligned]" : "");
+}
+
+void moh_dispatch(EEContext *ctx, uint32_t pc) {
     size_t lo = 0, hi = g_moh_func_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -542,8 +582,33 @@ def main():
             }
         }
     }
+    {
+        /* MOH_DISPATCH_FALLBACK=1 (debug aid, off by default, NOT safe): skip the call with v0=0
+           and keep running instead of exiting, so one run can list several bad targets. */
+        static int fallback = -1;
+        static int skipped = 0;
+        if (fallback < 0) {
+            const char *e = getenv("MOH_DISPATCH_FALLBACK");
+            fallback = (e && *e && *e != '0') ? 1 : 0;
+        }
+        if (fallback) {
+            if (skipped < 64)
+                fprintf(stderr, "[MOH] DISPATCH_FALLBACK: skipped unmapped call 0x%08X (ra=0x%08X)\\n",
+                        pc, ctx->r[31].u32[0]);
+            skipped++;
+            ctx->r[2].u64[0] = 0;
+            return;
+        }
+    }
     fprintf(stderr, "[MOH] FATAL: unmapped indirect call target 0x%08X (ra=0x%08X)\\n",
             pc, ctx->r[31].u32[0]);
+    moh_dispatch_describe(ctx, "target", pc);
+    moh_dispatch_describe(ctx, "caller", ctx->r[31].u32[0] - 8u);
+    if (pc >= g_moh_text_base && pc < g_moh_text_end && (pc & 3u) == 0)
+        fprintf(stderr, "  hint: if 0x%08X is a real entry, add it to tools/extra_entries.txt and rerun "
+                        "analyze_elf.py, recomp.py, build.py\\n", pc);
+    else
+        fprintf(stderr, "  hint: target is not code in .text: a corrupt function pointer, not a missing entry\\n");
     for (int i = 0; i < 32; i++)
         fprintf(stderr, "  r%-2d=0x%08X%s", i, ctx->r[i].u32[0], (i % 4 == 3) ? "\\n" : "");
     {

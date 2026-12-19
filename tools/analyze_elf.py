@@ -90,6 +90,26 @@ def main():
     func_starts.add(entry)
     func_names = {entry: "moh_entry"}
 
+    def word_at(addr):
+        return struct.unpack_from("<I", text, addr - text_base)[0]
+
+    def is_branch_insn(w):
+        op = w >> 26
+        if op in (1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23):
+            return op != 1 or ((w >> 16) & 31) in (0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13)
+        if op == 0 and (w & 0x3F) in (8, 9):  # jr / jalr
+            return True
+        if op in (16, 17, 18) and ((w >> 21) & 31) == 8:  # bc0/bc1/bc2
+            return True
+        return False
+
+    def in_delay_slot(addr):
+        # recomp.py gives a branch at the end of a function the delay slot that follows it, so a
+        # function must never start in a delay slot (it would split `jr $ra; addiu $sp,..` apart).
+        if addr - 4 < text_base or not is_branch_insn(word_at(addr - 4)):
+            return False
+        return not (addr - 8 >= text_base and is_branch_insn(word_at(addr - 8)))
+
     # 0. Compute intra-function branch spans so heuristics NEVER split a function in half!
     # Any conditional branch from pc -> tgt means addresses strictly inside (min(pc,tgt), max(pc,tgt)]
     # belong to the same function and must not be treated as heuristic function starts.
@@ -334,6 +354,105 @@ def main():
                         extra.add(a)
     func_starts |= extra
     print(f"  Extra runtime entries          : {len(extra):,}")
+
+    # 7. Drop heuristic starts that sit in a branch delay slot. They come from .data words that
+    # happen to point into .text (UTF-16 text, fixed-point tables) and would cut the delay slot off
+    # the branch before them. JAL targets, syscall stubs and runtime entries are kept as they are.
+    keep = jal_targets | set(syscall_addrs) | extra | {text_base, entry}
+    ds_drop = {a for a in func_starts if a not in keep and in_delay_slot(a)}
+    func_starts -= ds_drop
+    print(f"  Delay-slot starts dropped      : {len(ds_drop):,}")
+
+    # 8. Close the partition: every static j/branch target and every jump-table target that lands
+    # outside the function holding the jump must be a function entry, else recomp.py emits
+    # moh_dispatch() on an address that is not in the dispatch table ("unmapped indirect call").
+    def jump_tables():
+        """Yield (jr_pc, [targets]) for `jr rX` fed by `lw rX, lo(rB)` with rB = idx + table."""
+        sections_rw = [sections[n] for n in (".rodata", ".data") if n in sections]
+
+        def rd_data(a):
+            for s in sections_rw:
+                if s["addr"] <= a < s["addr"] + s["size"] - 3:
+                    return struct.unpack_from("<I", data, s["offset"] + a - s["addr"])[0]
+            return None
+
+        for pc in range(text_base, text_end, 4):
+            w = word_at(pc)
+            if not ((w >> 26) == 0 and (w & 0x3F) == 8) or ((w >> 21) & 31) == 31:
+                continue
+            rs = (w >> 21) & 31
+            consts, tbl, bound = {}, None, None
+            for q in range(max(text_base, pc - 96), pc, 4):
+                x = word_at(q)
+                op, xs, xt, xd = x >> 26, (x >> 21) & 31, (x >> 16) & 31, (x >> 11) & 31
+                lo = (x & 0xFFFF) - 0x10000 if x & 0x8000 else x & 0xFFFF
+                if op == 0x0F:  # lui
+                    consts[xt] = (x & 0xFFFF) << 16
+                elif op == 0x09 and xs in consts:  # addiu on a constant or on (index + constant)
+                    v = consts[xs]
+                    consts[xt] = ("idx", (v[1] + lo) & 0xFFFFFFFF) if isinstance(v, tuple) else (v + lo) & 0xFFFFFFFF
+                elif op == 0 and (x & 0x3F) in (0x21, 0x2D) and (isinstance(consts.get(xs), int) or isinstance(consts.get(xt), int)):
+                    consts[xd] = ("idx", consts[xs] if isinstance(consts.get(xs), int) else consts[xt])
+                elif op == 0x23 and xt == rs and isinstance(consts.get(xs), tuple):
+                    tbl = (consts[xs][1] + lo) & 0xFFFFFFFF
+                    consts.pop(xt, None)
+                else:
+                    if op == 0x0B:  # sltiu: the bound check
+                        bound = x & 0xFFFF
+                    if op in (0, 0x1C):
+                        consts.pop(xd, None)
+                    elif op in (0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x18, 0x19, 0x1A, 0x1B, 0x1E,
+                                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37):
+                        consts.pop(xt, None)
+            if tbl is None:
+                continue
+            tgts = []
+            for k in range(bound if bound and bound <= 4096 else 4096):
+                v = rd_data(tbl + 4 * k)
+                if v is None or (v & 3) or not (text_base <= v < text_end) or abs(v - pc) > 0x40000:
+                    break
+                tgts.append(v)
+            if tgts:
+                yield pc, tgts
+
+    tables = list(jump_tables())
+    closure_added = set()
+    for _ in range(16):
+        order = sorted(func_starts)
+
+        def fn_range(a):
+            k = bisect.bisect_right(order, a) - 1
+            return order[k], (order[k + 1] if k + 1 < len(order) else text_end)
+
+        add = set()
+        for k, start in enumerate(order):
+            end = order[k + 1] if k + 1 < len(order) else text_end
+            pc = start
+            while pc < end:  # same walk as recomp.py: delay slots are skipped
+                w = word_at(pc)
+                if not is_branch_insn(w):
+                    pc += 4
+                    continue
+                op = w >> 26
+                tgt = None
+                if op == 2:  # j (jal targets are entries already)
+                    tgt = ((pc + 4) & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+                elif not (op == 0 or op == 3):
+                    imm = w & 0xFFFF
+                    tgt = (pc + 4 + ((imm - 0x10000 if imm & 0x8000 else imm) << 2)) & 0xFFFFFFFF
+                if tgt is not None and text_base <= tgt < text_end and not (start <= tgt < end) and tgt not in func_starts:
+                    add.add(tgt)
+                pc += 8
+        for jr_pc, tgts in tables:
+            s, e = fn_range(jr_pc)
+            add |= {t for t in tgts if not (s <= t < e) and t not in func_starts}
+        add = {a for a in add if not in_delay_slot(a)}
+        if not add:
+            break
+        func_starts |= add
+        closure_added |= add
+    print(f"  Jump tables found              : {len(tables):,}")
+    print(f"  Out-of-function jump targets   : {len(closure_added):,}")
 
     sorted_starts = sorted(func_starts)
     functions = []
