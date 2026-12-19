@@ -141,10 +141,8 @@ void hle_pad_refresh(EEContext *ctx) {
 }
 
 /* Sony PS2 SDK sceSifClientData layout:
- * +0x00: rpcd (24 bytes)
- * +0x18: command (4)
- * +0x1C: buff (4)
- * +0x20: cbuff (4)
+ * +0x00: rpcd header (pkt_addr, rpc_id, sema_id, mode; 16 bytes)
+ * +0x10: command, +0x14: buff, +0x18: cbuff, +0x1C: end_func, +0x20: end_param
  * +0x24: server (4) -> we store the bound SID here!
  */
 #define CDATA_SERVER_OFF 0x24u
@@ -250,6 +248,34 @@ void hle_snd_fx_unload_noop(EEContext *ctx) {
     ctx->r[2].s64[0] = 0; /* Pairs with hle_snd_fx_noop: nothing was loaded, nothing to free */
 }
 
+/* RPC call statistics per (client data, server id, function), printed with the syscall stats
+ * (MOH_SYSCALL_STATS=1, script command "state"). */
+#define MAX_RPC_STATS 96
+static struct { uint32_t cd, sid, fn, mode, ssize, rsize, ra, count; } g_rpc_stats[MAX_RPC_STATS];
+
+static void rpc_stat(uint32_t cd, uint32_t sid, uint32_t fn, uint32_t mode, uint32_t ssize, uint32_t rsize, uint32_t ra) {
+    for (int i = 0; i < MAX_RPC_STATS; i++) {
+        if (g_rpc_stats[i].count == 0) {
+            g_rpc_stats[i].cd = cd; g_rpc_stats[i].sid = sid; g_rpc_stats[i].fn = fn; g_rpc_stats[i].mode = mode;
+            g_rpc_stats[i].ssize = ssize; g_rpc_stats[i].rsize = rsize; g_rpc_stats[i].ra = ra;
+            g_rpc_stats[i].count = 1;
+            return;
+        }
+        if (g_rpc_stats[i].cd == cd && g_rpc_stats[i].sid == sid && g_rpc_stats[i].fn == fn) {
+            g_rpc_stats[i].count++;
+            return;
+        }
+    }
+}
+
+void hle_sif_dump_rpc_stats(void) {
+    for (int i = 0; i < MAX_RPC_STATS && g_rpc_stats[i].count; i++) {
+        printf("[RPC-STATS] cd=0x%08X sid=0x%08X fn=0x%X mode=%u send=%u recv=%u count=%u first_ra=0x%08X\n",
+               g_rpc_stats[i].cd, g_rpc_stats[i].sid, g_rpc_stats[i].fn, g_rpc_stats[i].mode,
+               g_rpc_stats[i].ssize, g_rpc_stats[i].rsize, g_rpc_stats[i].count, g_rpc_stats[i].ra);
+    }
+}
+
 void hle_sceSifCallRpc(EEContext *ctx) {
     uint32_t cd_ptr    = ctx->r[4].u32[0];
     uint32_t rpc_num   = ctx->r[5].u32[0];
@@ -261,6 +287,7 @@ void hle_sceSifCallRpc(EEContext *ctx) {
     uint32_t end_func  = ctx->r[11].u32[0];
     /* 9th arg (end_param) is on stack at $sp + 0 (or $sp + 0x20 depending on ABI) */
     uint32_t sid = cd_ptr ? ee_rd32(ctx, cd_ptr + CDATA_SERVER_OFF) : 0;
+    rpc_stat(cd_ptr, sid, rpc_num, mode, send_size, recv_size, ctx->r[31].u32[0]);
 
     static int rpc_log = 0;
     if (rpc_log++ < 150) {
@@ -304,7 +331,7 @@ void hle_sceSifCallRpc(EEContext *ctx) {
         case 0x8000059Au: /* CDVD_DISKREADY */
             if (recv_ptr) ee_wr32(ctx, recv_ptr, 2u); /* SCECdComplete = 2 */
             break;
-        case 0x80000593u: { /* CDVD_NCMD */
+        case 0x80000595u: { /* CDVD_NCMD (Sony libcdvd: 0x80000593 is S-commands, 0x80000595 N-commands) */
             if (rpc_num == 1 && send_ptr) { /* sceCdRead(lba, sectors, dst, mode) */
                 uint32_t lba     = ee_rd32(ctx, send_ptr + 0);
                 uint32_t sectors = ee_rd32(ctx, send_ptr + 4);
@@ -317,9 +344,23 @@ void hle_sceSifCallRpc(EEContext *ctx) {
             if (recv_ptr) ee_wr32(ctx, recv_ptr, 1u);
             break;
         }
-        case 0x80000595u: { /* CDVD_SCMD */
-            if (rpc_num == 0x03 && recv_ptr) { /* sceCdGetDiskType */
-                ee_wr32(ctx, recv_ptr, 0x14u); /* SCECdPS2DVD */
+        case 0x80000593u: { /* CDVD_SCMD: the game calls sceCdMmode (0x22) and sceCdGetDiskType (0x03) */
+            if (rpc_num == 0x22 && recv_ptr) { /* sceCdMmode -> 1 = success */
+                ee_wr32(ctx, recv_ptr, 1u);
+            } else if (rpc_num == 0x27 && recv_ptr && recv_size >= 12) {
+                /* sceCdReadDvdDualInfo(&on_dual, &layer1_start): result, on_dual, layer1_start.
+                 * The disc is a 1.2 GB single-layer DVD. The game retries until result == 1. */
+                ee_wr32(ctx, recv_ptr + 0, 1u);
+                ee_wr32(ctx, recv_ptr + 4, 0u);
+                ee_wr32(ctx, recv_ptr + 8, 0u);
+            } else if (rpc_num == 0x04 && recv_ptr) { /* sceCdGetError -> 0 = no error */
+                ee_wr32(ctx, recv_ptr, 0u);
+            } else if (rpc_num == 0x03 && recv_ptr) { /* sceCdGetDiskType */
+                /* Deliberately not SCECdPS2DVD (0x14). On 0x12/0x14 the EA disc layer
+                 * (0x0033E46C) switches from FILEIO to raw sceCdRead streaming, and the intro
+                 * movie then plays through the IPU and hangs (FMVs are skipped by failing their
+                 * FILEIO open). 1 = SCECdDETCT keeps the FILEIO path. */
+                ee_wr32(ctx, recv_ptr, 1u);
             } else if (rpc_num == 0x05 && recv_ptr) { /* sceCdGetError */
                 ee_wr32(ctx, recv_ptr, 0u);
             } else if (rpc_num == 0x0F && recv_ptr) { /* sceCdStatus */
@@ -329,8 +370,11 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                     uint8_t *rp = ee_ptr(ctx, recv_ptr);
                     if (rp && recv_size >= 4) memcpy(rp, "2800", 4);
                 }
-            } else if (recv_ptr) {
-                ee_wr32(ctx, recv_ptr, 0u);
+            } else {
+                static uint8_t warned[256];
+                if (!warned[rpc_num & 0xFFu]++)
+                    printf("[SIF] CDVD S-command 0x%X not implemented (recv=%u) -> 0\n", rpc_num, recv_size);
+                if (recv_ptr) ee_wr32(ctx, recv_ptr, 0u);
             }
             break;
         }
@@ -402,6 +446,9 @@ void hle_sceSifCallRpc(EEContext *ctx) {
         }
         case 0x80000905u: /* MTAPMAN version check */
             if (recv_ptr && recv_size >= 16) {
+                /* libmtap (0x004B0850) reads the version from recv+0 and wants major 3; send
+                 * and recv alias, so recv+0 otherwise holds the request ("mtapman.irx = 0.1"). */
+                ee_wr32(ctx, recv_ptr + 0, 0x0300u);
                 ee_wr32(ctx, recv_ptr + 12, 0x0300u); /* libmtap 3.0 */
             }
             break;
@@ -453,12 +500,25 @@ void hle_sceSifCallRpc(EEContext *ctx) {
             break;
     }
 
+    /* Completion. The IOP answer is already in recv; the SIF "request end" command handler
+     * then calls end_func(end_param) in interrupt context, for both blocking and SIF_RPCM_NOWAIT
+     * (mode bit 0) calls, before a blocking caller resumes. sceSifCheckStatRpc reports idle. */
+    if (cd_ptr) {
+        ee_wr32(ctx, cd_ptr + 0x10u, rpc_num); /* command */
+        ee_wr32(ctx, cd_ptr + 0x1Cu, end_func);
+    }
     if (end_func != 0) {
-        uint32_t end_param = ee_rd32(ctx, ctx->r[29].u32[0] + 0x0u);
-        uint64_t saved_a0 = ctx->r[4].u64[0];
+        uint32_t end_param = ee_rd32(ctx, ctx->r[29].u32[0] + 0x0u); /* 9th argument: 0($sp) */
+        if (cd_ptr) ee_wr32(ctx, cd_ptr + 0x20u, end_param);
+        int was_intc = ctx->in_intc;
+        EECpuSave sv;
+        EE_CPU_SAVE(ctx, sv);
+        ctx->in_intc = 1;
         ctx->r[4].u64[0] = end_param;
+        ctx->r[31].u64[0] = 0;
         moh_dispatch(ctx, end_func);
-        ctx->r[4].u64[0] = saved_a0;
+        EE_CPU_RESTORE(ctx, sv);
+        ctx->in_intc = was_intc;
     }
 
     ctx->r[2].s64[0] = 0;
