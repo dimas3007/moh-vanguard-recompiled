@@ -1,0 +1,17 @@
+frames 200
+press start
+frames 150
+press cross
+frames 150
+press cross
+frames 150
+press start
+frames 150
+press cross
+frames 150
+press cross
+frames 150
+press circle
+frames 150
+press circle
+frames 150

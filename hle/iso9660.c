@@ -1,0 +1,200 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include "iso9660.h"
+
+#define MAX_ISO_FILES 1024
+#define MAX_OPEN_FDS  64
+
+typedef struct {
+    char     path[160];
+    uint32_t lba;
+    uint32_t size;
+} IsoEntry;
+
+typedef struct {
+    int      in_use;
+    uint32_t lba;
+    uint32_t size;
+    uint32_t pos;
+    char     path[160];
+} IsoFd;
+
+static FILE    *g_iso = NULL;
+static IsoEntry g_entries[MAX_ISO_FILES];
+static int      g_entry_count = 0;
+static IsoFd    g_fds[MAX_OPEN_FDS];
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void walk_dir(uint32_t lba, uint32_t size, const char *prefix) {
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf) return;
+    _fseeki64(g_iso, (int64_t)lba * 2048LL, SEEK_SET);
+    if (fread(buf, 1, size, g_iso) != size) {
+        free(buf);
+        return;
+    }
+
+    uint32_t pos = 0;
+    while (pos < size) {
+        uint8_t rec_len = buf[pos];
+        if (rec_len == 0) {
+            pos = ((pos / 2048u) + 1u) * 2048u;
+            continue;
+        }
+        uint32_t ext_lba  = rd_le32(buf + pos + 2);
+        uint32_t ext_size = rd_le32(buf + pos + 10);
+        uint8_t  flags    = buf[pos + 25];
+        uint8_t  nlen     = buf[pos + 32];
+        const char *raw_name = (const char *)(buf + pos + 33);
+        pos += rec_len;
+
+        if (nlen == 1 && (raw_name[0] == 0 || raw_name[0] == 1)) continue;
+
+        char name[128];
+        int copy_len = (nlen < 127) ? nlen : 127;
+        int out_len = 0;
+        for (int i = 0; i < copy_len; i++) {
+            if (raw_name[i] == ';') break;
+            name[out_len++] = (char)toupper((unsigned char)raw_name[i]);
+        }
+        name[out_len] = 0;
+
+        char full[160];
+        snprintf(full, sizeof(full), "%s/%s", prefix, name);
+
+        if (flags & 2) {
+            walk_dir(ext_lba, ext_size, full);
+        } else if (g_entry_count < MAX_ISO_FILES) {
+            strncpy(g_entries[g_entry_count].path, full, sizeof(g_entries[g_entry_count].path) - 1);
+            g_entries[g_entry_count].lba = ext_lba;
+            g_entries[g_entry_count].size = ext_size;
+            g_entry_count++;
+        }
+    }
+    free(buf);
+}
+
+int iso_mount(const char *iso_path) {
+    if (g_iso) { fclose(g_iso); g_iso = NULL; }
+    g_entry_count = 0;
+    memset(g_fds, 0, sizeof(g_fds));
+
+    g_iso = fopen(iso_path, "rb");
+    if (!g_iso) {
+        fprintf(stderr, "[ISO] WARNING: could not open '%s'\n", iso_path);
+        return -1;
+    }
+
+    uint8_t pvd[2048];
+    _fseeki64(g_iso, 16LL * 2048LL, SEEK_SET);
+    if (fread(pvd, 1, 2048, g_iso) != 2048 || memcmp(pvd + 1, "CD001", 5) != 0) {
+        fprintf(stderr, "[ISO] ERROR: invalid ISO9660 header in '%s'\n", iso_path);
+        fclose(g_iso);
+        g_iso = NULL;
+        return -1;
+    }
+
+    uint32_t root_lba  = rd_le32(pvd + 156 + 2);
+    uint32_t root_size = rd_le32(pvd + 156 + 10);
+    walk_dir(root_lba, root_size, "");
+    printf("[ISO] Mounted '%s': %d files indexed.\n", iso_path, g_entry_count);
+    return 0;
+}
+
+static void normalize_path(const char *in, char *out, size_t out_sz) {
+    const char *p = in;
+    /* Strip cdrom0:, host0:, etc. */
+    const char *colon = strchr(p, ':');
+    if (colon) p = colon + 1;
+
+    size_t i = 0;
+    if (*p != '/' && *p != '\\') {
+        if (i + 1 < out_sz) out[i++] = '/';
+    }
+    while (*p && *p != ';' && i + 1 < out_sz) {
+        char c = (*p == '\\') ? '/' : (char)toupper((unsigned char)*p);
+        out[i++] = c;
+        p++;
+    }
+    out[i] = 0;
+}
+
+int iso_find(const char *ps2_path, uint32_t *out_lba, uint32_t *out_size) {
+    char norm[160];
+    normalize_path(ps2_path, norm, sizeof(norm));
+    for (int i = 0; i < g_entry_count; i++) {
+        if (strcmp(g_entries[i].path, norm) == 0) {
+            if (out_lba) *out_lba = g_entries[i].lba;
+            if (out_size) *out_size = g_entries[i].size;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int iso_read_sectors(uint32_t lba, uint32_t count, void *dst) {
+    if (!g_iso) return -1;
+    _fseeki64(g_iso, (int64_t)lba * 2048LL, SEEK_SET);
+    size_t want = (size_t)count * 2048u;
+    size_t got = fread(dst, 1, want, g_iso);
+    return (got == want) ? 0 : -1;
+}
+
+int iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst) {
+    if (!g_iso) return -1;
+    _fseeki64(g_iso, (int64_t)lba * 2048LL + (int64_t)offset, SEEK_SET);
+    return (int)fread(dst, 1, len, g_iso);
+}
+
+int iso_fd_open(const char *ps2_path) {
+    uint32_t lba = 0, size = 0;
+    if (iso_find(ps2_path, &lba, &size) != 0) {
+        return -1;
+    }
+    for (int i = 1; i < MAX_OPEN_FDS; i++) {
+        if (!g_fds[i].in_use) {
+            g_fds[i].in_use = 1;
+            g_fds[i].lba = lba;
+            g_fds[i].size = size;
+            g_fds[i].pos = 0;
+            normalize_path(ps2_path, g_fds[i].path, sizeof(g_fds[i].path));
+            return i;
+        }
+    }
+    return -1;
+}
+
+int iso_fd_close(int fd) {
+    if (fd <= 0 || fd >= MAX_OPEN_FDS || !g_fds[fd].in_use) return -1;
+    g_fds[fd].in_use = 0;
+    return 0;
+}
+
+int iso_fd_read(int fd, void *dst, uint32_t len) {
+    if (fd <= 0 || fd >= MAX_OPEN_FDS || !g_fds[fd].in_use) return -1;
+    IsoFd *f = &g_fds[fd];
+    if (f->pos >= f->size) return 0;
+    uint32_t avail = f->size - f->pos;
+    if (len > avail) len = avail;
+    int got = iso_read_bytes(f->lba, f->pos, len, dst);
+    if (got > 0) f->pos += (uint32_t)got;
+    return got;
+}
+
+int iso_fd_lseek(int fd, int32_t offset, int whence) {
+    if (fd <= 0 || fd >= MAX_OPEN_FDS || !g_fds[fd].in_use) return -1;
+    IsoFd *f = &g_fds[fd];
+    int64_t npos = f->pos;
+    if (whence == 0) npos = offset;
+    else if (whence == 1) npos = (int64_t)f->pos + offset;
+    else if (whence == 2) npos = (int64_t)f->size + offset;
+    if (npos < 0) npos = 0;
+    if (npos > (int64_t)f->size) npos = (int64_t)f->size;
+    f->pos = (uint32_t)npos;
+    return (int)f->pos;
+}

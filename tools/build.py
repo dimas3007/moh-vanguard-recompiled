@@ -1,0 +1,140 @@
+"""Parallel native Windows x64 build script for moh-vanguard-recomp.
+
+Auto-discovers clang (including winget LLVM-MinGW UCRT installs) and compiles
+runtime/, hle/, src/, and all build/generated/recomp_*.c into build/moh_vanguard.exe.
+"""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, "build")
+OBJ_DIR = os.path.join(BUILD, "obj")
+GEN_DIR = os.path.join(BUILD, "generated")
+OUT_EXE = os.path.join(BUILD, "moh_vanguard.exe")
+
+
+def find_clang():
+    c = shutil.which("clang")
+    if c:
+        return c
+    # Search common winget / LLVM-MinGW paths
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = glob.glob(os.path.join(local, "Microsoft", "WinGet", "Packages", "*LLVM-MinGW*", "*", "bin", "clang.exe"))
+    candidates += glob.glob(os.path.join(local, "Microsoft", "WinGet", "Links", "clang.exe"))
+    candidates += [r"C:\Program Files\LLVM\bin\clang.exe"]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def main():
+    clang = find_clang()
+    if not clang:
+        print("ERROR: clang not found. Install LLVM-MinGW or add clang to PATH.", file=sys.stderr)
+        sys.exit(1)
+
+    os.makedirs(OBJ_DIR, exist_ok=True)
+    sources = [
+        os.path.join(ROOT, "runtime", "ee_mem.c"),
+        os.path.join(ROOT, "runtime", "ee_ops.c"),
+        os.path.join(ROOT, "runtime", "ee_mmi.c"),
+        os.path.join(ROOT, "hle", "kernel.c"),
+        os.path.join(ROOT, "hle", "iso9660.c"),
+        os.path.join(ROOT, "hle", "sif.c"),
+        os.path.join(ROOT, "gs", "gs.c"),
+        os.path.join(ROOT, "gs", "vif1.c"),
+        os.path.join(ROOT, "gs", "vu1.c"),
+        os.path.join(ROOT, "src", "main.c"),
+        os.path.join(GEN_DIR, "recomp_table.c"),
+    ] + sorted(glob.glob(os.path.join(GEN_DIR, "recomp_*.c")))
+    # Deduplicate recomp_table.c
+    seen = set()
+    unique_sources = []
+    for s in sources:
+        ns = os.path.normpath(s)
+        if ns not in seen:
+            seen.add(ns)
+            unique_sources.append(ns)
+
+    includes = [
+        f"-I{os.path.join(ROOT, 'runtime')}",
+        f"-I{os.path.join(ROOT, 'hle')}",
+        f"-I{os.path.join(ROOT, 'gs')}",
+        f"-I{GEN_DIR}",
+    ]
+    render_lib_gnullvm = os.path.join(ROOT, "render", "target", "x86_64-pc-windows-gnullvm", "release", "libmoh_render.a")
+    render_lib_default = os.path.join(ROOT, "render", "target", "release", "libmoh_render.a")
+    render_lib = render_lib_gnullvm if os.path.isfile(render_lib_gnullvm) else render_lib_default
+    has_render = os.path.isfile(render_lib)
+
+    # -O1 for fast initial compile of 49 large recompiled C files
+    cflags = ["-std=c11", "-O1", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow"] + includes
+    if has_render:
+        cflags.append("-DMOH_HAS_WGPU_RENDER=1")
+
+    print(f"Compiler : {clang}")
+    print(f"Units    : {len(unique_sources)} C files")
+    t0 = time.time()
+
+    objs = []
+    errors = []
+
+    def compile_one(src):
+        base = os.path.splitext(os.path.basename(src))[0]
+        obj = os.path.join(OBJ_DIR, base + ".o")
+        # Incremental skip if .o exists and is newer than .c
+        if os.path.isfile(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
+            return src, obj, 0, ""
+        cmd = [clang, "-c", src, "-o", obj] + cflags
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        return src, obj, res.returncode, res.stderr
+
+    workers = max(1, min(os.cpu_count() or 4, 8))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(compile_one, s) for s in unique_sources]
+        done = 0
+        for fut in as_completed(futs):
+            src, obj, rc, err = fut.result()
+            done += 1
+            if rc != 0:
+                errors.append((src, err))
+                print(f"FAIL [{done}/{len(unique_sources)}] {os.path.basename(src)}:\n{err[:600]}")
+            else:
+                objs.append(obj)
+                if done % 10 == 0 or done == len(unique_sources):
+                    print(f"  Compiled {done}/{len(unique_sources)} ({time.time() - t0:.1f}s)")
+
+    if errors:
+        print(f"Build FAILED with {len(errors)} error(s).", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Linking {OUT_EXE}...")
+    link_cmd = [clang, "-o", OUT_EXE, "-static-libgcc"] + objs
+    if has_render:
+        print(f"  + Native Rust wgpu (DX12/Vulkan) renderer: {render_lib}")
+        link_cmd += [
+            render_lib,
+            "-luser32", "-lgdi32", "-lkernel32", "-lole32", "-loleaut32",
+            "-lshell32", "-ladvapi32", "-lws2_32", "-lbcrypt", "-luserenv",
+            "-lntdll", "-lpropsys", "-ldwmapi", "-luxtheme", "-limm32",
+            "-lshcore", "-lcfgmgr32", "-lcomctl32", "-lwinmm", "-lruntimeobject",
+            "-lncrypt", "-lcrypt32", "-lsecur32", "-lsynchronization", "-ldbghelp",
+            "-lopengl32", "-ld3dcompiler", "-ldxgi", "-ld3d12",
+        ]
+    link_cmd += ["-lwinmm", "-lm"]
+    res = subprocess.run(link_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("LINK FAILED:\n" + res.stderr[:2000], file=sys.stderr)
+        sys.exit(1)
+
+    print(f"SUCCESS: {OUT_EXE} built in {time.time() - t0:.1f}s!")
+
+
+if __name__ == "__main__":
+    main()

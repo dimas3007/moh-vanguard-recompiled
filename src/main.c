@@ -1,0 +1,395 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "ee_ctx.h"
+#include "ee_mem.h"
+#include "iso9660.h"
+#include "input_fps.h"
+#include "gs.h"
+#include "recomp_decls.h"
+
+#ifdef MOH_HAS_WGPU_RENDER
+typedef void (*MohFbCallback)(uint32_t *out_rgba, int *out_w, int *out_h);
+extern void moh_render_run_window(MohFbCallback fb_cb, MohFpsInput *input);
+#endif
+
+extern void moh_dump_threads(void);
+
+static int g_test_yes = 0;
+static int g_test_campaign = 0;
+static EEContext *g_crash_ctx = NULL;
+static char g_crash_log_path[MAX_PATH] = "crash.log";
+
+void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va) {
+    FILE *f = fopen(g_crash_log_path, "a");
+    fprintf(stderr, "\n=== [MOH CRASH: %s] ===\n", reason);
+    fprintf(stderr, "pc=0x%08X code=0x%08X rip=%p fault_va=0x%llX\n",
+            pc, code, rip, (unsigned long long)fault_va);
+    if (g_crash_ctx) {
+        fprintf(stderr, "Guest EE: ra=0x%08X sp=0x%08X a0=0x%08X a1=0x%08X v0=0x%08X syscalls=%llu\n",
+                g_crash_ctx->r[31].u32[0], g_crash_ctx->r[29].u32[0],
+                g_crash_ctx->r[4].u32[0], g_crash_ctx->r[5].u32[0], g_crash_ctx->r[2].u32[0],
+                (unsigned long long)g_crash_ctx->syscall_count);
+    }
+    fflush(stderr);
+    if (f) {
+        fprintf(f, "\n=== [MOH CRASH: %s] ===\n", reason);
+        fprintf(f, "pc=0x%08X code=0x%08X rip=%p fault_va=0x%llX\n",
+                pc, code, rip, (unsigned long long)fault_va);
+        if (g_crash_ctx) {
+            fprintf(f, "Guest EE: ra=0x%08X sp=0x%08X a0=0x%08X a1=0x%08X v0=0x%08X syscalls=%llu\n",
+                    g_crash_ctx->r[31].u32[0], g_crash_ctx->r[29].u32[0],
+                    g_crash_ctx->r[4].u32[0], g_crash_ctx->r[5].u32[0], g_crash_ctx->r[2].u32[0],
+                    (unsigned long long)g_crash_ctx->syscall_count);
+        }
+        fclose(f);
+    }
+}
+
+static LONG WINAPI moh_crash_handler(EXCEPTION_POINTERS *ep) {
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : NULL;
+    ULONG_PTR fault_va = (ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters >= 2)
+                             ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    moh_write_crash_log("WIN32_EXCEPTION", 0, (uint32_t)code, addr, (uint64_t)fault_va);
+    moh_dump_threads();
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static DWORD WINAPI headless_watchdog(LPVOID param) {
+    EEContext *ctx = (EEContext *)param;
+    if (g_test_campaign) {
+        Sleep(20000);
+        const struct { const char *name; uint16_t btn; int wait_ms; } seq[] = {
+            { "1: MC -> Yes (CIRCLE)",         1u << 13, 2500 },
+            { "2: Title -> Profile (CROSS)",   1u << 14, 2500 },
+            { "3: Profile -> New (CROSS)",     1u << 14, 2500 },
+            { "4: Name -> OK (START)",         1u << 3,  2500 },
+            { "5: Save? -> No (CIRCLE)",       1u << 13, 2500 },
+            { "6: Sure? -> Yes (CIRCLE)",      1u << 13, 3000 },
+            { "7: MainMenu -> Campaign (CROSS)", 1u << 14, 3000 },
+            { "8: Difficulty -> Start (CROSS)",  1u << 14, 3000 },
+            { "9: Extra Confirm (CROSS)",        1u << 14, 4000 },
+        };
+        for (int s = 0; s < (int)(sizeof(seq)/sizeof(seq[0])); s++) {
+            printf("[TEST-CAMP] %s\n", seq[s].name);
+            fflush(stdout);
+            g_moh_fps_input.pad_buttons |= seq[s].btn;
+            Sleep(250);
+            g_moh_fps_input.pad_buttons &= ~seq[s].btn;
+            Sleep(seq[s].wait_ms);
+        }
+        Sleep(4000);
+    } else if (g_test_yes) {
+        Sleep(18000);
+        printf("[TEST-INPUT] Pressing ENTER on Memory Card dialogue (should select Yes)...\n");
+        g_moh_fps_input.pad_buttons |= (1u << 3);
+        Sleep(300);
+        g_moh_fps_input.pad_buttons &= ~(1u << 3);
+        Sleep(3500);
+        printf("[TEST-INPUT] Pressing ENTER on Title Screen (should open Main Menu)...\n");
+        g_moh_fps_input.pad_buttons |= (1u << 3);
+        Sleep(300);
+        g_moh_fps_input.pad_buttons &= ~(1u << 3);
+        Sleep(3500);
+    } else {
+        Sleep(18000);
+    }
+    printf("[WATCHDOG] snapshot: ra=0x%08X sp=0x%08X syscalls=%llu gif_kicks=%llu draws=%llu\n",
+           ctx->r[31].u32[0], ctx->r[29].u32[0],
+           (unsigned long long)ctx->syscall_count,
+           (unsigned long long)gs_get_kick_count(),
+           (unsigned long long)gs_get_draw_count());
+    moh_dump_threads();
+    gs_dump_ppm("build/frame.ppm");
+    printf("[WATCHDOG] Framebuffer dumped to build/frame.ppm\n");
+    fflush(stdout);
+    ExitProcess(0);
+    return 0;
+}
+
+/* Scripted input driver (--script <file>), for headless menu walkthroughs.
+ * One command per line, '#' starts a comment:
+ *   wait <ms>                 sleep
+ *   frames <n>                wait for n game frames (GIF kicks)
+ *   press <button> [hold_ms]  tap a pad button (default hold 200 ms)
+ *   dump <path.ppm>           dump the current framebuffer
+ *   state                     print watchdog snapshot + threads
+ *   exit                      quit the process
+ * Buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square */
+static const char *g_script_path = NULL;
+
+static int script_button_bit(const char *name) {
+    static const char *names[16] = { "select", "l3", "r3", "start", "up", "right", "down", "left",
+                                     "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square" };
+    for (int i = 0; i < 16; i++) if (_stricmp(name, names[i]) == 0) return i;
+    return -1;
+}
+
+static DWORD WINAPI script_driver(LPVOID param) {
+    EEContext *ctx = (EEContext *)param;
+    FILE *f = fopen(g_script_path, "r");
+    if (!f) { fprintf(stderr, "[SCRIPT] cannot open %s\n", g_script_path); ExitProcess(2); }
+    char line[512];
+    DWORD t0 = GetTickCount();
+    while (fgets(line, sizeof(line), f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        char cmd[64] = {0}, arg[400] = {0};
+        int hold = 200;
+        int n = sscanf(line, "%63s %399s %d", cmd, arg, &hold);
+        if (n <= 0) continue;
+        uint32_t ui_st = ctx->ram ? ee_rd32(ctx, 0x004F0654u) : 0;
+        printf("[SCRIPT t=%lu k=%llu ui=%u] %s %s\n", (unsigned long)(GetTickCount() - t0), (unsigned long long)gs_get_kick_count(), ui_st, cmd, arg);
+        fflush(stdout);
+        if (strcmp(cmd, "wait") == 0) {
+            Sleep((DWORD)atoi(arg));
+        } else if (strcmp(cmd, "frames") == 0) {
+            /* Wait for N game frames (GIF kicks), at most 120 s: steps follow game speed. */
+            uint64_t target = gs_get_kick_count() + (uint64_t)atoi(arg);
+            DWORD ts = GetTickCount();
+            while (gs_get_kick_count() < target && GetTickCount() - ts < 120000u) Sleep(5);
+        } else if (strcmp(cmd, "press") == 0) {
+            int bit = script_button_bit(arg);
+            if (bit < 0) { fprintf(stderr, "[SCRIPT] unknown button %s\n", arg); continue; }
+            g_moh_fps_input.pad_buttons |= (uint16_t)(1u << bit);
+            Sleep((DWORD)hold);
+            g_moh_fps_input.pad_buttons &= (uint16_t)~(1u << bit);
+        } else if (strcmp(cmd, "dump") == 0) {
+            gs_dump_ppm(arg);
+        } else if (strcmp(cmd, "dumpfb") == 0) { /* dumpfb <fbp hex> <path> [fbw]: raw PSMCT32 buffer, 640x448 */
+            char path[512] = {0};
+            unsigned fbp = 0;
+            unsigned fbw = 10;
+            if (sscanf(line, "%*s %x %511s %u", &fbp, path, &fbw) >= 2) gs_dump_fbp_ppm(path, fbp, fbw);
+        } else if (strcmp(cmd, "state") == 0) {
+            printf("[SCRIPT] ra=0x%08X sp=0x%08X syscalls=%llu gif_kicks=%llu draws=%llu\n",
+                   ctx->r[31].u32[0], ctx->r[29].u32[0], (unsigned long long)ctx->syscall_count,
+                   (unsigned long long)gs_get_kick_count(), (unsigned long long)gs_get_draw_count());
+            moh_dump_threads();
+        } else if (strcmp(cmd, "exit") == 0) {
+            break;
+        }
+    }
+    fclose(f);
+    fflush(stdout);
+    ExitProcess(0);
+    return 0;
+}
+
+static DWORD WINAPI gui_test_yes_thread(LPVOID param) {
+    (void)param;
+    if (g_test_campaign) {
+        Sleep(20000);
+        const struct { const char *name; uint16_t btn; int wait_ms; } seq[] = {
+            { "1: MC -> Yes (CIRCLE)",            1u << 13, 2500 },
+            { "2: Title -> Profile (CROSS)",      1u << 14, 2500 },
+            { "3: Profile -> New (CROSS)",        1u << 14, 2000 },
+            { "4: Name -> OK (START)",            1u << 3,  2500 },
+            { "5: Save? -> No (CIRCLE)",          1u << 13, 2500 },
+            { "6: Sure? -> Yes (CIRCLE)",         1u << 13, 3000 },
+            { "7: MainMenu -> Campaign (CROSS)",  1u << 14, 2500 },
+            { "8: Campaign -> New (CROSS)",       1u << 14, 2500 },
+            { "9: Difficulty -> Start (CROSS)",   1u << 14, 4000 },
+            { "10: Extra Confirm (CROSS)",        1u << 14, 5000 },
+        };
+        for (int s = 0; s < (int)(sizeof(seq)/sizeof(seq[0])); s++) {
+            uint32_t ui_st = (g_crash_ctx && g_crash_ctx->ram) ? ee_rd32(g_crash_ctx, 0x004F0654u) : 0;
+            printf("[TEST-CAMP] %s (ui_state=%u)\n", seq[s].name, ui_st);
+            fflush(stdout);
+            g_moh_fps_input.pad_buttons |= seq[s].btn;
+            Sleep(250);
+            g_moh_fps_input.pad_buttons &= ~seq[s].btn;
+            Sleep(seq[s].wait_ms);
+        }
+        printf("[TEST-CAMP] Completed sequence without crash!\n");
+        fflush(stdout);
+        ExitProcess(0);
+    }
+    Sleep(16000);
+    printf("[TEST-INPUT] Pressing ENTER on Memory Card dialogue...\n");
+    g_moh_fps_input.pad_buttons |= (1u << 3);
+    Sleep(300);
+    g_moh_fps_input.pad_buttons &= ~(1u << 3);
+    Sleep(3500);
+    printf("[TEST-INPUT] Pressing ENTER on Title Screen...\n");
+    g_moh_fps_input.pad_buttons |= (1u << 3);
+    Sleep(300);
+    g_moh_fps_input.pad_buttons &= ~(1u << 3);
+    return 0;
+}
+
+static DWORD WINAPI game_thread_proc(LPVOID param) {
+    EEContext *ctx = (EEContext *)param;
+    printf("[BOOT] Game thread jumping to moh_entry (0x0010A008)...\n");
+    fflush(stdout);
+    moh_entry(ctx);
+    printf("[BOOT] moh_entry returned cleanly.\n");
+    return 0;
+}
+
+static int load_elf_segments(const char *elf_path, uint8_t *ram) {
+    FILE *f = fopen(elf_path, "rb");
+    if (!f) {
+        fprintf(stderr, "[BOOT] ERROR: cannot open %s\n", elf_path);
+        return -1;
+    }
+    uint8_t ehdr[52];
+    if (fread(ehdr, 1, sizeof(ehdr), f) != sizeof(ehdr) || memcmp(ehdr, "\x7f""ELF", 4) != 0) {
+        fprintf(stderr, "[BOOT] ERROR: invalid ELF header\n");
+        fclose(f);
+        return -1;
+    }
+    uint32_t phoff = *(uint32_t *)(ehdr + 28);
+    uint16_t phentsize = *(uint16_t *)(ehdr + 42);
+    uint16_t phnum = *(uint16_t *)(ehdr + 44);
+
+    for (uint16_t i = 0; i < phnum; i++) {
+        uint8_t ph[32];
+        fseek(f, (long)(phoff + i * phentsize), SEEK_SET);
+        if (fread(ph, 1, 32, f) != 32) continue;
+        uint32_t p_type   = *(uint32_t *)(ph + 0);
+        uint32_t p_offset = *(uint32_t *)(ph + 4);
+        uint32_t p_vaddr  = *(uint32_t *)(ph + 8);
+        uint32_t p_filesz = *(uint32_t *)(ph + 16);
+        uint32_t p_memsz  = *(uint32_t *)(ph + 20);
+        if (p_type != 1) continue; /* PT_LOAD */
+
+        uint32_t phys = p_vaddr & 0x1FFFFFFFu;
+        if (phys + p_memsz > EE_RAM_SIZE) {
+            fprintf(stderr, "[BOOT] ERROR: segment 0x%08X + 0x%08X exceeds 32MB EE RAM\n", phys, p_memsz);
+            fclose(f);
+            return -1;
+        }
+        memset(ram + phys, 0, p_memsz);
+        fseek(f, (long)p_offset, SEEK_SET);
+        if (fread(ram + phys, 1, p_filesz, f) != p_filesz) {
+            fprintf(stderr, "[BOOT] ERROR: short read on segment %u\n", i);
+            fclose(f);
+            return -1;
+        }
+        printf("[BOOT] Loaded PT_LOAD[%u]: vaddr=0x%08X filesz=0x%X memsz=0x%X\n",
+               i, p_vaddr, p_filesz, p_memsz);
+    }
+    fclose(f);
+    return 0;
+}
+
+static int file_exists(const char *p) {
+    DWORD attr = GetFileAttributesA(p);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+static void resolve_default_paths(char *elf_out, size_t elf_sz, char *iso_out, size_t iso_sz) {
+    char exe_dir[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
+    char *slash = strrchr(exe_dir, '\\');
+    if (!slash) slash = strrchr(exe_dir, '/');
+    if (slash) *slash = '\0';
+
+    const char *elf_cands[4];
+    char e0[MAX_PATH], e1[MAX_PATH], e2[MAX_PATH];
+    snprintf(e0, sizeof(e0), "%s\\extracted\\MOH5RDVD.ELF", exe_dir);
+    snprintf(e1, sizeof(e1), "%s\\build\\extracted\\MOH5RDVD.ELF", exe_dir);
+    snprintf(e2, sizeof(e2), "build/extracted/MOH5RDVD.ELF");
+    elf_cands[0] = e0; elf_cands[1] = e1; elf_cands[2] = e2; elf_cands[3] = "extracted/MOH5RDVD.ELF";
+    snprintf(elf_out, elf_sz, "%s", e0);
+    for (int i = 0; i < 4; i++) {
+        if (file_exists(elf_cands[i])) { snprintf(elf_out, elf_sz, "%s", elf_cands[i]); break; }
+    }
+
+    const char *iso_cands[5];
+    char i0[MAX_PATH], i1[MAX_PATH], i2[MAX_PATH];
+    snprintf(i0, sizeof(i0), "%s\\Medal of Honor - Vanguard (USA).iso", exe_dir);
+    snprintf(i1, sizeof(i1), "%s\\..\\Medal of Honor - Vanguard (USA).iso", exe_dir);
+    snprintf(i2, sizeof(i2), "%s\\..\\..\\Medal of Honor - Vanguard (USA).iso", exe_dir);
+    iso_cands[0] = i0; iso_cands[1] = i1; iso_cands[2] = i2;
+    iso_cands[3] = "../Medal of Honor - Vanguard (USA).iso";
+    iso_cands[4] = "Medal of Honor - Vanguard (USA).iso";
+    snprintf(iso_out, iso_sz, "%s", i2);
+    for (int i = 0; i < 5; i++) {
+        if (file_exists(iso_cands[i])) { snprintf(iso_out, iso_sz, "%s", iso_cands[i]); break; }
+    }
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    {
+        char exe_dir[MAX_PATH] = {0};
+        GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
+        char *slash = strrchr(exe_dir, '\\');
+        if (!slash) slash = strrchr(exe_dir, '/');
+        if (slash) *slash = '\0';
+        snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s\\crash.log", exe_dir);
+    }
+    SetUnhandledExceptionFilter(moh_crash_handler);
+
+    int headless = 0;
+    char default_elf[MAX_PATH], default_iso[MAX_PATH];
+    resolve_default_paths(default_elf, sizeof(default_elf), default_iso, sizeof(default_iso));
+    const char *elf_path = default_elf;
+    const char *iso_path = default_iso;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0) headless = 1;
+        else if (strcmp(argv[i], "--test-yes") == 0) g_test_yes = 1;
+        else if (strcmp(argv[i], "--test-campaign") == 0) g_test_campaign = 1;
+        else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) { g_script_path = argv[++i]; headless = 1; }
+        else if (strstr(argv[i], ".ELF") || strstr(argv[i], ".elf")) elf_path = argv[i];
+        else if (strstr(argv[i], ".iso") || strstr(argv[i], ".ISO")) iso_path = argv[i];
+    }
+
+    gs_init();
+    if (iso_mount(iso_path) != 0 && !headless) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "Gagal membuka ISO:\n%s\n\nPastikan file 'Medal of Honor - Vanguard (USA).iso' tersedia.", iso_path);
+        MessageBoxA(NULL, msg, "MOH Vanguard Recomp - ISO Error", MB_ICONERROR | MB_OK);
+    }
+
+    EEContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    g_crash_ctx = &ctx;
+    ctx.ram = (uint8_t *)calloc(1, EE_RAM_SIZE);
+    ctx.spr = (uint8_t *)calloc(1, EE_SPR_SIZE);
+    if (!ctx.ram || !ctx.spr) {
+        fprintf(stderr, "[BOOT] ERROR: out of memory allocating 32MB guest RAM\n");
+        return 1;
+    }
+
+    if (load_elf_segments(elf_path, ctx.ram) != 0) {
+        if (!headless) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "Gagal membuka ELF:\n%s\n\nJalankan 'python tools/extract_iso.py' terlebih dahulu.", elf_path);
+            MessageBoxA(NULL, msg, "MOH Vanguard Recomp - Boot Error", MB_ICONERROR | MB_OK);
+        }
+        return 1;
+    }
+
+    /* Initial stack pointer (SetupThread will finalize it) */
+    ctx.r[29].u64[0] = EE_RAM_SIZE - 0x1000u; /* $sp */
+    ctx.r[31].u64[0] = 0x00000000u;           /* $ra */
+
+#ifdef MOH_HAS_WGPU_RENDER
+    if (!headless) {
+        if (g_test_yes || g_test_campaign) {
+            CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);
+        }
+        HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
+        moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
+        ctx.stop_requested = 1;
+        if (gt) { TerminateThread(gt, 0); CloseHandle(gt); }
+    } else
+#endif
+    {
+        (void)headless;
+        CreateThread(NULL, 0, g_script_path ? script_driver : headless_watchdog, &ctx, 0, NULL);
+        game_thread_proc(&ctx);
+    }
+
+    free(ctx.ram);
+    free(ctx.spr);
+    return 0;
+}

@@ -1,0 +1,465 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "ee_ctx.h"
+#include "ee_mem.h"
+#include "iso9660.h"
+#include "input_fps.h"
+#include "recomp_decls.h"
+
+extern void moh_signal_sema(EEContext *ctx, int sid);
+
+MohFpsInput g_moh_fps_input = { 0.0f, 0.0f, 0.0022f, 0.0011f, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f };
+
+/* Tracked DualShock 2 DMA buffers registered via PADMAN PAD_OPEN (up to 2 ports) */
+static uint32_t g_pad_dma_buf[2] = { 0, 0 };
+
+static inline uint8_t clamp_stick(float v) {
+    int iv = 128 + (int)(v * 127.0f);
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    return (uint8_t)iv;
+}
+
+/* Called at 100 Hz from kernel tick thread to inject live PC Keyboard + Mouse FPS controls
+ * into DualShock 2 PADMAN DMA buffers (both double-buffered 128-byte slots). */
+void hle_pad_refresh(EEContext *ctx) {
+    /* Convert accumulated raw mouse delta into smooth right-stick aim and decay */
+    float dx = g_moh_fps_input.mouse_dx;
+    float dy = g_moh_fps_input.mouse_dy;
+    g_moh_fps_input.mouse_dx *= 0.25f;
+    g_moh_fps_input.mouse_dy *= 0.25f;
+    float rx = dx * 0.08f;
+    float ry = dy * 0.08f;
+    if (rx < -1.0f) rx = -1.0f;
+    if (rx >  1.0f) rx =  1.0f;
+    if (ry < -1.0f) ry = -1.0f;
+    if (ry >  1.0f) ry =  1.0f;
+    g_moh_fps_input.rx = rx;
+    g_moh_fps_input.ry = ry;
+
+    uint16_t raw_btns = g_moh_fps_input.pad_buttons;
+    /* Context-aware Enter (START bit 3):
+     * - In Yes/No dialogue (ui_state == 12 @ 0x004F0654): Enter acts as CIRCLE ("Yes")!
+     * - In normal menus (ui_state != 12 && ui_state != 0): Enter acts as CROSS ("OK") + START! */
+    if (raw_btns & (1u << 3)) {
+        uint32_t ui_st = ee_rd32(ctx, 0x004F0654u);
+        if (ui_st == 12u) {
+            raw_btns = (uint16_t)((raw_btns & ~(1u << 14)) | (1u << 13));
+        } else {
+            raw_btns |= (1u << 14);
+        }
+    }
+    uint16_t btns = (uint16_t)(~raw_btns);
+    uint8_t  lx_b = clamp_stick(g_moh_fps_input.lx);
+    uint8_t  ly_b = clamp_stick(g_moh_fps_input.ly);
+    uint8_t  rx_b = clamp_stick(rx);
+    uint8_t  ry_b = clamp_stick(ry);
+
+    for (int port = 0; port < 2; port++) {
+        uint32_t addr = g_pad_dma_buf[port];
+        if (!addr) {
+            /* Sony SDK 2.8.0 libpad PadState[port][0].pad_dma_buf @ 0x00665850 + port*112 + 0 */
+            uint32_t tbl_buf = ee_rd32(ctx, 0x00665850u + (uint32_t)port * 112u + 0u);
+            if (tbl_buf >= 0x00100000u && tbl_buf < EE_RAM_SIZE) {
+                addr = tbl_buf;
+                g_pad_dma_buf[port] = addr;
+                printf("      [PADMAN] Discovered PadState[%d][0] DMA buf @ 0x%08X\n", port, addr);
+            }
+        }
+        if (!addr) continue;
+        uint8_t *base = ee_ptr(ctx, addr);
+        if (!base) continue;
+        /* PS2 PADMAN uses two 128-byte slots (0 and 128) */
+        for (int slot = 0; slot < 2; slot++) {
+            uint8_t *pb = base + slot * 128;
+            pb[0] = 0x00; /* ok */
+            pb[1] = 0x79; /* DualShock 2 analog + pressure mode */
+            if (port == 0) {
+                uint16_t raw_b = raw_btns;
+                pb[2] = (uint8_t)(btns & 0xFFu);
+                pb[3] = (uint8_t)(btns >> 8);
+                pb[4] = rx_b;
+                pb[5] = ry_b;
+                pb[6] = lx_b;
+                pb[7] = ly_b;
+                /* DualShock 2 analog pressure bytes (mode 0x79) */
+                pb[8]  = (raw_b & (1u << 5))  ? 0xFFu : 0x00u; /* D-pad Right */
+                pb[9]  = (raw_b & (1u << 7))  ? 0xFFu : 0x00u; /* D-pad Left */
+                pb[10] = (raw_b & (1u << 4))  ? 0xFFu : 0x00u; /* D-pad Up */
+                pb[11] = (raw_b & (1u << 6))  ? 0xFFu : 0x00u; /* D-pad Down */
+                pb[12] = (raw_b & (1u << 12)) ? 0xFFu : 0x00u; /* Triangle */
+                pb[13] = (raw_b & (1u << 13)) ? 0xFFu : 0x00u; /* Circle */
+                pb[14] = (raw_b & (1u << 14)) ? 0xFFu : 0x00u; /* Cross */
+                pb[15] = (raw_b & (1u << 15)) ? 0xFFu : 0x00u; /* Square */
+                pb[16] = (raw_b & (1u << 10)) ? 0xFFu : 0x00u; /* L1 */
+                pb[17] = (raw_b & (1u << 11)) ? 0xFFu : 0x00u; /* R1 */
+                pb[18] = (raw_b & (1u << 8))  ? 0xFFu : 0x00u; /* L2 */
+                pb[19] = (raw_b & (1u << 9))  ? 0xFFu : 0x00u; /* R2 */
+            } else {
+                pb[2] = 0xFF; pb[3] = 0xFF;
+                pb[4] = 0x80; pb[5] = 0x80;
+                pb[6] = 0x80; pb[7] = 0x80;
+                memset(pb + 8, 0, 12);
+            }
+            /* Sony SDK 2.8.0 pad_dma_buf exact layout (verified from scePadRead/InfoMode/GetState):
+             * +80: modeTable[0]=4 (Digital), modeTable[1]=7 (DualShock 2)
+             * +88: frame counter (compared by get_pad_dma_buf to pick newest slot)
+             * +96: length=32, +100: modeConfig=0, +101: modeCurId=0x79 (>>4 = 7),
+             * +104: modeTableLen=2, +105: modeCurOffs=1,
+             * +112: state=6 (STABLE), +113: reqState=0 (COMPLETE), +114: ok=1
+             */
+            static uint32_t s_pad_frame = 1;
+            uint16_t mt0 = 4u, mt1 = 7u;
+            uint32_t len = 32u;
+            uint32_t fr  = s_pad_frame++;
+            memcpy(pb + 80, &mt0, 2);
+            memcpy(pb + 82, &mt1, 2);
+            memcpy(pb + 88, &fr, 4);
+            memcpy(pb + 96, &len, 4);
+            pb[100] = 2u;    /* modeConfig >= 2 (DualShock 2 extended mode) */
+            pb[101] = 0x79u; /* modeCurId (0x79 >> 4 = 7 = DualShock 2) */
+            pb[102] = 2u;    /* modeCurExId >= 2 */
+            pb[104] = 2u;    /* modeTableLen */
+            pb[105] = 1u;    /* modeCurOffs -> modeTable[1] = 7 */
+            pb[106] = 2u;    /* nrOfActuators = 2 (DualShock 2 rumble motors -> scePadInfoAct != 0!) */
+            pb[112] = 6u;    /* PAD_STATE_STABLE */
+            pb[113] = 0u;    /* PAD_RSTAT_COMPLETE */
+            pb[114] = 1u;    /* ok */
+            pb[115] = 0u;
+            memcpy(pb + 116, &fr, 4);
+            /* buttonInfo (u32 LE @ +121) = 0x0003FFFF -> scePadInfoPressMode() == 1 -> pad_struct[0] = 5! */
+            pb[121] = 0xFFu;
+            pb[122] = 0xFFu;
+            pb[123] = 0x03u;
+            pb[124] = 0x00u;
+        }
+    }
+}
+
+/* Sony PS2 SDK sceSifClientData layout:
+ * +0x00: rpcd (24 bytes)
+ * +0x18: command (4)
+ * +0x1C: buff (4)
+ * +0x20: cbuff (4)
+ * +0x24: server (4) -> we store the bound SID here!
+ */
+#define CDATA_SERVER_OFF 0x24u
+
+static uint32_t g_iop_heap_ptr = 0x00100000u;
+
+void hle_sceSifInitRpc(EEContext *ctx) {
+    printf("[SIF] sceSifInitRpc(mode=%u)\n", ctx->r[4].u32[0]);
+    ctx->r[2].s64[0] = 0;
+}
+
+/* SIF command handlers (sceSifAddCmdHandler). Real IOP modules push commands to the EE; here
+ * hle_sif_pump_iop plays the one the game needs: SNDDRV's periodic tick (cid 1, type 0), whose
+ * EE handler (0x0036C1A8) signals the sound thread's semaphore. Without it the sound thread
+ * never runs and level loading waits forever for 10 sound ticks (0x0036CF90). */
+#define MAX_SIF_CMD 32
+static struct { uint32_t handler, data; } g_sif_cmd[MAX_SIF_CMD];
+static struct { uint32_t handler, data; } g_sif_syscmd[MAX_SIF_CMD];
+
+void hle_sceSifAddCmdHandler(EEContext *ctx) {
+    uint32_t cid = ctx->r[4].u32[0], handler = ctx->r[5].u32[0], data = ctx->r[6].u32[0];
+    uint32_t idx = cid & 0x7FFFFFFFu;
+    printf("[SIF] sceSifAddCmdHandler(cid=0x%08X, handler=0x%08X, data=0x%08X)\n", cid, handler, data);
+    if (idx < MAX_SIF_CMD) {
+        if (cid & 0x80000000u) { g_sif_syscmd[idx].handler = handler; g_sif_syscmd[idx].data = data; }
+        else                   { g_sif_cmd[idx].handler = handler;    g_sif_cmd[idx].data = data; }
+    }
+}
+
+extern void moh_dispatch(EEContext *ctx, uint32_t pc);
+
+void hle_sif_pump_iop(EEContext *ctx) {
+    static LARGE_INTEGER freq, next;
+    static uint32_t tick = 0;
+    LARGE_INTEGER now;
+    if (!g_sif_cmd[1].handler || ctx->in_intc) return;
+    QueryPerformanceCounter(&now);
+    if (freq.QuadPart == 0) { QueryPerformanceFrequency(&freq); next = now; }
+    if (now.QuadPart < next.QuadPart) return;
+    next.QuadPart = now.QuadPart + freq.QuadPart / 94; /* SNDDRV tick rate (0x5E) */
+    /* Packet in the free 256 bytes above the main thread's stack (top of EE RAM). */
+    const uint32_t pkt = EE_RAM_SIZE - 0x100u;
+    uint8_t *p = ee_ptr(ctx, pkt);
+    if (!p) return;
+    memset(p, 0, 0x40);
+    ee_wr32(ctx, pkt + 0x00, 0x20u << 24);  /* header: psize=0x20 */
+    ee_wr32(ctx, pkt + 0x08, 1u);           /* cid */
+    ee_wr32(ctx, pkt + 0x0C, tick++);       /* IOP-side tick counter */
+    ee_wr32(ctx, pkt + 0x10, 0u);           /* type 0: sound tick */
+    ctx->in_intc = 1;
+    EECpuSave sv;
+    EE_CPU_SAVE(ctx, sv);
+    ctx->r[4].u64[0] = pkt;
+    ctx->r[5].u64[0] = g_sif_cmd[1].data;
+    ctx->r[31].u64[0] = 0;
+    moh_dispatch(ctx, g_sif_cmd[1].handler);
+    EE_CPU_RESTORE(ctx, sv);
+    ctx->in_intc = 0;
+}
+
+void hle_sceSifSendCmd(EEContext *ctx) {
+    uint32_t cid = ctx->r[4].u32[0];
+    static int log_cnt = 0;
+    if (log_cnt++ < 16) {
+        printf("[SIF] sceSifSendCmd(cid=0x%08X)\n", cid);
+    }
+    ctx->r[2].s64[0] = 1;
+}
+
+void hle_sceSifBindRpc(EEContext *ctx) {
+    uint32_t cd_ptr = ctx->r[4].u32[0];
+    uint32_t sid    = ctx->r[5].u32[0];
+    uint32_t mode   = ctx->r[6].u32[0];
+    printf("[SIF] sceSifBindRpc(cd=0x%08X, sid=0x%08X, mode=%u)\n", cd_ptr, sid, mode);
+    if (cd_ptr != 0) {
+        /* Mark server as bound (non-zero = sid) */
+        ee_wr32(ctx, cd_ptr + CDATA_SERVER_OFF, sid ? sid : 1u);
+    }
+    ctx->r[2].s64[0] = 0;
+}
+
+void hle_sceSifCheckStatRpc(EEContext *ctx) {
+    (void)ctx;
+    ctx->r[2].s64[0] = 0; /* 0 = completed / idle */
+}
+
+void hle_snd_dma_enqueue(EEContext *ctx) {
+    (void)ctx;
+    ctx->r[2].u64[0] = 0; /* Return null/completed EA Sound 9 DMA transfer handle */
+}
+
+void hle_snd_dma_complete(EEContext *ctx) {
+    (void)ctx;
+    ctx->r[2].s64[0] = 1; /* EA Sound 9 async IOP->SPU2 transfer complete */
+}
+
+void hle_snd_fx_noop(EEContext *ctx) {
+    (void)ctx;
+    ctx->r[2].s64[0] = 0; /* EA Sound 9 DSP FX init stubbed cleanly */
+}
+
+void hle_snd_fx_unload_noop(EEContext *ctx) {
+    ctx->r[2].s64[0] = 0; /* Pairs with hle_snd_fx_noop: nothing was loaded, nothing to free */
+}
+
+void hle_sceSifCallRpc(EEContext *ctx) {
+    uint32_t cd_ptr    = ctx->r[4].u32[0];
+    uint32_t rpc_num   = ctx->r[5].u32[0];
+    uint32_t mode      = ctx->r[6].u32[0];
+    uint32_t send_ptr  = ctx->r[7].u32[0];
+    uint32_t send_size = ctx->r[8].u32[0];
+    uint32_t recv_ptr  = ctx->r[9].u32[0];
+    uint32_t recv_size = ctx->r[10].u32[0];
+    uint32_t end_func  = ctx->r[11].u32[0];
+    /* 9th arg (end_param) is on stack at $sp + 0 (or $sp + 0x20 depending on ABI) */
+    uint32_t sid = cd_ptr ? ee_rd32(ctx, cd_ptr + CDATA_SERVER_OFF) : 0;
+
+    static int rpc_log = 0;
+    if (rpc_log++ < 150) {
+        printf("[SIF] CallRpc sid=0x%08X fn=0x%X mode=%u send=0x%08X(%u) recv=0x%08X(%u) cb=0x%08X\n",
+               sid, rpc_num, mode, send_ptr, send_size, recv_ptr, recv_size, end_func);
+    }
+
+    /* Zero recv buffer by default so callers don't read garbage (but never clobber send_ptr when aliased!) */
+    if (recv_ptr && recv_size && recv_ptr != send_ptr) {
+        uint8_t *rp = ee_ptr(ctx, recv_ptr);
+        if (rp) memset(rp, 0, recv_size);
+    }
+
+    switch (sid) {
+        case 0x80000003u: { /* IOPHEAP */
+            if (rpc_num == 1 && recv_ptr) { /* sceSifAllocIopHeap(size) */
+                uint32_t sz = send_ptr ? ee_rd32(ctx, send_ptr) : 0x1000u;
+                uint32_t addr = g_iop_heap_ptr;
+                g_iop_heap_ptr = (g_iop_heap_ptr + sz + 0x3Fu) & ~0x3Fu;
+                ee_wr32(ctx, recv_ptr, addr);
+            }
+            break;
+        }
+        case 0x80000006u: { /* LOADFILE */
+            if (recv_ptr) ee_wr32(ctx, recv_ptr, 1u); /* module id = 1 */
+            if (send_ptr && send_size >= 8) {
+                uint8_t *sp = ee_ptr(ctx, send_ptr);
+                if (sp) {
+                    /* Log module path if printable */
+                    char tmp[64];
+                    memcpy(tmp, sp + 8, 63);
+                    tmp[63] = 0;
+                    if (tmp[0] >= 32 && tmp[0] < 127) {
+                        printf("      LOADFILE path: '%s'\n", tmp);
+                    }
+                }
+            }
+            break;
+        }
+        case 0x80000592u: /* CDVD_INIT */
+        case 0x8000059Au: /* CDVD_DISKREADY */
+            if (recv_ptr) ee_wr32(ctx, recv_ptr, 2u); /* SCECdComplete = 2 */
+            break;
+        case 0x80000593u: { /* CDVD_NCMD */
+            if (rpc_num == 1 && send_ptr) { /* sceCdRead(lba, sectors, dst, mode) */
+                uint32_t lba     = ee_rd32(ctx, send_ptr + 0);
+                uint32_t sectors = ee_rd32(ctx, send_ptr + 4);
+                uint32_t dst_va  = ee_rd32(ctx, send_ptr + 8);
+                uint8_t *dst     = ee_ptr(ctx, dst_va);
+                printf("      [CDVD] Read lba=%u sectors=%u (%u B) -> 0x%08X\n",
+                       lba, sectors, sectors * 2048u, dst_va);
+                if (dst) iso_read_sectors(lba, sectors, dst);
+            }
+            if (recv_ptr) ee_wr32(ctx, recv_ptr, 1u);
+            break;
+        }
+        case 0x80000595u: { /* CDVD_SCMD */
+            if (rpc_num == 0x03 && recv_ptr) { /* sceCdGetDiskType */
+                ee_wr32(ctx, recv_ptr, 0x14u); /* SCECdPS2DVD */
+            } else if (rpc_num == 0x05 && recv_ptr) { /* sceCdGetError */
+                ee_wr32(ctx, recv_ptr, 0u);
+            } else if (rpc_num == 0x0F && recv_ptr) { /* sceCdStatus */
+                ee_wr32(ctx, recv_ptr, 0x0Au); /* SCECdStatPause */
+            } else if (rpc_num == 0xFFu) { /* sceFsInit / version check -> "2800" (PS2 SDK 2.8.0) */
+                if (recv_ptr) {
+                    uint8_t *rp = ee_ptr(ctx, recv_ptr);
+                    if (rp && recv_size >= 4) memcpy(rp, "2800", 4);
+                }
+            } else if (recv_ptr) {
+                ee_wr32(ctx, recv_ptr, 0u);
+            }
+            break;
+        }
+        case 0x80000597u: { /* CDVD_SEARCHFILE */
+            if (send_ptr && recv_ptr) {
+                uint8_t *sp = ee_ptr(ctx, send_ptr);
+                if (sp) {
+                    const char *fname = (const char *)(sp + 36);
+                    uint32_t lba = 0, sz = 0;
+                    int ok = (iso_find(fname, &lba, &sz) == 0);
+                    printf("      [CDVD] SearchFile '%s' -> %s (lba=%u size=%u)\n",
+                           fname, ok ? "FOUND" : "NOT FOUND", lba, sz);
+                    ee_wr32(ctx, recv_ptr + 0, ok ? 1u : 0u);
+                    if (ok) {
+                        ee_wr32(ctx, recv_ptr + 4, lba);
+                        ee_wr32(ctx, recv_ptr + 8, sz);
+                    }
+                }
+            }
+            break;
+        }
+        case 0x80000001u: { /* FILEIO (PS2 SDK 2.8.0: w0=sema_id, w1=ee_res_ptr, w2=res_sz, w3=fd/flags, w4+=args) */
+            uint32_t w0 = send_ptr ? ee_rd32(ctx, send_ptr + 0) : 0;
+            uint32_t w1 = send_ptr ? ee_rd32(ctx, send_ptr + 4) : 0;
+            uint32_t w3 = send_ptr ? ee_rd32(ctx, send_ptr + 12) : 0;
+            uint32_t w4 = send_ptr ? ee_rd32(ctx, send_ptr + 16) : 0;
+            uint32_t w5 = send_ptr ? ee_rd32(ctx, send_ptr + 20) : 0;
+            uint32_t w6 = send_ptr ? ee_rd32(ctx, send_ptr + 24) : 0;
+            (void)w0;
+            int32_t ret = 0;
+            int write_ret = 1;
+            if (rpc_num == 0 && send_ptr) { /* sceOpen: name at +20 (w5) */
+                uint8_t *sp = ee_ptr(ctx, send_ptr);
+                ret = -1;
+                if (sp) {
+                    const char *fname = (const char *)(sp + 20);
+                    /* Skip PS2 IPU MPEG-2 (.mpc) intro FMVs cleanly until native video decode is added */
+                    if (strstr(fname, ".mpc") || strstr(fname, ".MPC")) {
+                        ret = -1;
+                        printf("      [FILEIO] skip FMV '%s' -> fd=-1\n", fname);
+                    } else {
+                        ret = iso_fd_open(fname);
+                        printf("      [FILEIO] open('%s') -> fd=%d\n", fname, ret);
+                    }
+                }
+            } else if (rpc_num == 1 && send_ptr) { /* sceClose: fd=w3 */
+                ret = iso_fd_close((int)w3);
+            } else if (rpc_num == 2 && send_ptr) { /* sceRead: fd=w3, buf=w4, len=w5 */
+                uint8_t *dst = ee_ptr(ctx, w4);
+                ret = dst ? iso_fd_read((int)w3, dst, w5) : -1;
+            } else if (rpc_num == 4 && send_ptr) { /* sceLseek: fd=w3, off=w4, whence=w5 */
+                ret = iso_fd_lseek((int)w3, (int32_t)w4, (int)w5);
+            } else if (rpc_num == 0xFFu) { /* sceFsInit / version check -> "2800" */
+                write_ret = 0;
+                if (recv_ptr) {
+                    uint8_t *rp = ee_ptr(ctx, recv_ptr);
+                    if (rp && recv_size >= 4) memcpy(rp, "2800", 4);
+                }
+            } else {
+                (void)w6;
+                ret = 0;
+            }
+            if (write_ret) {
+                if (recv_ptr) ee_wr32(ctx, recv_ptr, (uint32_t)ret);
+                if (w1 && ee_ptr(ctx, w1)) ee_wr32(ctx, w1, (uint32_t)ret);
+                if ((int32_t)w0 > 0) moh_signal_sema(ctx, (int)w0);
+            }
+            break;
+        }
+        case 0x80000905u: /* MTAPMAN version check */
+            if (recv_ptr && recv_size >= 16) {
+                ee_wr32(ctx, recv_ptr + 12, 0x0300u); /* libmtap 3.0 */
+            }
+            break;
+        case 0x80000400u: /* MCSERV (Memory Card HLE) */
+            if (recv_ptr && recv_size >= 4) {
+                ee_wr32(ctx, recv_ptr + 0, 0u); /* OK / ready */
+                if (recv_size >= 16) ee_wr32(ctx, recv_ptr + 12, 0u);
+            }
+            break;
+        case 0x80000100u: /* PADMAN (port/open/state/version) */
+        case 0x80000101u: {
+            uint32_t cmd = (send_ptr && send_size >= 4) ? ee_rd32(ctx, send_ptr + 0) : 0;
+            uint32_t w1  = (send_ptr && send_size >= 8) ? ee_rd32(ctx, send_ptr + 4) : 0;
+            uint32_t w2  = (send_ptr && send_size >= 12) ? ee_rd32(ctx, send_ptr + 8) : 0;
+            uint32_t w4  = (send_ptr && send_size >= 20) ? ee_rd32(ctx, send_ptr + 16) : 0;
+            /* Version query (cmd == 0x15 or 0x80000115 or cmd == 0x12) */
+            if (cmd == 0x15u || cmd == 0x80000115u || cmd == 0x12u) {
+                if (recv_ptr && recv_size >= 16) ee_wr32(ctx, recv_ptr + 12, 0x0400u); /* padman 4.0 */
+                break;
+            }
+            if (recv_ptr && recv_size >= 16) {
+                ee_wr32(ctx, recv_ptr + 12, 1u); /* result = 1 (OK) for PortOpen */
+                if (recv_size >= 20) {
+                    ee_wr32(ctx, recv_ptr + 16, 1u); /* result = 1 (OK) for EnterPressMode / SetButtonInfo */
+                }
+                if (recv_size >= 24) {
+                    ee_wr32(ctx, recv_ptr + 20, 1u); /* result = 1 (OK) for SetMainMode / SetActAlign */
+                }
+            }
+            if (send_ptr && send_size >= 24) {
+                /* PAD_OPEN: port at +4, slot at +8, pad DMA buffer pointer at +16 (only track slot 0!) */
+                if ((cmd == 0x01u || cmd == 0x80000100u) && w4 >= 0x00100000u) {
+                    if (w1 < 2 && w2 == 0) {
+                        g_pad_dma_buf[w1] = w4;
+                        hle_pad_refresh(ctx);
+                    }
+                }
+            }
+            break;
+        }
+        case 0x00534E44u: /* EA SNDDRV.IRX ("\0SND" - EA Sound 9) */
+            printf("      [SNDDRV] EA Sound 9 RPC fn=0x%X send=%u recv=%u\n", rpc_num, send_size, recv_size);
+            if (recv_ptr && recv_size >= 4) {
+                ee_wr32(ctx, recv_ptr + 0, 1u); /* ready / OK */
+                if (recv_size >= 8) ee_wr32(ctx, recv_ptr + 4, 0u);
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (end_func != 0) {
+        uint32_t end_param = ee_rd32(ctx, ctx->r[29].u32[0] + 0x0u);
+        uint64_t saved_a0 = ctx->r[4].u64[0];
+        ctx->r[4].u64[0] = end_param;
+        moh_dispatch(ctx, end_func);
+        ctx->r[4].u64[0] = saved_a0;
+    }
+
+    ctx->r[2].s64[0] = 0;
+}

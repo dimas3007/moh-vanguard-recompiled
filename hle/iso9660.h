@@ -1,0 +1,14 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+int  iso_mount(const char *iso_path);
+int  iso_find(const char *ps2_path, uint32_t *out_lba, uint32_t *out_size);
+int  iso_read_sectors(uint32_t lba, uint32_t count, void *dst);
+int  iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst);
+
+/* File-descriptor layer for PS2 FILEIO (0x80000001) */
+int  iso_fd_open(const char *ps2_path);
+int  iso_fd_close(int fd);
+int  iso_fd_read(int fd, void *dst, uint32_t len);
+int  iso_fd_lseek(int fd, int32_t offset, int whence);

@@ -1,0 +1,22 @@
+# Build & generated artifacts (never commit game data or generated code)
+build/
+*.iso
+*.ISO
+*.elf
+*.ELF
+*.irx
+*.IRX
+*.o
+*.O
+*.exe
+*.obj
+*.dll
+*.pdb
+__pycache__/
+*.pyc
+.DS_Store
+render/target/
+*.ppm
+*.log
+crash.log
+memcard/
