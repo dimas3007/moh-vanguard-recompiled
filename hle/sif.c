@@ -8,6 +8,7 @@
 #include "ee_mem.h"
 #include "iso9660.h"
 #include "input_fps.h"
+#include "memcard.h"
 #include "recomp_decls.h"
 
 extern void moh_signal_sema(EEContext *ctx, int sid);
@@ -453,11 +454,8 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ee_wr32(ctx, recv_ptr + 12, 0x0300u); /* libmtap 3.0 */
             }
             break;
-        case 0x80000400u: /* MCSERV (Memory Card HLE) */
-            if (recv_ptr && recv_size >= 4) {
-                ee_wr32(ctx, recv_ptr + 0, 0u); /* OK / ready */
-                if (recv_size >= 16) ee_wr32(ctx, recv_ptr + 12, 0u);
-            }
+        case 0x80000400u: /* MCSERV (memory card, hle/memcard.c) */
+            hle_mc_rpc(ctx, rpc_num, send_ptr, send_size, recv_ptr, recv_size);
             break;
         case 0x80000100u: /* PADMAN (port/open/state/version) */
         case 0x80000101u: {
