@@ -74,6 +74,7 @@ void moh_irq_poll(EEContext *ctx);
 
 void moh_fire_intc(EEContext *ctx, uint32_t cause);
 void moh_fire_dmac(EEContext *ctx, uint32_t channel);
+void moh_hw_poll(EEContext *ctx, int what); /* deliver VBLANK (1) / Timer 1 (2) if due */
 
 /* Runtime instruction helpers */
 void ee_div(EEContext *ctx, int32_t a, int32_t b);

@@ -266,43 +266,72 @@ extern void hle_pad_refresh(EEContext *ctx);
  * from moh_irq_poll (loop back-edges of the running thread, 1 ms host timer). Delivers VBLANK
  * start/end at 59.94 Hz, Timer 1 at 100 Hz, due alarms and the IOP's SIF command stream, and
  * refreshes the pad DMA buffers once per VBLANK as PADMAN does. */
-static void moh_deliver_interrupts(EEContext *ctx, int idle) {
-    static LARGE_INTEGER freq, next_vb, next_t1;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-        next_vb.QuadPart = now.QuadPart;
-        next_t1.QuadPart = now.QuadPart;
+static LARGE_INTEGER g_qpf, g_next_vb, g_next_t1;
+
+static void moh_hw_timebase(LARGE_INTEGER *now) {
+    QueryPerformanceCounter(now);
+    if (g_qpf.QuadPart == 0) {
+        QueryPerformanceFrequency(&g_qpf);
+        g_next_vb.QuadPart = now->QuadPart;
+        g_next_t1.QuadPart = now->QuadPart;
     }
-    g_in_idle = idle;
-    if (now.QuadPart >= next_vb.QuadPart) {
+}
+
+/* VBLANK start/end if one is due (59.94 Hz of wall time). */
+static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
+    for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
          * without a back-edge poll) must not stretch the period, or the game's VBLANK-counted
-         * frame limiter (2 VBLANKs per menu frame) waits longer than 1/30 s. Missed periods are
-         * caught up one per poll, at most 4; a longer stall resynchronizes. */
-        LONGLONG period = freq.QuadPart * 1001 / 60000;
-        next_vb.QuadPart += period;
-        if (now.QuadPart - next_vb.QuadPart > 4 * period) next_vb.QuadPart = now.QuadPart + period; /* host stalled */
+         * frame limiter (2 VBLANKs per menu frame) waits longer than 1/30 s. Polls come only
+         * ~30 times a second under load (and not at all during a long GS raster), so missed
+         * periods are delivered back to back, at most 8 per poll; a longer stall resynchronizes. */
+        LONGLONG period = g_qpf.QuadPart * 1001 / 60000;
+        g_next_vb.QuadPart += period;
+        if (now.QuadPart - g_next_vb.QuadPart > 8 * period) g_next_vb.QuadPart = now.QuadPart + period; /* host stalled */
         g_pump_vblanks++;
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
     }
+}
+
+/* Timer 1 compare interrupt (cause 10) at 100 Hz. */
+static void moh_t1_due(EEContext *ctx, LARGE_INTEGER now) {
+    if (now.QuadPart >= g_next_t1.QuadPart) {
+        g_next_t1.QuadPart = now.QuadPart + g_qpf.QuadPart / 100;
+        moh_fire_intc(ctx, 10u); /* Timer 1 */
+    }
+}
+
+/* Extra delivery points from hardware polls in runtime/ee_mem.c (GS CSR reads, GIF kicks,
+ * T1 COUNT reads): the game spins on these while it waits for VBLANK / the timer, possibly
+ * without a loop back-edge poll. They deliver an interrupt only when it is due, so the rates
+ * stay at 59.94 Hz / 100 Hz (base fired VBLANK on every such poll: about 3x too many, and
+ * Timer 1 twice). what: 1 = VBLANK, 2 = Timer 1. */
+void moh_hw_poll(EEContext *ctx, int what) {
+    if (!g_main_ctx || ctx->in_intc) return;
+    LARGE_INTEGER now;
+    moh_hw_timebase(&now);
+    if (what == 1) moh_vblank_due(ctx, now);
+    else if (what == 2) moh_t1_due(ctx, now);
+}
+
+static void moh_deliver_interrupts(EEContext *ctx, int idle) {
+    LARGE_INTEGER now;
+    moh_hw_timebase(&now);
+    g_in_idle = idle;
+    moh_vblank_due(ctx, now);
     moh_fire_alarms(ctx);
     {
         extern void hle_sif_pump_iop(EEContext *ctx);
         hle_sif_pump_iop(ctx);
     }
-    if (now.QuadPart >= next_t1.QuadPart) {
-        next_t1.QuadPart = now.QuadPart + freq.QuadPart / 100;
-        moh_fire_intc(ctx, 10u); /* Timer 1 */
-    }
+    moh_t1_due(ctx, now);
     /* Overflow interrupts of Timers 0, 2, 3 (causes 9, 11, 12) when MODE has CUE|OVFE. The game
      * counts HBLANKs on T0 and extends the 16-bit count in its overflow handler (0x004E9920);
      * without the interrupt its clock wraps every 4.2 s. A wrap is a count drop across the
      * middle of the range (the pump runs far more often than once per 2 s). Timer 1 is not
-     * read here: a T1 COUNT read raises Timer 1 in ee_mem.c. */
+     * read here: it is a compare interrupt (moh_t1_due, also polled on T1 COUNT reads). */
     {
         static const uint32_t tbase[3] = { 0x10000000u, 0x10001000u, 0x10001800u };
         static const uint32_t tcause[3] = { 9u, 11u, 12u };

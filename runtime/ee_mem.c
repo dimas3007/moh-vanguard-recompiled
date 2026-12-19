@@ -158,13 +158,8 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
         if (reg == 0x00u) {
             uint32_t cnt = timer_current_count(idx);
             if (idx == 1 && g_timers[1].comp > 0) {
-                /* Fire Timer 1 INTC (cause=10) when polled after comp elapsed */
-                static int64_t last_t1_irq = 0;
-                int64_t now = now_qpc();
-                if (now - last_t1_irq > g_qpc_freq / 100) {
-                    last_t1_irq = now;
-                    moh_fire_intc(ctx, 10u);
-                }
+                /* The game polls T1 while waiting for its Timer 1 interrupt: deliver it if due */
+                moh_hw_poll(ctx, 2);
             }
             return cnt;
         }
@@ -228,10 +223,7 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
     }
     /* GS Privileged Regs */
     if ((phys & 0xFFFF0000u) == 0x12000000u) {
-        if (phys == 0x12001000u) {
-            moh_fire_intc(ctx, 2u); /* VBLANK_START */
-            moh_fire_intc(ctx, 3u); /* VBLANK_END */
-        }
+        if (phys == 0x12001000u) moh_hw_poll(ctx, 1); /* CSR poll: deliver VBLANK if due */
         return (uint32_t)gs_priv_rd64(phys);
     }
     static int warn_cnt = 0;
@@ -244,10 +236,7 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
 uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr) {
     uint32_t phys = addr & 0x1FFFFFFFu;
     if ((phys & 0xFFFF0000u) == 0x12000000u) {
-        if (phys == 0x12001000u) {
-            moh_fire_intc(ctx, 2u); /* VBLANK_START */
-            moh_fire_intc(ctx, 3u); /* VBLANK_END */
-        }
+        if (phys == 0x12001000u) moh_hw_poll(ctx, 1); /* CSR poll: deliver VBLANK if due */
         return gs_priv_rd64(phys);
     }
     uint32_t lo = ee_mmio_rd32(ctx, addr);
@@ -315,14 +304,12 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
                 if (val & 0x100u) {
                     g_dma_gif.chcr = gs_gif_dma_kick(ctx, val, g_dma_gif.madr, g_dma_gif.qwc, &g_dma_gif.tadr);
                     moh_fire_dmac(ctx, 2);
-                    /* Trigger VBlank progression for boot bring-up */
                     uint64_t kicks = gs_get_kick_count();
                     if (!(g_dma_gif.chcr & 0x80000000u) && (kicks <= 5 || (kicks % 50) == 0)) { /* once per chain, not per IRQ-tag resume */
                         printf("[GS] GIF kick #%llu (draws=%llu)\n",
                                (unsigned long long)kicks, (unsigned long long)gs_get_draw_count());
                     }
-                    moh_fire_intc(ctx, 2u);
-                    moh_fire_intc(ctx, 3u);
+                    moh_hw_poll(ctx, 1); /* deliver VBLANK if due */
                 }
                 return;
             case 0x10: g_dma_gif.madr = val; return;
