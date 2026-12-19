@@ -6,6 +6,10 @@
 #include "gs.h"
 #include "vif1.h"
 
+/* Guest EE RAM (32 MB) and scratchpad (16 KB); main() points ctx->ram / ctx->spr here. */
+__attribute__((aligned(4096))) uint8_t g_ee_ram[EE_RAM_SIZE];
+__attribute__((aligned(4096))) uint8_t g_ee_spr[EE_SPR_SIZE];
+
 /* DMAC channel registers (VIF1 = 0x10009000, GIF = 0x1000A000) */
 typedef struct {
     uint32_t chcr, madr, qwc, tadr, asr0, asr1;
@@ -256,27 +260,14 @@ void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
     }
 }
 
-void ee_lq(EEContext *ctx, int rt, uint32_t addr) {
-    if (rt == 0) return;
-    addr &= ~15u;
-    uint8_t *p = ee_ptr(ctx, addr);
-    if (p) {
-        memcpy(&ctx->r[rt], p, 16);
-    } else {
-        ctx->r[rt].u64[0] = ee_mmio_rd64(ctx, addr);
-        ctx->r[rt].u64[1] = ee_mmio_rd64(ctx, addr + 8u);
-    }
+void ee_lq_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    ctx->r[rt].u64[0] = ee_mmio_rd64(ctx, addr);
+    ctx->r[rt].u64[1] = ee_mmio_rd64(ctx, addr + 8u);
 }
 
-void ee_sq(EEContext *ctx, int rt, uint32_t addr) {
-    addr &= ~15u;
-    uint8_t *p = ee_ptr(ctx, addr);
-    if (p) {
-        memcpy(p, &ctx->r[rt], 16);
-    } else {
-        ee_mmio_wr64(ctx, addr, ctx->r[rt].u64[0]);
-        ee_mmio_wr64(ctx, addr + 8u, ctx->r[rt].u64[1]);
-    }
+void ee_sq_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    ee_mmio_wr64(ctx, addr, ctx->r[rt].u64[0]);
+    ee_mmio_wr64(ctx, addr + 8u, ctx->r[rt].u64[1]);
 }
 
 /* MIPS little-endian unaligned load/store helpers */

@@ -122,7 +122,13 @@ static void moh_deliver_interrupts(EEContext *ctx, int idle) {
     }
     g_in_idle = idle;
     if (now.QuadPart >= next_vb.QuadPart) {
-        next_vb.QuadPart = now.QuadPart + freq.QuadPart * 1001 / 60000;
+        /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
+         * without a back-edge poll) must not stretch the period, or the game's VBLANK-counted
+         * frame limiter (2 VBLANKs per menu frame) waits longer than 1/30 s. Missed periods are
+         * caught up one per poll, at most 4; a longer stall resynchronizes. */
+        LONGLONG vb_period = freq.QuadPart * 1001 / 60000;
+        next_vb.QuadPart += vb_period;
+        if (now.QuadPart - next_vb.QuadPart > 4 * vb_period) next_vb.QuadPart = now.QuadPart + vb_period;
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
     }
