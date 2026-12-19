@@ -290,11 +290,11 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
                 /* Mark END tag (bits 30..28 = 7) and STR=0 (idle) after GIF DMA completion */
                 g_dma_gif.chcr = (val & ~0x100u) | 0x70000000u;
                 if (val & 0x100u) {
-                    gs_gif_dma_kick(ctx, val, g_dma_gif.madr, g_dma_gif.qwc, g_dma_gif.tadr);
+                    g_dma_gif.chcr = gs_gif_dma_kick(ctx, val, g_dma_gif.madr, g_dma_gif.qwc, &g_dma_gif.tadr);
                     moh_fire_dmac(ctx, 2);
                     /* Trigger VBlank progression for boot bring-up */
                     uint64_t kicks = gs_get_kick_count();
-                    if (kicks <= 5 || (kicks % 50) == 0) {
+                    if (!(g_dma_gif.chcr & 0x80000000u) && (kicks <= 5 || (kicks % 50) == 0)) { /* once per chain, not per IRQ-tag resume */
                         printf("[GS] GIF kick #%llu (draws=%llu)\n",
                                (unsigned long long)kicks, (unsigned long long)gs_get_draw_count());
                     }

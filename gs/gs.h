@@ -39,7 +39,7 @@ void gs_priv_wr64(uint32_t phys, uint64_t val);
 uint64_t gs_priv_rd64(uint32_t phys);
 
 /* GIF DMA kick (normal or chain mode from EE RAM) */
-void gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr);
+uint32_t gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io);
 
 /* Submit raw qwords directly to GIF (from GIF FIFO or VIF1 DIRECT/DIRECTHL) */
 void gs_gif_feed(const uint8_t *data, uint32_t qwc);

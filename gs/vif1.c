@@ -26,6 +26,36 @@ static uint64_t g_vif1_kicks = 0;
 static uint64_t g_vif1_direct_qwc = 0;
 static uint64_t g_vif1_mscal_cnt = 0;
 static int      g_vif1_irq_pending = 0;
+static EEContext *g_vif1_ctx = NULL;
+static int      g_vif1_stalled = 0;
+
+/* VIFcode with the interrupt bit: the VIF raises INTC 5 and stalls until the handler writes
+ * FBRST.STC. MOH uses this as a rendezvous with the GIF (PATH3) DMA, which stops at IRQ tags:
+ * the handler restarts the GIF chain (uploading the next textures) once both sides arrived.
+ * HLE: deliver the interrupt synchronously, then any DMAC interrupt it queued (GIF restart),
+ * so the uploads land before the draws that follow in the VIF stream. */
+static void vif1_raise_irq(void) {
+    EEContext *ctx = g_vif1_ctx;
+    if (!ctx) { g_vif1_irq_pending = 1; return; }
+    int saved = ctx->in_intc;
+    g_vif1_stalled = 1;
+    g_vif1_stat |= 0x800u; /* INT */
+    ctx->in_intc = 0;
+    moh_fire_intc(ctx, 5u);
+    for (int guard = 0; ctx->dmac_pending && guard < 16; guard++) {
+        uint32_t p = ctx->dmac_pending, ch = 0;
+        while (!(p & (1u << ch))) ch++;
+        ctx->dmac_pending &= ~(1u << ch);
+        ctx->in_intc = 0;
+        moh_fire_dmac(ctx, ch);
+    }
+    ctx->in_intc = saved;
+    if (g_vif1_stalled) { /* HLE cannot suspend the stream here: keep going */
+        static int s_n = 0;
+        if (s_n < 4) { s_n++; printf("[VIF1] i-bit stall not released by handler (code=0x%08X)\n", g_vif1_code); }
+        g_vif1_stalled = 0;
+    }
+}
 
 void vif1_init(void) {
     g_vif1_stat = g_vif1_mark = g_vif1_code = 0;
@@ -58,6 +88,7 @@ void vif1_wr32(uint32_t phys, uint32_t val) {
     switch (phys) {
         case 0x10003C10u: /* VIF1_FBRST */
             if (val & 1u) vif1_init();
+            if (val & 8u) { g_vif1_stalled = 0; g_vif1_stat &= ~0xF00u; } /* STC */
             break;
         case 0x10003C20u: /* VIF1_ERR */
             break;
@@ -71,12 +102,12 @@ void vif1_wr32(uint32_t phys, uint32_t val) {
 
 static void vif1_parse_words(const uint32_t *words, uint32_t count) {
     uint32_t i = 0;
+    int ibit = 0;
     while (i < count) {
+        if (ibit) { ibit = 0; vif1_raise_irq(); }
         uint32_t w = words[i++];
         g_vif1_code = w;
-        if (w & 0x80000000u) {
-            g_vif1_irq_pending = 1;
-        }
+        ibit = (int)(w >> 31);
         uint32_t cmd = (w >> 24) & 0x7Fu;
         uint32_t num = (w >> 16) & 0xFFu;
         uint32_t imm = w & 0xFFFFu;
@@ -210,6 +241,7 @@ static void vif1_parse_words(const uint32_t *words, uint32_t count) {
             i += (w_cnt <= count - i) ? w_cnt : (count - i);
         }
     }
+    if (ibit) vif1_raise_irq();
 }
 
 static uint32_t *g_vif1_stream = NULL;
@@ -233,6 +265,7 @@ static void vif1_stream_push(uint32_t *len_io, const void *src, uint32_t num_wor
 uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io) {
     g_vif1_kicks++;
     g_vif1_irq_pending = 0;
+    g_vif1_ctx = ctx;
 
     uint32_t mode = (chcr >> 2) & 3u;
     int tte = (int)((chcr >> 6) & 1u);
