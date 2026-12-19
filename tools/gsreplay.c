@@ -1,0 +1,143 @@
+/* Deterministic GS replay: feeds a GIF/privileged-register log recorded by the game
+ * (MOH_GS_RECORD=<file>, see gs/gs.c) through gs/gs.c and prints, for every DISPFB2 flip, a
+ * hash of the presented 640x448 frame and of the whole 4 MB VRAM. Two builds of gs.c (for
+ * example the one on main and an optimized one) must print identical lines: that is the
+ * bit-exactness test of rasterizer changes. It also times the replay, so it doubles as a
+ * benchmark on real game traffic.
+ *
+ * This file #includes the gs.c given by GS_C (default ../gs/gs.c) so it can read the VRAM.
+ * Built and run by tools/gsreplay.py.
+ *
+ *   gsreplay.exe <log> [-q] [-dump <dir> <flip>[,<flip>...]] [-vram <dir> <flip>[,<flip>...]]
+ *     -q      only print the summary (and a final combined hash)
+ *     -stop N stop after N flips
+ *     -dump   write <dir>/f<flip>.ppm for the listed flips (presented frame)
+ *     -vram   write <dir>/v<flip>.bin (raw 4 MB VRAM) for the listed flips
+ */
+#ifndef GS_C
+#define GS_C "../gs/gs.c"
+#endif
+#include GS_C
+
+/* ---- stubs for the few runtime symbols gs.c references ---- */
+uint8_t g_ee_ram[32u * 1024u * 1024u];
+uint8_t g_ee_spr[16u * 1024u];
+void moh_fire_intc(EEContext *ctx, uint32_t cause) { (void)ctx; (void)cause; }
+void moh_fire_dmac(EEContext *ctx, uint32_t ch) { (void)ctx; (void)ch; }
+uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t a) { (void)ctx; (void)a; return 0; }
+uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t a) { (void)ctx; (void)a; return 0; }
+void ee_mmio_wr32(EEContext *ctx, uint32_t a, uint32_t v) { (void)ctx; (void)a; (void)v; }
+void ee_mmio_wr64(EEContext *ctx, uint32_t a, uint64_t v) { (void)ctx; (void)a; (void)v; }
+void ee_lq_mmio(EEContext *ctx, int rt, uint32_t a) { (void)ctx; (void)rt; (void)a; }
+void ee_sq_mmio(EEContext *ctx, int rt, uint32_t a) { (void)ctx; (void)rt; (void)a; }
+void ee_cop2_warn_callms(uint32_t pc) { (void)pc; }
+void ee_cop2_warn_unimpl(uint32_t pc, uint32_t w) { (void)pc; (void)w; }
+uint32_t g_vu0_ctl[32];
+
+static uint64_t hash64(const void *p, size_t n) {
+    const uint64_t *q = (const uint64_t *)p;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
+    for (size_t i = 0; i < n / 8; i++) {
+        h ^= q[i] * 0xC2B2AE3D27D4EB4Full;
+        h = (h << 31) | (h >> 33);
+        h *= 0x9E3779B97F4A7C15ull;
+    }
+    return h ^ (h >> 29);
+}
+
+static double now_ms(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+static int in_list(const char *list, unsigned v) {
+    if (!list) return 0;
+    const char *p = list;
+    while (*p) {
+        char *e;
+        unsigned long a = strtoul(p, &e, 10), b = a;
+        if (*e == '-') b = strtoul(e + 1, &e, 10);
+        if (v >= a && v <= b) return 1;
+        if (*e != ',') break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: gsreplay <log> [-q] [-dump dir flips] [-vram dir flips]\n"); return 2; }
+    int quiet = 0;
+    unsigned stop = 0xFFFFFFFFu;
+    const char *dump_dir = NULL, *dump_list = NULL, *vram_dir = NULL, *vram_list = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "-q")) quiet = 1;
+        else if (!strcmp(argv[i], "-stop") && i + 1 < argc) stop = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "-dump") && i + 2 < argc) { dump_dir = argv[i + 1]; dump_list = argv[i + 2]; i += 2; }
+        else if (!strcmp(argv[i], "-vram") && i + 2 < argc) { vram_dir = argv[i + 1]; vram_list = argv[i + 2]; i += 2; }
+    }
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
+    setvbuf(f, NULL, _IOFBF, 1 << 22);
+    size_t cap = 1 << 20;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    uint32_t *fb = (uint32_t *)malloc(640 * 448 * 4);
+    unsigned flips = 0;
+    uint64_t combined = 0, feeds = 0, qw = 0;
+    double t_gs = 0;
+    gs_init();
+    for (;;) {
+        int type = fgetc(f);
+        if (type == EOF) break;
+        if (type == 'I') {
+            gs_init();
+        } else if (type == 'F' || type == 'K') {
+            uint32_t n;
+            if (fread(&n, 4, 1, f) != 1) break;
+            if ((size_t)n * 16u > cap) { while ((size_t)n * 16u > cap) cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
+            if (fread(buf, 16, n, f) != n) break;
+            double t0 = now_ms();
+            if (type == 'F') gs_gif_feed(buf, n); else gs_gif_feed_packet(buf, n);
+            t_gs += now_ms() - t0;
+            feeds++; qw += n;
+        } else if (type == 'P') {
+            uint32_t phys; uint64_t val;
+            if (fread(&phys, 4, 1, f) != 1 || fread(&val, 8, 1, f) != 1) break;
+            double t0 = now_ms();
+            gs_priv_wr64(phys, val);
+            t_gs += now_ms() - t0;
+            if (phys == 0x12000090u) {
+                int w, h;
+                gs_get_framebuffer(fb, &w, &h);
+                uint64_t hp = hash64(fb, 640 * 448 * 4);
+                uint64_t hv = hash64(g_vram, GS_VRAM_SIZE);
+                combined = (combined ^ hp) * 0x100000001B3ull ^ hv;
+                if (!quiet) printf("flip %u present=%016llx vram=%016llx\n", flips, (unsigned long long)hp, (unsigned long long)hv);
+                if (in_list(dump_list, flips)) {
+                    char name[600]; snprintf(name, sizeof name, "%s/f%05u.ppm", dump_dir, flips);
+                    FILE *o = fopen(name, "wb");
+                    if (o) {
+                        fprintf(o, "P6\n640 448\n255\n");
+                        for (int i = 0; i < 640 * 448; i++) { uint8_t c[3] = { (uint8_t)fb[i], (uint8_t)(fb[i] >> 8), (uint8_t)(fb[i] >> 16) }; fwrite(c, 1, 3, o); }
+                        fclose(o);
+                    }
+                }
+                if (in_list(vram_list, flips)) {
+                    char name[600]; snprintf(name, sizeof name, "%s/v%05u.bin", vram_dir, flips);
+                    FILE *o = fopen(name, "wb");
+                    if (o) { fwrite(g_vram, 1, GS_VRAM_SIZE, o); fclose(o); }
+                }
+                flips++;
+                if (flips >= stop) break;
+            }
+        } else {
+            fprintf(stderr, "bad record type 0x%02X at %ld\n", type, ftell(f) - 1);
+            return 3;
+        }
+    }
+    printf("summary flips=%u feeds=%llu qw=%llu gs_ms=%.1f (%.2f ms/flip) combined=%016llx\n", flips,
+           (unsigned long long)feeds, (unsigned long long)qw, t_gs, flips ? t_gs / flips : 0.0, (unsigned long long)combined);
+    return 0;
+}
