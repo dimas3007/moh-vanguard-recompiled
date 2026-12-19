@@ -10,27 +10,57 @@
 
 extern void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va);
 
+/* EE kernel HLE: threads, semaphores, alarms, INTC/DMAC handlers.
+ *
+ * Scheduling follows the EE kernel: strict priority (lower number = higher priority), no time
+ * slicing. Threads of equal priority form a FIFO ready queue; the running thread stays at its
+ * head until it blocks, yields (RotateThreadReadyQueue) or changes priority. A thread that
+ * becomes ready goes to the tail of its queue and preempts the running thread only if its
+ * priority is strictly higher. Each queue position is a sequence number (rq_seq).
+ * Every EE thread runs on its own Windows fiber; tid 1 is the boot thread. */
+
 #define MAX_EE_THREADS 64
 #define MAX_EE_SEMAS   256
 
 enum {
     TH_FREE = 0,
     TH_DORMANT,
-    TH_READY,
+    TH_READY,     /* ready or running */
     TH_WAIT_SEMA,
     TH_SLEEP
 };
+
+/* ee_thread_status_t.status values (ps2sdk kernel.h) */
+#define THS_RUN         0x01
+#define THS_READY       0x02
+#define THS_WAIT        0x04
+#define THS_SUSPEND     0x08
+#define THS_WAITSUSPEND 0x0C
+#define THS_DORMANT     0x10
+
+#define KE_ERROR       (-1)
+#define WAIT_RELEASED  (-1) /* WaitSema/SleepThread result after ReleaseWaitThread or DeleteSema */
 
 typedef struct {
     int       state;
     int       tid;
     int       prio;
+    int       init_prio;
     uint32_t  entry_pc;
+    uint32_t  stack;
+    uint32_t  stack_size;
     uint32_t  stack_top;
     uint32_t  gp;
+    uint32_t  attr;
+    uint32_t  option;
     int       wait_sema;
     int       wakeup_cnt;
-    uint64_t  alarm_wake_ms;
+    int       suspended;
+    int       wait_ret;    /* syscall result when a wait ends */
+    int       ei;          /* COP0 Status.EIE, saved per thread */
+    int       fiber_used;  /* the fiber has run guest code: StartThread needs a fresh one */
+    uint64_t  rq_seq;      /* position in its priority's ready queue */
+    uint64_t  wait_seq;    /* position in the semaphore's FIFO wait queue */
     LPVOID    fiber;
     EEContext ctx; /* per-thread registers; shares ram/spr with main ctx */
 } MohThread;
@@ -39,20 +69,135 @@ typedef struct {
     int in_use;
     int count;
     int max_count;
+    int init_count;
+    uint32_t attr;
+    uint32_t option;
 } MohSema;
 
 static MohThread g_threads[MAX_EE_THREADS];
 static MohSema   g_semas[MAX_EE_SEMAS];
 static int       g_cur_tid = 1;
-static int       g_t1_thread_started = 0;
 static EEContext *g_main_ctx = NULL;
+static uint64_t  g_seq = 0;
+/* Fibers of threads that deleted themselves (ExitDeleteThread). A fiber cannot delete itself;
+ * they are freed from another fiber. */
+static LPVOID    g_zombie_fibers[MAX_EE_THREADS];
 
 static void moh_schedule(EEContext *cur_ctx);
 void moh_fire_intc(EEContext *ctx, uint32_t cause);
 
-/* Alarms fire only from moh_idle_pump (no thread runnable). A short alarm armed just before
- * SleepThread must find its thread asleep, as on hardware; firing it at the next syscall makes
- * the handler see its target as the running thread and the wakeup is lost.
+static int valid_tid(int tid) { return tid >= 1 && tid < MAX_EE_THREADS && g_threads[tid].state != TH_FREE; }
+static int valid_sid(int sid) { return sid >= 1 && sid < MAX_EE_SEMAS && g_semas[sid].in_use; }
+
+static void th_make_ready(MohThread *t) {
+    t->state = TH_READY;
+    t->wait_sema = 0;
+    t->rq_seq = ++g_seq;
+}
+
+/* Highest-priority runnable thread; FIFO among equal priorities. */
+static int moh_pick_next(void) {
+    int best = -1;
+    for (int i = 1; i < MAX_EE_THREADS; i++) {
+        MohThread *t = &g_threads[i];
+        if (t->state != TH_READY || t->suspended || !t->fiber) continue;
+        if (best < 0 || t->prio < g_threads[best].prio ||
+            (t->prio == g_threads[best].prio && t->rq_seq < g_threads[best].rq_seq)) best = i;
+    }
+    return best;
+}
+
+/* After a thread became ready (or a priority changed): switch if the running thread is no
+ * longer the one the kernel would pick. Never inside an interrupt handler: the switch happens
+ * when the handler returns (moh_irq_poll). */
+static void moh_maybe_preempt(EEContext *ctx) {
+    if (ctx->in_intc) return;
+    int next = moh_pick_next();
+    if (next >= 0 && next != g_cur_tid) moh_schedule(ctx);
+}
+
+static void moh_reap_zombies(void) {
+    LPVOID cur = GetCurrentFiber();
+    for (int i = 0; i < MAX_EE_THREADS; i++) {
+        if (g_zombie_fibers[i] && g_zombie_fibers[i] != cur) {
+            DeleteFiber(g_zombie_fibers[i]);
+            g_zombie_fibers[i] = NULL;
+        }
+    }
+}
+
+static void moh_add_zombie(LPVOID f) {
+    for (int i = 0; i < MAX_EE_THREADS; i++) {
+        if (!g_zombie_fibers[i]) { g_zombie_fibers[i] = f; return; }
+    }
+}
+
+/* ---- Interrupt handlers (INTC causes 0..31, DMAC channels 0..15) ----
+ * AddIntcHandler(cause, handler, next, arg): next == 0 inserts at the head, -1 at the tail; the
+ * syscall returns a handler id for RemoveIntcHandler. Handlers run as handler(cause, arg, epc)
+ * in list order; a negative return value stops the chain. Delivery requires the cause (or
+ * channel) to be enabled with _EnableIntc / _EnableDmac. */
+#define MAX_IRQ_HANDLERS 8
+typedef struct { uint32_t func, arg; int id, enabled; } MohIrqHandler;
+typedef struct { MohIrqHandler h[MAX_IRQ_HANDLERS]; int n, next_id; } MohIrqChain;
+static MohIrqChain g_intc_chain[32];
+static MohIrqChain g_dmac_chain[16];
+static uint32_t g_intc_mask = 0;
+static uint32_t g_dmac_mask = 0;
+static uint64_t g_intc_fired[32];
+static uint64_t g_pump_vblanks = 0;
+
+static int irq_add(MohIrqChain *c, uint32_t func, int next, uint32_t arg) {
+    if (c->n >= MAX_IRQ_HANDLERS) return KE_ERROR;
+    MohIrqHandler nh = { func, arg, ++c->next_id, 1 };
+    if (next == 0) {
+        memmove(&c->h[1], &c->h[0], (size_t)c->n * sizeof(MohIrqHandler));
+        c->h[0] = nh;
+    } else {
+        c->h[c->n] = nh;
+    }
+    c->n++;
+    return nh.id;
+}
+
+static int irq_remove(MohIrqChain *c, int id) {
+    for (int i = 0; i < c->n; i++) {
+        if (c->h[i].id == id) {
+            memmove(&c->h[i], &c->h[i + 1], (size_t)(c->n - i - 1) * sizeof(MohIrqHandler));
+            c->n--;
+            return 0;
+        }
+    }
+    return KE_ERROR;
+}
+
+static int irq_set_enabled(MohIrqChain *c, int id, int en) {
+    for (int i = 0; i < c->n; i++) {
+        if (c->h[i].id == id) { c->h[i].enabled = en; return 0; }
+    }
+    return KE_ERROR;
+}
+
+/* Runs a chain on the current thread's register file; caller sets ctx->in_intc. */
+static void irq_run_chain(EEContext *ctx, MohIrqChain *c, uint32_t cause) {
+    for (int i = 0; i < c->n; i++) {
+        if (!c->h[i].enabled || !c->h[i].func) continue;
+        EECpuSave sv;
+        EE_CPU_SAVE(ctx, sv);
+        ctx->r[4].u64[0] = cause;
+        ctx->r[5].u64[0] = c->h[i].arg;
+        ctx->r[6].u64[0] = 0; /* epc */
+        ctx->r[31].u64[0] = 0;
+        moh_dispatch(ctx, c->h[i].func);
+        int32_t ret = ctx->r[2].s32[0];
+        EE_CPU_RESTORE(ctx, sv);
+        if (ret < 0) break;
+    }
+}
+
+/* Alarms fire from the interrupt pump (idle loop and moh_irq_poll). An alarm that expires
+ * before its thread reached SleepThread is not lost: iWakeupThread on a thread that is not
+ * asleep increments its wakeup count, and SleepThread consumes it.
  * SetAlarm: the handler runs in interrupt context after `time` HBLANKs (15734 Hz) as
  * handler(alarm_id, time, common). Sony's DelayThread and EA Sound's timer both rely on it:
  * the handler calls iSignalSema/iWakeupThread and often re-arms with iSetAlarm. */
@@ -75,7 +220,14 @@ static int moh_set_alarm(uint32_t time_hblank, uint32_t handler, uint32_t common
             return i;
         }
     }
-    return -1;
+    return KE_ERROR;
+}
+
+/* MOH_TRACE_SEMA=1 logs the first alarm/semaphore events (getenv is too slow per syscall). */
+static int trace_sema(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("MOH_TRACE_SEMA") ? 1 : 0;
+    return on;
 }
 
 static int g_in_idle = 0; /* interrupts delivered while no thread runs: iGetThreadId() == 0 */
@@ -87,7 +239,7 @@ void moh_fire_alarms(EEContext *ctx) {
     for (int i = 0; i < MAX_EE_ALARMS; i++) {
         if (!g_alarms[i].active || now.QuadPart < g_alarms[i].due) continue;
         g_alarms[i].active = 0; /* one-shot; the handler re-arms if it wants */
-        if (getenv("MOH_TRACE_SEMA")) {
+        if (trace_sema()) {
             static int fire_logs = 0;
             if (fire_logs++ < 10) printf("[ALARM] fire id=%d handler=0x%08X common=0x%08X tid=%d idle=%d\n",
                                          i, g_alarms[i].handler, g_alarms[i].common, g_cur_tid, g_in_idle);
@@ -108,9 +260,12 @@ void moh_fire_alarms(EEContext *ctx) {
     }
 }
 
-/* Idle-time interrupt pump. When every EE thread is blocked, real hardware keeps delivering
- * VBLANK (59.94 Hz) and Timer 1 interrupts, whose handlers signal semaphores and wake threads.
- * Run them here, on the game thread, so blocked threads wake for the right reason. */
+extern void hle_pad_refresh(EEContext *ctx);
+
+/* Interrupt pump, run on the game thread: from the idle loop (every EE thread blocked) and
+ * from moh_irq_poll (loop back-edges of the running thread, 1 ms host timer). Delivers VBLANK
+ * start/end at 59.94 Hz, Timer 1 at 100 Hz, due alarms and the IOP's SIF command stream, and
+ * refreshes the pad DMA buffers once per VBLANK as PADMAN does. */
 static void moh_deliver_interrupts(EEContext *ctx, int idle) {
     static LARGE_INTEGER freq, next_vb, next_t1;
     LARGE_INTEGER now;
@@ -126,13 +281,15 @@ static void moh_deliver_interrupts(EEContext *ctx, int idle) {
          * without a back-edge poll) must not stretch the period, or the game's VBLANK-counted
          * frame limiter (2 VBLANKs per menu frame) waits longer than 1/30 s. Missed periods are
          * caught up one per poll, at most 4; a longer stall resynchronizes. */
-        LONGLONG vb_period = freq.QuadPart * 1001 / 60000;
-        next_vb.QuadPart += vb_period;
-        if (now.QuadPart - next_vb.QuadPart > 4 * vb_period) next_vb.QuadPart = now.QuadPart + vb_period;
+        LONGLONG period = freq.QuadPart * 1001 / 60000;
+        next_vb.QuadPart += period;
+        if (now.QuadPart - next_vb.QuadPart > 4 * period) next_vb.QuadPart = now.QuadPart + period; /* host stalled */
+        g_pump_vblanks++;
+        hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
     }
-    if (idle) moh_fire_alarms(ctx);
+    moh_fire_alarms(ctx);
     {
         extern void hle_sif_pump_iop(EEContext *ctx);
         hle_sif_pump_iop(ctx);
@@ -141,10 +298,49 @@ static void moh_deliver_interrupts(EEContext *ctx, int idle) {
         next_t1.QuadPart = now.QuadPart + freq.QuadPart / 100;
         moh_fire_intc(ctx, 10u); /* Timer 1 */
     }
+    /* Overflow interrupts of Timers 0, 2, 3 (causes 9, 11, 12) when MODE has CUE|OVFE. The game
+     * counts HBLANKs on T0 and extends the 16-bit count in its overflow handler (0x004E9920);
+     * without the interrupt its clock wraps every 4.2 s. A wrap is a count drop across the
+     * middle of the range (the pump runs far more often than once per 2 s). Timer 1 is not
+     * read here: a T1 COUNT read raises Timer 1 in ee_mem.c. */
+    {
+        static const uint32_t tbase[3] = { 0x10000000u, 0x10001000u, 0x10001800u };
+        static const uint32_t tcause[3] = { 9u, 11u, 12u };
+        static uint32_t last_cnt[3];
+        for (int i = 0; i < 3; i++) {
+            if (!(g_intc_mask & (1u << tcause[i]))) continue;
+            uint32_t mode = ee_mmio_rd32(ctx, tbase[i] + 0x10u);
+            if ((mode & 0x280u) != 0x280u) continue;
+            uint32_t cnt = ee_mmio_rd32(ctx, tbase[i]) & 0xFFFFu;
+            if (last_cnt[i] >= 0x8000u && cnt < 0x8000u) moh_fire_intc(ctx, tcause[i]);
+            last_cnt[i] = cnt;
+        }
+    }
     g_in_idle = 0;
 }
 
 static void moh_idle_pump(EEContext *ctx) { moh_deliver_interrupts(ctx, 1); }
+
+/* MOH_SYSCALL_STATS: one line every 10 s with the time spent idle (all threads blocked) and
+ * the interrupts delivered in that window. */
+static uint64_t g_idle_ms = 0, g_polls = 0;
+static void moh_periodic_stats(void) {
+    static uint64_t last_ms, last_idle, last_polls, last_vb, last_fired[32];
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("MOH_SYSCALL_STATS") ? 1 : 0;
+    if (!enabled) return;
+    uint64_t now = GetTickCount64();
+    if (last_ms == 0) { last_ms = now; return; }
+    if (now - last_ms < 10000u) return;
+    printf("[KSTAT] %llums: idle=%llums polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X\n",
+           (unsigned long long)(now - last_ms), (unsigned long long)(g_idle_ms - last_idle),
+           (unsigned long long)(g_polls - last_polls), (unsigned long long)(g_pump_vblanks - last_vb),
+           (unsigned long long)(g_intc_fired[2] - last_fired[2]), (unsigned long long)(g_intc_fired[3] - last_fired[3]),
+           (unsigned long long)(g_intc_fired[9] - last_fired[9]), (unsigned long long)(g_intc_fired[10] - last_fired[10]),
+           g_cur_tid, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000000u) & 0xFFFFu : 0u);
+    last_ms = now; last_idle = g_idle_ms; last_polls = g_polls; last_vb = g_pump_vblanks;
+    memcpy(last_fired, g_intc_fired, sizeof(last_fired));
+}
 
 volatile int g_moh_irq_pending = 0;
 
@@ -159,20 +355,14 @@ static DWORD WINAPI moh_irq_timer_thread(LPVOID param) {
 }
 
 /* Called from recompiled loop back-edges when the timer flag is set. Runs due interrupts on
- * the running thread, then preempts it if a handler readied a higher-priority thread (on the
- * PS2, lower number = higher priority). Alarms stay idle-only (see moh_fire_alarms). */
+ * the running thread, then preempts it if a handler readied a higher-priority thread. */
 void moh_irq_poll(EEContext *ctx) {
     g_moh_irq_pending = 0;
     if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) return;
+    g_polls++;
     moh_deliver_interrupts(ctx, 0);
-    int cur_prio = g_threads[g_cur_tid].prio;
-    for (int i = 1; i < MAX_EE_THREADS; i++) {
-        if (i != g_cur_tid && g_threads[i].state == TH_READY && g_threads[i].fiber &&
-            g_threads[i].prio < cur_prio) {
-            moh_schedule(ctx);
-            break;
-        }
-    }
+    moh_periodic_stats();
+    moh_maybe_preempt(ctx);
 }
 
 static VOID WINAPI moh_fiber_entry(LPVOID param) {
@@ -185,8 +375,10 @@ static VOID WINAPI moh_fiber_entry(LPVOID param) {
            t->tid, t->entry_pc, a0, tf, ta);
     moh_dispatch(&t->ctx, t->entry_pc);
     printf("[KERNEL] Fiber tid=%d returned from 0x%08X\n", t->tid, t->entry_pc);
+    /* Returning from the entry function is ExitThread. This fiber never resumes: StartThread
+     * gives the thread a new fiber. */
     t->state = TH_DORMANT;
-    moh_schedule(&t->ctx);
+    for (;;) moh_schedule(&t->ctx);
 }
 
 static void moh_schedule(EEContext *cur_ctx) {
@@ -199,36 +391,24 @@ static void moh_schedule(EEContext *cur_ctx) {
     uint64_t idle_since = 0;
     for (;;) {
         uint64_t now = GetTickCount64();
-        /* Wake up any sleeping thread whose alarm expired */
-        for (int i = 1; i < MAX_EE_THREADS; i++) {
-            if (g_threads[i].state == TH_SLEEP && g_threads[i].alarm_wake_ms > 0 && now >= g_threads[i].alarm_wake_ms) {
-                g_threads[i].alarm_wake_ms = 0;
-                g_threads[i].state = TH_READY;
-            }
-        }
-
-        best = -1;
-        int best_prio = 999999;
-        /* Round-robin starting after g_cur_tid so equal-priority threads share CPU */
-        for (int step = 1; step <= MAX_EE_THREADS; step++) {
-            int i = ((g_cur_tid - 1 + step) % (MAX_EE_THREADS - 1)) + 1;
-            if (g_threads[i].state == TH_READY && g_threads[i].fiber != NULL) {
-                if (g_threads[i].prio < best_prio) {
-                    best_prio = g_threads[i].prio;
-                    best = i;
-                }
-            }
-        }
+        best = moh_pick_next();
         if (best >= 0) break;
 
         /* Nothing ready: deliver interrupts until a handler (or an alarm) wakes a thread. */
+        int cur_state = g_threads[g_cur_tid].state;
+        int cur_blocked = (cur_state == TH_WAIT_SEMA || cur_state == TH_SLEEP);
         if (!cur_ctx->stop_requested) {
             if (idle_since == 0) idle_since = now;
-            if (now - idle_since < 2000u) {
+            if (!cur_blocked || now - idle_since < 2000u) {
                 moh_idle_pump(cur_ctx);
                 Sleep(1);
+                g_idle_ms++;
+                moh_periodic_stats();
                 continue;
             }
+        } else if (!cur_blocked) {
+            Sleep(10);
+            continue;
         }
         /* Deadlock guard: nothing woke any thread for 2 s -> resume the current one */
         {
@@ -242,61 +422,62 @@ static void moh_schedule(EEContext *cur_ctx) {
         if (g_threads[g_cur_tid].state == TH_WAIT_SEMA) {
             int sid = g_threads[g_cur_tid].wait_sema;
             if (sid > 0 && sid < MAX_EE_SEMAS && g_semas[sid].count > 0) g_semas[sid].count--;
-            g_threads[g_cur_tid].wait_sema = 0;
         }
-        g_threads[g_cur_tid].state = TH_READY;
+        g_threads[g_cur_tid].suspended = 0;
+        th_make_ready(&g_threads[g_cur_tid]);
         return;
     }
     if (best == g_cur_tid) {
         return;
     }
     int prev = g_cur_tid;
+    g_threads[prev].ei = g_moh_ei;
     g_cur_tid = best;
+    g_moh_ei = g_threads[best].ei;
     /* Share global kernel state across fibers */
     g_threads[best].ctx.heap_end = g_threads[prev].ctx.heap_end;
     g_threads[best].ctx.gs_imr   = g_threads[prev].ctx.gs_imr;
-    memcpy(g_threads[best].ctx.intc_handlers, g_threads[prev].ctx.intc_handlers, sizeof(g_threads[best].ctx.intc_handlers));
-    memcpy(g_threads[best].ctx.dmac_handlers, g_threads[prev].ctx.dmac_handlers, sizeof(g_threads[best].ctx.dmac_handlers));
+    g_threads[best].fiber_used = 1;
 
     SwitchToFiber(g_threads[best].fiber);
 
     /* Returned back to prev fiber */
+    moh_reap_zombies();
     if (prev == 1 && cur_ctx == g_main_ctx) {
         *g_main_ctx = g_threads[1].ctx;
     }
 }
 
-extern void hle_pad_refresh(EEContext *ctx);
-
-static DWORD WINAPI moh_t1_tick_thread(LPVOID param) {
-    EEContext *ctx = (EEContext *)param;
-    volatile LONG *t1_a = (volatile LONG *)(ctx->ram + 0x00510A14u);
-    volatile LONG *t1_b = (volatile LONG *)(ctx->ram + 0x00510A18u);
-    volatile LONG *vb_end = (volatile LONG *)(ctx->ram + 0x004EDB10u);
-    while (!ctx->stop_requested) {
-        Sleep(10);
-        InterlockedIncrement(t1_a);
-        InterlockedIncrement(t1_b);
-        InterlockedIncrement(vb_end);
-        uint32_t eagl_ctx = 0;
-        memcpy(&eagl_ctx, ctx->ram + 0x0050E100u, 4);
-        if (eagl_ctx >= 0x00100000u && eagl_ctx + 2208u < EE_RAM_SIZE) {
-            volatile LONG *vb = (volatile LONG *)(ctx->ram + eagl_ctx + 2204u);
-            InterlockedIncrement(vb);
-        }
-        hle_pad_refresh(ctx);
+static uint32_t th_status(int tid) {
+    MohThread *t = &g_threads[tid];
+    switch (t->state) {
+        case TH_DORMANT: return THS_DORMANT;
+        case TH_READY:
+            if (t->suspended) return THS_SUSPEND;
+            return (tid == g_cur_tid && !g_in_idle) ? THS_RUN : THS_READY;
+        case TH_WAIT_SEMA:
+        case TH_SLEEP:
+            return t->suspended ? THS_WAITSUSPEND : THS_WAIT;
+        default: return 0;
     }
-    return 0;
 }
 
+/* Wake a thread out of SleepThread / WaitSema with the given syscall result. */
+static void th_end_wait(MohThread *t, int ret) {
+    t->wait_ret = ret;
+    th_make_ready(t);
+}
+
+void moh_dump_syscall_stats(void);
 void moh_dump_threads(void) {
+    moh_dump_syscall_stats();
     printf("[THREADS] cur_tid=%d\n", g_cur_tid);
     for (int i = 1; i < MAX_EE_THREADS; i++) {
         if (g_threads[i].state != TH_FREE) {
-            printf("  tid=%d state=%d prio=%d entry=0x%08X ra=0x%08X sp=0x%08X wait_sema=%d\n",
+            printf("  tid=%d state=%d prio=%d entry=0x%08X ra=0x%08X sp=0x%08X wait_sema=%d wakeups=%d susp=%d\n",
                    i, g_threads[i].state, g_threads[i].prio, g_threads[i].entry_pc,
                    g_threads[i].ctx.r[31].u32[0], g_threads[i].ctx.r[29].u32[0],
-                   g_threads[i].wait_sema);
+                   g_threads[i].wait_sema, g_threads[i].wakeup_cnt, g_threads[i].suspended);
         }
     }
     if (g_main_ctx) {
@@ -318,36 +499,36 @@ void moh_dump_threads(void) {
     }
 }
 
-void moh_signal_sema(EEContext *ctx, int sid) {
-    (void)ctx;
-    if (sid < 1 || sid >= MAX_EE_SEMAS || !g_semas[sid].in_use) return;
-    int woke = 0;
+static int sema_signal(int sid) {
+    if (!valid_sid(sid)) return KE_ERROR;
+    int w = -1;
     for (int i = 1; i < MAX_EE_THREADS; i++) {
-        if (g_threads[i].state == TH_WAIT_SEMA && g_threads[i].wait_sema == sid) {
-            g_threads[i].state = TH_READY;
-            g_threads[i].wait_sema = 0;
-            woke = 1;
-            break;
-        }
+        if (g_threads[i].state == TH_WAIT_SEMA && g_threads[i].wait_sema == sid &&
+            (w < 0 || g_threads[i].wait_seq < g_threads[w].wait_seq)) w = i;
     }
-    if (!woke && g_semas[sid].count < g_semas[sid].max_count) {
-        g_semas[sid].count++;
-    }
+    if (w >= 0) th_end_wait(&g_threads[w], sid);
+    else if (g_semas[sid].count < g_semas[sid].max_count) g_semas[sid].count++;
+    return sid;
 }
 
+/* SignalSema from HLE code outside the syscall path (SIF RPC completion). */
+void moh_signal_sema(EEContext *ctx, int sid) {
+    (void)ctx;
+    sema_signal(sid);
+}
+
+/* INTC delivery. Interrupts raised while a handler runs are dropped (the MMIO paths that raise
+ * VBLANK on register polls would otherwise re-enter the handler that polls). */
 void moh_fire_intc(EEContext *ctx, uint32_t cause) {
-    if (cause >= 32 || ctx->intc_handlers[cause] == 0 || ctx->in_intc) return;
+    if (cause >= 32 || ctx->in_intc || !(g_intc_mask & (1u << cause)) || g_intc_chain[cause].n == 0) return;
+    g_intc_fired[cause]++;
     ctx->in_intc = 1;
-    EECpuSave sv;
-    EE_CPU_SAVE(ctx, sv);
-    ctx->r[4].u64[0] = cause;
-    moh_dispatch(ctx, ctx->intc_handlers[cause]);
-    EE_CPU_RESTORE(ctx, sv);
+    irq_run_chain(ctx, &g_intc_chain[cause], cause);
     ctx->in_intc = 0;
 }
 
 void moh_fire_dmac(EEContext *ctx, uint32_t channel) {
-    if (channel >= 16 || ctx->dmac_handlers[channel] == 0) return;
+    if (channel >= 16 || g_dmac_chain[channel].n == 0 || !(g_dmac_mask & (1u << channel))) return;
     if (ctx->in_intc) {
         ctx->dmac_pending |= (1u << channel);
         return;
@@ -357,13 +538,9 @@ void moh_fire_dmac(EEContext *ctx, uint32_t channel) {
     int guard = 0;
     while (pending && guard++ < 64) {
         for (uint32_t ch = 0; ch < 16; ch++) {
-            if ((pending & (1u << ch)) && ctx->dmac_handlers[ch]) {
+            if ((pending & (1u << ch))) {
                 pending &= ~(1u << ch);
-                EECpuSave sv;
-                EE_CPU_SAVE(ctx, sv);
-                ctx->r[4].u64[0] = ch;
-                moh_dispatch(ctx, ctx->dmac_handlers[ch]);
-                EE_CPU_RESTORE(ctx, sv);
+                if (g_dmac_mask & (1u << ch)) irq_run_chain(ctx, &g_dmac_chain[ch], ch);
             }
         }
         pending |= ctx->dmac_pending;
@@ -372,62 +549,150 @@ void moh_fire_dmac(EEContext *ctx, uint32_t channel) {
     ctx->in_intc = 0;
 }
 
+/* Syscall statistics: MOH_SYSCALL_STATS=1 counts every syscall number (with the first caller's
+ * $ra); the table is printed by moh_dump_threads (script command "state"). */
+static uint32_t g_sc_count[512];
+static uint32_t g_sc_first_ra[512];
+static int g_sc_stats = -1;
+
+void moh_dump_syscall_stats(void) {
+    if (g_sc_stats <= 0) return;
+    {
+        extern void hle_sif_dump_rpc_stats(void);
+        hle_sif_dump_rpc_stats();
+    }
+    printf("[SYSCALL-STATS] num count first_ra\n");
+    for (int i = 0; i < 512; i++) {
+        if (g_sc_count[i]) printf("[SYSCALL-STATS] %4d (%s0x%02X) %u ra=0x%08X\n", i - 256, i < 256 ? "-" : "",
+                                  (unsigned)(i < 256 ? 256 - i : i - 256), g_sc_count[i], g_sc_first_ra[i]);
+    }
+    printf("[INTC-STATS] mask=0x%08X dmac_mask=0x%04X pump_vblanks=%llu fired:", g_intc_mask, g_dmac_mask,
+           (unsigned long long)g_pump_vblanks);
+    for (int c = 0; c < 32; c++)
+        if (g_intc_fired[c]) printf(" c%d=%llu", c, (unsigned long long)g_intc_fired[c]);
+    printf("\n");
+    if (g_main_ctx) {
+        printf("[TIMER-STATS] T0 mode=0x%X comp=0x%X  T1 mode=0x%X comp=0x%X  t1_step(0x51068C)=%u\n",
+               ee_mmio_rd32(g_main_ctx, 0x10000010u), ee_mmio_rd32(g_main_ctx, 0x10000020u),
+               ee_mmio_rd32(g_main_ctx, 0x10000810u), ee_mmio_rd32(g_main_ctx, 0x10000820u),
+               (unsigned)ee_rd16(g_main_ctx, 0x0051068Cu));
+    }
+}
+
+static int resolve_tid(int a0) { return a0 == 0 ? g_cur_tid : a0; }
+
+/* (Re)initialise a thread's registers for StartThread / CreateThread. */
+static void th_init_ctx(MohThread *t, EEContext *src, uint32_t arg) {
+    t->ctx = *src; /* guest memory pointers and shared HLE state */
+    memset(t->ctx.r, 0, sizeof(t->ctx.r));
+    t->ctx.in_intc = 0;
+    t->ctx.dmac_pending = 0;
+    t->ctx.r[4].u64[0] = arg;
+    t->ctx.r[28].u64[0] = t->gp;
+    t->ctx.r[29].u64[0] = t->stack_top;
+}
+
 void moh_syscall(EEContext *ctx, uint32_t pc) {
     int32_t num = (int32_t)ctx->r[3].s32[0]; /* $v1 */
     uint32_t a0 = ctx->r[4].u32[0];
     uint32_t a1 = ctx->r[5].u32[0];
     uint32_t a2 = ctx->r[6].u32[0];
     uint32_t a3 = ctx->r[7].u32[0];
-    (void)pc; (void)a3;
+    (void)pc;
     ctx->syscall_count++;
+    if (g_sc_stats < 0) g_sc_stats = getenv("MOH_SYSCALL_STATS") ? 1 : 0;
+    if (g_sc_stats && num >= -256 && num < 256) {
+        if (!g_sc_count[num + 256]++) g_sc_first_ra[num + 256] = ctx->r[31].u32[0];
+    }
+    /* Negative numbers are the interrupt-context ("i") entries of the same table: same
+     * operation, but the kernel never switches threads inside them. */
+    int isr = (num < 0) || ctx->in_intc;
+    int n = num < 0 ? -num : num;
+    int64_t ret = 0;
 
-    switch (num) {
+    switch (n) {
         case 0x02: /* SetGsCrt(interlace, mode, ffmd) */
             printf("[GS] SetGsCrt(interlace=%u, mode=%u, ffmd=%u)\n", a0, a1, a2);
-            ctx->r[2].s64[0] = 0;
             break;
-        case 0x10: /* AddIntcHandler(cause, handler, next) */
-            printf("[KERNEL] AddIntcHandler(cause=%u, handler=0x%08X, next=%d)\n", a0, a1, (int32_t)a2);
-            if (a0 < 32) ctx->intc_handlers[a0] = a1;
-            ctx->r[2].s64[0] = 1;
+        case 0x04: /* Exit */
+            moh_write_crash_log("SYSCALL_EXIT", ctx->r[31].u32[0], a0, NULL, 0);
+            exit(0);
+
+        /* ---- interrupts ---- */
+        case 0x10: /* AddIntcHandler(cause, handler, next, arg) */
+            ret = (a0 < 32) ? irq_add(&g_intc_chain[a0], a1, (int32_t)a2, a3) : KE_ERROR;
+            printf("[KERNEL] AddIntcHandler(cause=%u, handler=0x%08X, next=%d, arg=0x%08X) -> %d\n",
+                   a0, a1, (int32_t)a2, a3, (int)ret);
             break;
-        case 0x12: /* AddDmacHandler(channel, handler, next) */
-            printf("[KERNEL] AddDmacHandler(channel=%u, handler=0x%08X, next=%d)\n", a0, a1, (int32_t)a2);
-            if (a0 < 16) ctx->dmac_handlers[a0] = a1;
-            ctx->r[2].s64[0] = 1;
+        case 0x11: /* RemoveIntcHandler(cause, id) */
+            ret = (a0 < 32) ? irq_remove(&g_intc_chain[a0], (int32_t)a1) : KE_ERROR;
+            printf("[KERNEL] RemoveIntcHandler(cause=%u, id=%d) -> %d\n", a0, (int32_t)a1, (int)ret);
             break;
-        case 0x14: /* _EnableIntc(cause) */
-            printf("[KERNEL] _EnableIntc(cause=%u)\n", a0);
-            if (a0 == 10 && !g_t1_thread_started) {
-                g_t1_thread_started = 1;
-                CreateThread(NULL, 0, moh_t1_tick_thread, ctx, 0, NULL);
-            }
-            ctx->r[2].s64[0] = 1;
+        case 0x12: /* AddDmacHandler(channel, handler, next, arg) */
+            ret = (a0 < 16) ? irq_add(&g_dmac_chain[a0], a1, (int32_t)a2, a3) : KE_ERROR;
+            printf("[KERNEL] AddDmacHandler(channel=%u, handler=0x%08X, next=%d, arg=0x%08X) -> %d\n",
+                   a0, a1, (int32_t)a2, a3, (int)ret);
             break;
+        case 0x13: /* RemoveDmacHandler(channel, id) */
+            ret = (a0 < 16) ? irq_remove(&g_dmac_chain[a0], (int32_t)a1) : KE_ERROR;
+            printf("[KERNEL] RemoveDmacHandler(channel=%u, id=%d) -> %d\n", a0, (int32_t)a1, (int)ret);
+            break;
+        case 0x14: /* _EnableIntc(cause): 1 if it was disabled, 0 if already enabled */
+        case 0x1A: /* _iEnableIntc */
+        case 0x15: /* _DisableIntc: 1 if it was enabled */
+        case 0x1B: /* _iDisableIntc */
+        case 0x16: /* _EnableDmac */
+        case 0x1C: /* _iEnableDmac */
+        case 0x17: /* _DisableDmac */
+        case 0x1D: { /* _iDisableDmac */
+            int dmac = (n == 0x16 || n == 0x17 || n == 0x1C || n == 0x1D);
+            int enable = (n == 0x14 || n == 0x1A || n == 0x16 || n == 0x1C);
+            uint32_t *mask = dmac ? &g_dmac_mask : &g_intc_mask;
+            if (a0 >= (dmac ? 16u : 32u)) { ret = 0; break; }
+            uint32_t bit = 1u << a0;
+            int was = (*mask & bit) != 0;
+            if (enable) *mask |= bit; else *mask &= ~bit;
+            ret = enable ? !was : was;
+            printf("[KERNEL] %s%s(%u) ra=0x%08X\n", enable ? "_Enable" : "_Disable", dmac ? "Dmac" : "Intc",
+                   a0, ctx->r[31].u32[0]);
+            break;
+        }
+        case 0x5C: /* EnableIntcHandler(cause, id) */
+        case 0x5D: /* DisableIntcHandler */
+            ret = (a0 < 32) ? irq_set_enabled(&g_intc_chain[a0], (int32_t)a1, n == 0x5C) : KE_ERROR;
+            break;
+        case 0x5E: /* EnableDmacHandler(channel, id) */
+        case 0x5F: /* DisableDmacHandler */
+            ret = (a0 < 16) ? irq_set_enabled(&g_dmac_chain[a0], (int32_t)a1, n == 0x5E) : KE_ERROR;
+            break;
+
+        /* ---- alarms ---- */
         case 0xFC: /* SetAlarm(time_hblanks, handler, common) */
-        case 0xFD:  /* iSetAlarm */
-        case -0xFD:
-            ctx->r[2].s64[0] = moh_set_alarm(a0, a1, a2);
-            if (getenv("MOH_TRACE_SEMA")) {
+        case 0xFD: /* iSetAlarm */
+            ret = moh_set_alarm(a0, a1, a2);
+            if (trace_sema()) {
                 static int set_logs = 0;
                 if (set_logs++ < 10) printf("[ALARM] set(%d) time=%u handler=0x%08X common=0x%08X -> %d in_intc=%d\n",
-                                            num, a0, a1, a2, (int)ctx->r[2].s64[0], ctx->in_intc);
+                                            num, a0, a1, a2, (int)ret, ctx->in_intc);
             }
             break;
         case 0xFE: /* ReleaseAlarm(id) */
-        case 0xFF:  /* iReleaseAlarm */
-        case -0xFF:
-            if (a0 < MAX_EE_ALARMS) g_alarms[a0].active = 0;
-            ctx->r[2].s64[0] = 0;
+        case 0xFF: /* iReleaseAlarm */
+            if (a0 < MAX_EE_ALARMS && g_alarms[a0].active) { g_alarms[a0].active = 0; ret = (int64_t)a0; }
+            else ret = KE_ERROR;
             break;
+
+        /* ---- threads ---- */
         case 0x3C: { /* SetupThread(gp, stack, stack_size, args, root_func) */
             g_main_ctx = ctx;
             memset(g_threads, 0, sizeof(g_threads));
             memset(g_semas, 0, sizeof(g_semas));
-            g_threads[1].state = TH_READY;
             g_threads[1].tid   = 1;
             g_threads[1].prio  = 64;
+            g_threads[1].init_prio = 64;
+            th_make_ready(&g_threads[1]);
             g_threads[1].fiber = ConvertThreadToFiber(NULL);
+            g_threads[1].fiber_used = 1;
             g_threads[1].ctx   = *ctx;
             g_cur_tid = 1;
             {
@@ -441,225 +706,358 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
             uint32_t stack = a1;
             uint32_t stack_size = a2;
             uint32_t sp = (stack == 0xFFFFFFFFu || stack == 0) ? (EE_RAM_SIZE - 0x1000u) : (stack + stack_size);
-            ctx->r[2].s64[0] = (int64_t)(int32_t)sp;
+            g_threads[1].stack = sp - stack_size;
+            g_threads[1].stack_size = stack_size;
+            g_threads[1].stack_top = sp;
+            g_threads[1].gp = a0;
+            ret = (int64_t)(int32_t)sp;
             break;
         }
         case 0x3D: { /* SetupHeap */
             uint32_t heap_start = a0, heap_size = a1;
             ctx->heap_end = (heap_size == 0xFFFFFFFFu) ? (EE_RAM_SIZE - 0x200000u) : (heap_start + heap_size);
-            ctx->r[2].s64[0] = (int64_t)(int32_t)ctx->heap_end;
+            ret = (int64_t)(int32_t)ctx->heap_end;
             break;
         }
         case 0x3E: /* EndOfHeap */
-            ctx->r[2].s64[0] = (int64_t)(int32_t)ctx->heap_end;
+            ret = (int64_t)(int32_t)ctx->heap_end;
             break;
         case 0x20: { /* CreateThread(ee_thread_t *param) */
-            uint32_t func  = a0 ? ee_rd32(ctx, a0 + 4) : 0;
-            uint32_t stack = a0 ? ee_rd32(ctx, a0 + 8) : 0;
-            uint32_t stksz = a0 ? ee_rd32(ctx, a0 + 12) : 0x4000u;
-            uint32_t gp    = a0 ? ee_rd32(ctx, a0 + 16) : ctx->r[28].u32[0];
-            int      prio  = a0 ? (int)ee_rd32(ctx, a0 + 20) : 64;
+            /* ee_thread_t: status, func, stack, stack_size, gp_reg, initial_priority, current_priority, attr, option */
+            if (!a0) { ret = KE_ERROR; break; }
+            uint32_t func  = ee_rd32(ctx, a0 + 4);
+            uint32_t stack = ee_rd32(ctx, a0 + 8);
+            uint32_t stksz = ee_rd32(ctx, a0 + 12);
+            uint32_t gp    = ee_rd32(ctx, a0 + 16);
+            int      prio  = (int)ee_rd32(ctx, a0 + 20);
+            if (prio < 0 || prio >= 128) { ret = KE_ERROR; break; }
             int tid = -1;
             for (int i = 2; i < MAX_EE_THREADS; i++) {
                 if (g_threads[i].state == TH_FREE) { tid = i; break; }
             }
-            if (tid < 0) { ctx->r[2].s64[0] = -1; break; }
+            if (tid < 0) { ret = KE_ERROR; break; }
+            moh_reap_zombies();
             MohThread *t = &g_threads[tid];
             memset(t, 0, sizeof(*t));
-            t->state     = TH_DORMANT;
-            t->tid       = tid;
-            t->prio      = prio;
-            t->entry_pc  = func;
-            t->stack_top = (stack + stksz) & ~15u;
-            t->gp        = gp;
-            t->ctx       = *ctx;
-            memset(t->ctx.r, 0, sizeof(t->ctx.r));
-            t->ctx.r[28].u64[0] = gp;
-            t->ctx.r[29].u64[0] = t->stack_top;
+            t->state      = TH_DORMANT;
+            t->tid        = tid;
+            t->prio       = prio;
+            t->init_prio  = prio;
+            t->entry_pc   = func;
+            t->stack      = stack;
+            t->stack_size = stksz;
+            t->stack_top  = (stack + stksz) & ~15u;
+            t->gp         = gp;
+            t->attr       = ee_rd32(ctx, a0 + 28);
+            t->option     = ee_rd32(ctx, a0 + 32);
+            t->ei         = 1;
+            th_init_ctx(t, ctx, 0);
             t->fiber = CreateFiber(1024 * 1024, moh_fiber_entry, t);
             printf("[KERNEL] CreateThread(func=0x%08X, sp=0x%08X, prio=%d) -> tid=%d\n", func, t->stack_top, prio, tid);
-            ctx->r[2].s64[0] = tid;
+            ret = tid;
             break;
         }
-        case 0x21: { /* DeleteThread */
-            if (a0 >= 2 && a0 < MAX_EE_THREADS && g_threads[a0].state != TH_FREE) {
-                if (g_threads[a0].fiber) DeleteFiber(g_threads[a0].fiber);
-                g_threads[a0].state = TH_FREE;
-                g_threads[a0].fiber = NULL;
-            }
-            ctx->r[2].s64[0] = 0;
+        case 0x21: { /* DeleteThread(tid): only a dormant thread other than the caller */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || tid == g_cur_tid || g_threads[tid].state != TH_DORMANT) { ret = KE_ERROR; break; }
+            if (g_threads[tid].fiber) DeleteFiber(g_threads[tid].fiber);
+            g_threads[tid].fiber = NULL;
+            g_threads[tid].state = TH_FREE;
+            ret = tid;
             break;
         }
         case 0x22: { /* StartThread(tid, arg) */
+            int tid = (int)a0;
             printf("[KERNEL] StartThread(tid=%u, arg=0x%08X)\n", a0, a1);
-            if (a0 >= 2 && a0 < MAX_EE_THREADS && g_threads[a0].state == TH_DORMANT) {
-                g_threads[a0].ctx.r[4].u64[0] = a1;
-                g_threads[a0].state = TH_READY;
-                ctx->r[2].s64[0] = 0;
-                moh_schedule(ctx);
-            } else {
-                ctx->r[2].s64[0] = 0;
+            if (!valid_tid(tid) || g_threads[tid].state != TH_DORMANT) { ret = KE_ERROR; break; }
+            MohThread *t = &g_threads[tid];
+            if (t->fiber_used) { /* restart after ExitThread / TerminateThread: fresh fiber */
+                if (t->fiber && t->fiber != GetCurrentFiber()) DeleteFiber(t->fiber);
+                t->fiber = CreateFiber(1024 * 1024, moh_fiber_entry, t);
+                t->fiber_used = 0;
             }
+            t->prio = t->init_prio;
+            t->wakeup_cnt = 0;
+            t->suspended = 0;
+            t->ei = 1;
+            th_init_ctx(t, ctx, a1);
+            th_make_ready(t);
+            ret = tid;
+            if (!isr) moh_maybe_preempt(ctx);
             break;
         }
-        case 0x29: /* ChangeThreadPriority(tid, prio) */
-        case -0x2A: {
-            int tid = (a0 == 0) ? g_cur_tid : (int)a0;
-            int old_p = (tid >= 1 && tid < MAX_EE_THREADS) ? g_threads[tid].prio : 64;
-            if (tid >= 1 && tid < MAX_EE_THREADS) g_threads[tid].prio = (int)a1;
-            ctx->r[2].s64[0] = old_p;
-            if (num > 0) moh_schedule(ctx);
+        case 0x23: /* ExitThread */
+        case 0x24: /* ExitDeleteThread */
+            if (g_cur_tid == 1) {
+                moh_write_crash_log("SYSCALL_EXIT_MAIN_THREAD", ctx->r[31].u32[0], 0, NULL, 0);
+                exit(0);
+            }
+            if (n == 0x24) {
+                g_threads[g_cur_tid].state = TH_FREE;
+                moh_add_zombie(g_threads[g_cur_tid].fiber);
+                g_threads[g_cur_tid].fiber = NULL;
+            } else {
+                g_threads[g_cur_tid].state = TH_DORMANT;
+            }
+            for (;;) moh_schedule(ctx); /* never resumes */
+        case 0x25: /* TerminateThread(tid) */
+        case 0x26: { /* iTerminateThread */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || tid == g_cur_tid || g_threads[tid].state == TH_DORMANT) { ret = KE_ERROR; break; }
+            g_threads[tid].state = TH_DORMANT;
+            g_threads[tid].wait_sema = 0;
+            g_threads[tid].suspended = 0;
+            ret = tid;
             break;
         }
-        case 0x2B: /* RotateThreadReadyQueue */
-            ctx->r[2].s64[0] = 0;
-            moh_schedule(ctx);
+        case 0x29: /* ChangeThreadPriority(tid, prio) -> old priority */
+        case 0x2A: { /* iChangeThreadPriority */
+            int tid = resolve_tid((int)a0);
+            if (!valid_tid(tid) || (int32_t)a1 < 0 || (int32_t)a1 >= 128) { ret = KE_ERROR; break; }
+            MohThread *t = &g_threads[tid];
+            ret = t->prio;
+            t->prio = (int)a1;
+            if (t->state == TH_READY) t->rq_seq = ++g_seq; /* tail of the new priority's queue */
+            if (!isr) moh_maybe_preempt(ctx);
             break;
+        }
+        case 0x2B: /* RotateThreadReadyQueue(prio) */
+        case 0x2C: { /* iRotateThreadReadyQueue */
+            int prio = (int)a0;
+            if (prio < 0 || prio >= 128) { ret = KE_ERROR; break; }
+            int head = -1;
+            for (int i = 1; i < MAX_EE_THREADS; i++) {
+                MohThread *t = &g_threads[i];
+                if (t->state == TH_READY && !t->suspended && t->fiber && t->prio == prio &&
+                    (head < 0 || t->rq_seq < g_threads[head].rq_seq)) head = i;
+            }
+            if (head >= 0) g_threads[head].rq_seq = ++g_seq;
+            ret = prio;
+            if (!isr) moh_maybe_preempt(ctx);
+            break;
+        }
+        case 0x2D: /* ReleaseWaitThread(tid) */
+        case 0x2E: { /* iReleaseWaitThread */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || tid == g_cur_tid ||
+                (g_threads[tid].state != TH_WAIT_SEMA && g_threads[tid].state != TH_SLEEP)) { ret = KE_ERROR; break; }
+            th_end_wait(&g_threads[tid], WAIT_RELEASED);
+            ret = tid;
+            if (!isr) moh_maybe_preempt(ctx);
+            break;
+        }
         case 0x2F: /* GetThreadId */
-        case -0x2F:
-            ctx->r[2].s64[0] = g_in_idle ? 0 : g_cur_tid;
+            ret = g_in_idle ? 0 : g_cur_tid;
             break;
         case 0x30: /* ReferThreadStatus(tid, ee_thread_status_t *info) */
-        case -0x31: {
-            int tid = (a0 == 0) ? g_cur_tid : (int)a0;
-            if (a1 && tid >= 1 && tid < MAX_EE_THREADS) {
-                ee_wr32(ctx, a1 + 0, (uint32_t)g_threads[tid].state);
-                ee_wr32(ctx, a1 + 4, g_threads[tid].entry_pc);
-                ee_wr32(ctx, a1 + 16, g_threads[tid].gp);
-                ee_wr32(ctx, a1 + 20, (uint32_t)g_threads[tid].prio);
-                ee_wr32(ctx, a1 + 24, (uint32_t)g_threads[tid].prio);
+        case 0x31: { /* iReferThreadStatus */
+            int tid = resolve_tid((int)a0);
+            if (!valid_tid(tid)) { ret = KE_ERROR; break; }
+            MohThread *t = &g_threads[tid];
+            uint32_t st = th_status(tid);
+            if (a1) {
+                /* status, func, stack, stack_size, gp_reg, initial_priority, current_priority,
+                 * attr, option, waitType, waitId, wakeupCount */
+                ee_wr32(ctx, a1 + 0, st);
+                ee_wr32(ctx, a1 + 4, t->entry_pc);
+                ee_wr32(ctx, a1 + 8, t->stack);
+                ee_wr32(ctx, a1 + 12, t->stack_size);
+                ee_wr32(ctx, a1 + 16, t->gp);
+                ee_wr32(ctx, a1 + 20, (uint32_t)t->init_prio);
+                ee_wr32(ctx, a1 + 24, (uint32_t)t->prio);
+                ee_wr32(ctx, a1 + 28, t->attr);
+                ee_wr32(ctx, a1 + 32, t->option);
+                ee_wr32(ctx, a1 + 36, t->state == TH_SLEEP ? 1u : t->state == TH_WAIT_SEMA ? 2u : 0u);
+                ee_wr32(ctx, a1 + 40, t->state == TH_WAIT_SEMA ? (uint32_t)t->wait_sema : 0u);
+                ee_wr32(ctx, a1 + 44, (uint32_t)t->wakeup_cnt);
             }
-            ctx->r[2].s64[0] = (tid >= 1 && tid < MAX_EE_THREADS) ? g_threads[tid].state : -1;
+            ret = st;
             break;
         }
-        case 0x32: /* SleepThread */
-            if (g_threads[g_cur_tid].wakeup_cnt > 0) {
-                g_threads[g_cur_tid].wakeup_cnt--;
+        case 0x32: { /* SleepThread */
+            MohThread *t = &g_threads[g_cur_tid];
+            if (t->wakeup_cnt > 0) {
+                t->wakeup_cnt--;
+                ret = g_cur_tid;
+            } else if (isr) {
+                ret = KE_ERROR;
             } else {
-                g_threads[g_cur_tid].state = TH_SLEEP;
+                t->state = TH_SLEEP;
+                t->wait_ret = g_cur_tid;
                 moh_schedule(ctx);
+                ret = t->wait_ret;
             }
-            ctx->r[2].s64[0] = 0;
-            break;
-        case 0x33: /* WakeupThread */
-        case -0x34: {
-            if (a0 >= 1 && a0 < MAX_EE_THREADS) {
-                if (g_threads[a0].state == TH_SLEEP) {
-                    g_threads[a0].state = TH_READY;
-                    if (num > 0) moh_schedule(ctx);
-                } else {
-                    g_threads[a0].wakeup_cnt++;
-                }
-            }
-            ctx->r[2].s64[0] = 0;
             break;
         }
-        case 0x40: { /* CreateSema(ee_sema_t *param): +0=count, +4=max, +8=init */
-            int max_c  = a0 ? (int)ee_rd32(ctx, a0 + 4) : 1;
-            int init_c = a0 ? (int)ee_rd32(ctx, a0 + 8) : 1;
+        case 0x33: /* WakeupThread(tid) */
+        case 0x34: { /* iWakeupThread */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || g_threads[tid].state == TH_DORMANT || (num > 0 && tid == g_cur_tid && !g_in_idle)) {
+                ret = KE_ERROR; break;
+            }
+            MohThread *t = &g_threads[tid];
+            if (t->state == TH_SLEEP) {
+                th_end_wait(t, tid);
+                if (!isr) moh_maybe_preempt(ctx);
+            } else {
+                t->wakeup_cnt++;
+            }
+            ret = tid;
+            break;
+        }
+        case 0x35: /* CancelWakeupThread(tid) -> pending wakeup count */
+        case 0x36: { /* iCancelWakeupThread */
+            int tid = resolve_tid((int)a0);
+            if (!valid_tid(tid)) { ret = KE_ERROR; break; }
+            ret = g_threads[tid].wakeup_cnt;
+            g_threads[tid].wakeup_cnt = 0;
+            break;
+        }
+        case 0x37: /* SuspendThread(tid) */
+        case 0x38: { /* iSuspendThread */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || tid == g_cur_tid || g_threads[tid].state == TH_DORMANT) { ret = KE_ERROR; break; }
+            g_threads[tid].suspended = 1;
+            ret = tid;
+            break;
+        }
+        case 0x39: /* ResumeThread(tid) */
+        case 0x3A: { /* iResumeThread */
+            int tid = (int)a0;
+            if (!valid_tid(tid) || !g_threads[tid].suspended) { ret = KE_ERROR; break; }
+            g_threads[tid].suspended = 0;
+            if (g_threads[tid].state == TH_READY) g_threads[tid].rq_seq = ++g_seq;
+            ret = tid;
+            if (!isr) moh_maybe_preempt(ctx);
+            break;
+        }
+
+        /* ---- semaphores ---- */
+        case 0x40: { /* CreateSema(ee_sema_t *): count, max_count, init_count, wait_threads, attr, option */
+            if (!a0) { ret = KE_ERROR; break; }
+            int max_c  = (int)ee_rd32(ctx, a0 + 4);
+            int init_c = (int)ee_rd32(ctx, a0 + 8);
+            if (init_c < 0) { ret = KE_ERROR; break; }
             int sid = -1;
             for (int i = 1; i < MAX_EE_SEMAS; i++) {
                 if (!g_semas[i].in_use) { sid = i; break; }
             }
             if (sid > 0) {
-                g_semas[sid].in_use    = 1;
-                g_semas[sid].count     = init_c;
-                g_semas[sid].max_count = max_c > 0 ? max_c : 1;
+                g_semas[sid].in_use     = 1;
+                g_semas[sid].count      = init_c;
+                g_semas[sid].max_count  = max_c > 0 ? max_c : 1;
+                g_semas[sid].init_count = init_c;
+                g_semas[sid].attr       = ee_rd32(ctx, a0 + 16);
+                g_semas[sid].option     = ee_rd32(ctx, a0 + 20);
             }
-            ctx->r[2].s64[0] = sid;
+            ret = sid;
             break;
         }
-        case 0x41: /* DeleteSema */
-        case 0x49:
-            if (a0 >= 1 && a0 < MAX_EE_SEMAS) g_semas[a0].in_use = 0;
-            ctx->r[2].s64[0] = 0;
+        case 0x41: /* DeleteSema(sid): waiting threads wake with an error */
+        case 0x49: { /* iDeleteSema */
+            int sid = (int)a0;
+            if (!valid_sid(sid)) { ret = KE_ERROR; break; }
+            int woke = 0;
+            for (int i = 1; i < MAX_EE_THREADS; i++) {
+                if (g_threads[i].state == TH_WAIT_SEMA && g_threads[i].wait_sema == sid) {
+                    th_end_wait(&g_threads[i], WAIT_RELEASED);
+                    woke = 1;
+                }
+            }
+            g_semas[sid].in_use = 0;
+            ret = sid;
+            if (woke && !isr) moh_maybe_preempt(ctx);
             break;
-        case 0x42: /* SignalSema */
-        case -0x43: {
-            if (getenv("MOH_TRACE_SEMA") && a0 < MAX_EE_SEMAS) {
+        }
+        case 0x42: /* SignalSema(sid) */
+        case 0x43: { /* iSignalSema */
+            if (trace_sema() && a0 < MAX_EE_SEMAS) {
                 static int sig_logs[MAX_EE_SEMAS];
                 if (sig_logs[a0]++ < 3)
                     printf("[SEMA] %sSignalSema(%u) tid=%d ra=0x%08X count=%d\n", num < 0 ? "i" : "",
                            a0, g_cur_tid, ctx->r[31].u32[0], g_semas[a0].count);
             }
-            if (a0 >= 1 && a0 < MAX_EE_SEMAS && g_semas[a0].in_use) {
-                int woke = 0;
-                for (int i = 1; i < MAX_EE_THREADS; i++) {
-                    if (g_threads[i].state == TH_WAIT_SEMA && g_threads[i].wait_sema == (int)a0) {
-                        g_threads[i].state = TH_READY;
-                        g_threads[i].wait_sema = 0;
-                        woke = 1;
-                        break;
-                    }
-                }
-                if (!woke && g_semas[a0].count < g_semas[a0].max_count) {
-                    g_semas[a0].count++;
-                }
-                if (woke && num > 0) moh_schedule(ctx);
-            }
-            ctx->r[2].s64[0] = (int64_t)(int32_t)a0;
+            ret = sema_signal((int)a0);
+            if (ret >= 0 && !isr) moh_maybe_preempt(ctx);
             break;
         }
-        case 0x44: { /* WaitSema */
-            if (a0 >= 1 && a0 < MAX_EE_SEMAS && g_semas[a0].in_use) {
-                if (g_semas[a0].count > 0) {
-                    g_semas[a0].count--;
-                } else {
-                    /* Block. When no thread is ready, moh_schedule delivers interrupts until a
-                     * handler signals this semaphore. Never fall through holding nothing: two
-                     * threads inside one critical section corrupt the game's lists. */
-                    g_threads[g_cur_tid].state = TH_WAIT_SEMA;
-                    g_threads[g_cur_tid].wait_sema = (int)a0;
-                    moh_schedule(ctx);
-                }
-            }
-            ctx->r[2].s64[0] = (int64_t)(int32_t)a0;
-            break;
-        }
-        case 0x45: /* PollSema */
-        case -0x46:
-            if (a0 >= 1 && a0 < MAX_EE_SEMAS && g_semas[a0].in_use && g_semas[a0].count > 0) {
-                g_semas[a0].count--;
-                ctx->r[2].s64[0] = (int64_t)(int32_t)a0;
+        case 0x44: { /* WaitSema(sid) */
+            int sid = (int)a0;
+            if (!valid_sid(sid)) { ret = KE_ERROR; break; }
+            if (g_semas[sid].count > 0) {
+                g_semas[sid].count--;
+                ret = sid;
+            } else if (isr) {
+                ret = KE_ERROR;
             } else {
-                ctx->r[2].s64[0] = -1;
+                /* Block. When no thread is ready, moh_schedule delivers interrupts until a
+                 * handler signals this semaphore. Never fall through holding nothing: two
+                 * threads inside one critical section corrupt the game's lists. */
+                MohThread *t = &g_threads[g_cur_tid];
+                t->state = TH_WAIT_SEMA;
+                t->wait_sema = sid;
+                t->wait_seq = ++g_seq;
+                t->wait_ret = sid;
+                moh_schedule(ctx);
+                ret = t->wait_ret;
+            }
+            break;
+        }
+        case 0x45: /* PollSema(sid) */
+        case 0x46: /* iPollSema */
+            if (valid_sid((int)a0) && g_semas[a0].count > 0) {
+                g_semas[a0].count--;
+                ret = (int64_t)(int32_t)a0;
+            } else {
+                ret = KE_ERROR;
             }
             break;
         case 0x47: /* ReferSemaStatus(sid, ee_sema_t *info) */
-        case -0x48:
-            if (a0 >= 1 && a0 < MAX_EE_SEMAS && g_semas[a0].in_use) {
+        case 0x48: /* iReferSemaStatus */
+            if (valid_sid((int)a0)) {
                 if (a1) {
+                    int waiters = 0;
+                    for (int i = 1; i < MAX_EE_THREADS; i++)
+                        if (g_threads[i].state == TH_WAIT_SEMA && g_threads[i].wait_sema == (int)a0) waiters++;
                     ee_wr32(ctx, a1 + 0, (uint32_t)g_semas[a0].count);
                     ee_wr32(ctx, a1 + 4, (uint32_t)g_semas[a0].max_count);
-                    ee_wr32(ctx, a1 + 8, (uint32_t)g_semas[a0].count);
-                    ee_wr32(ctx, a1 + 12, 0u);
+                    ee_wr32(ctx, a1 + 8, (uint32_t)g_semas[a0].init_count);
+                    ee_wr32(ctx, a1 + 12, (uint32_t)waiters);
+                    ee_wr32(ctx, a1 + 16, g_semas[a0].attr);
+                    ee_wr32(ctx, a1 + 20, g_semas[a0].option);
                 }
-                ctx->r[2].s64[0] = (int64_t)(int32_t)a0;
+                ret = (int64_t)(int32_t)a0;
             } else {
-                ctx->r[2].s64[0] = -1;
+                ret = KE_ERROR;
             }
             break;
+
+        /* ---- misc ---- */
         case 0x64: /* FlushCache */
-            ctx->r[2].s64[0] = 0;
+        case 0x68: /* iFlushCache */
             break;
         case 0x70: /* GsGetIMR */
             ctx->r[2].u64[0] = ctx->gs_imr;
-            break;
+            return;
         case 0x71: /* GsPutIMR */
-            ctx->r[2].s64[0] = (int64_t)ctx->gs_imr;
+            ret = (int64_t)ctx->gs_imr;
             ctx->gs_imr = ctx->r[4].u64[0];
             break;
-        case 0x76: /* SifDmaStat */
-        case -0x76:
-            ctx->r[2].s64[0] = -1;
+        case 0x6B: /* sceSifStopDma */
             break;
-        case 0x77: /* SifSetDma */
-        case -0x77:
-            ctx->r[2].s64[0] = 1;
+        case 0x73: /* SetVSyncFlag(flag_ptr, csr_ptr) */
+            break;
+        case 0x76: /* sceSifDmaStat(id): < 0 = transfer finished (HLE transfers complete at once) */
+            ret = -1;
+            break;
+        case 0x77: /* sceSifSetDma(desc, count) -> transfer id, 0 if the queue is full */
+            ret = 1;
+            break;
+        case 0x78: /* sceSifSetDChain */
             break;
         case 0x79: { /* SifSetReg */
             ctx->sif_regs[a0 & 0x1Fu] = a1;
-            ctx->r[2].s64[0] = 1;
+            ret = 1;
             break;
         }
         case 0x7A: { /* SifGetReg */
@@ -667,7 +1065,7 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
             if (a0 == 0x80000000u || a0 == 0x80000003u || a0 == 0x80000004u || a0 == 4u) {
                 val |= 0x60000u;
             }
-            ctx->r[2].s64[0] = (int64_t)(int32_t)val;
+            ret = (int64_t)(int32_t)val;
             break;
         }
         case 0x7C: { /* Deci2Call(req, param) */
@@ -676,31 +1074,25 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
                 if (p0 && ee_ptr(ctx, p0)) {
                     printf("[PS2-LOG] %.*s", 256, (const char *)ee_ptr(ctx, p0));
                 }
-                ctx->r[2].s64[0] = 0;
+                ret = 0;
             } else {
-                ctx->r[2].s64[0] = -1;
+                ret = KE_ERROR;
             }
             break;
         }
         case 0x7F: /* GetMemorySize */
-            ctx->r[2].s64[0] = (int64_t)EE_RAM_SIZE;
+            ret = (int64_t)EE_RAM_SIZE;
             break;
-        case 0x04: /* Exit */
-            moh_write_crash_log("SYSCALL_EXIT", ctx->r[31].u32[0], a0, NULL, 0);
-            exit(0);
-        case 0x23: /* ExitThread */
-        case 0x24: /* ExitDeleteThread */
-            if (g_cur_tid == 1) {
-                moh_write_crash_log("SYSCALL_EXIT_MAIN_THREAD", ctx->r[31].u32[0], 0, NULL, 0);
-                exit(0);
+        default: {
+            static uint8_t warned[512];
+            if (num >= -256 && num < 256 && !warned[num + 256]++) {
+                printf("[KERNEL] unimplemented syscall %d (0x%X) ra=0x%08X a0=0x%08X a1=0x%08X -> 0\n",
+                       num, (unsigned)n, ctx->r[31].u32[0], a0, a1);
             }
-            g_threads[g_cur_tid].state = TH_DORMANT;
-            moh_schedule(ctx);
             break;
-        default:
-            ctx->r[2].s64[0] = 0;
-            break;
+        }
     }
+    ctx->r[2].s64[0] = ret;
 }
 
 void moh_break(EEContext *ctx, uint32_t pc, uint32_t code) {

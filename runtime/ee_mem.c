@@ -241,7 +241,14 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
         int idx = (phys >> 11) & 3;
         uint32_t reg = phys & 0xFFu;
         if (reg == 0x00u) { g_timers[idx].base_count = val & 0xFFFFu; g_timers[idx].start_qpc = now_qpc(); return; }
-        if (reg == 0x10u) { g_timers[idx].mode = val & 0x3FFu; g_timers[idx].start_qpc = now_qpc(); return; }
+        if (reg == 0x10u) {
+            /* A MODE write does not reset COUNT (writing OVFF/EQUF only clears those flags):
+             * latch the count under the old mode and keep counting from there. */
+            g_timers[idx].base_count = timer_current_count(idx);
+            g_timers[idx].mode = val & 0x3FFu;
+            g_timers[idx].start_qpc = now_qpc();
+            return;
+        }
         if (reg == 0x20u) { g_timers[idx].comp = val & 0xFFFFu; return; }
         if (reg == 0x30u) { g_timers[idx].hold = val & 0xFFFFu; return; }
     }
