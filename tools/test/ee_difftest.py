@@ -127,7 +127,7 @@ def gen_c(work):
 
     with open(os.path.join(ROOT, "runtime", "ee_mem.c"), encoding="utf-8") as f:
         mem_src = f.read()
-    helpers = mem_src[mem_src.index("void ee_lq("):]
+    helpers = "uint8_t g_ee_ram[EE_RAM_SIZE]; uint8_t g_ee_spr[EE_SPR_SIZE];\n" + mem_src[mem_src.index("void ee_lq_mmio("):]
 
     fpu_table = ",\n".join(f'    {{ {c}, 0x{fn:02X}, "{k}", {fd}, "{n}" }}' for c, fn, k, fd, n in tests)
     main_src = HARNESS_MAIN.replace("{ FVALS }", "{ " + ", ".join(f"0x{v:08X}u" for v in FVALS) + " }")
@@ -506,8 +506,8 @@ static void run_branch(EEContext *ctx) {
 int main(void) {
     static EEContext c;
     EEContext *ctx = &c;
-    ctx->ram = (uint8_t *)calloc(1, EE_RAM_SIZE);
-    ctx->spr = (uint8_t *)calloc(1, EE_SPR_SIZE);
+    ctx->ram = g_ee_ram;
+    ctx->spr = g_ee_spr;
     ee_fpu_set_host_mode();
     run_fpu(ctx);
     run_spot(ctx);
