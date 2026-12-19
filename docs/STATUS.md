@@ -1,4 +1,4 @@
-# Status (2026-12-19, after merging the ten area branches)
+# Status (2026-12-19, after merging the ten area branches and the follow-up fixes)
 
 ## What runs
 
@@ -56,9 +56,23 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    with HUD text. The VU1 world path produces no triangles; the vu report saw degenerate vertices
    (all at the screen centre, huge w), which points at the matrices or input data (EE/VU0 side).
 2. The pause menu opens with START but neither START nor CROSS closes it in scripted runs.
+   In-level prompts lose their button glyph ("Press    to Flare Chute", "Pressssss to Change
+   Weapons"), and the loading-screen story paragraphs overlap (as on the gs branch).
 3. Speed: about 5-8 frames per second in the level; GS rasterization (`gs/gs.c`) is ~70% of a
-   frame. Level audio clips (peaks at 32765) and has gaps under heavy host load.
-4. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
+   frame. The main menu runs at 18-20 GIF kicks/s (3 VBLANKs per frame at 59.94 Hz): guest
+   work is ~32 ms per frame, just over the limiter's 2-VBLANK budget (33.4 ms), so the frame
+   limiter (`0x0012ED38`, waits for `0x4EDB10` - last >= `0x4EDB34`) rounds up to 3. Measure
+   with the `perf` and `peek 4EDB10` script commands and `MOH_SYSCALL_STATS=1` (KSTAT `ticks=`
+   must be ~6400 per 10 s: the interrupt flag uses a high-resolution waitable timer because
+   Windows 11 can ignore `timeBeginPeriod(1)` for a windowless process, which made `Sleep(1)`
+   last 15.6 ms).
+4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
+   (no input) the music stream stops after about 335 s of audio time, only sparse key-on
+   sounds follow, and from about 495 s the output is digital silence. The IOP side stays alive
+   (`MOH_AUDIO_LOG=1`: about 94 sound ticks/s, every tick answered, no timeouts, no drops); the
+   game simply stops issuing key-ons and set-switch commands. Probably game state (the player
+   stays in the parachute drop, with no world), not the audio pipeline; not confirmed.
+5. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
    the copies inside the `.VIV` archives, so this is expected, not missing data.
 
 ## Compared with downhill-revived
