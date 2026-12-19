@@ -22,6 +22,19 @@ input is read, and every menu step needs 3 to 5 s; timing varies with host CPU l
 - `tools/extra_entries.txt`: hex addresses of entries found at runtime, added by the analyzer.
 - The dispatcher's FATAL now prints all GPRs and 128 bytes at a0/s0-s7, and writes `crash.log`.
 
+## Memory card
+
+`hle/memcard.c` emulates MCSERV (SIF RPC server `0x80000400`) for the game's libmc
+(`0x004AE2A0`..`0x004AF550`): init (`0xFE`), getInfo, open/mkdir, close, seek, read, write,
+flush, chdir, getDir, setFileInfo, delete and format. Slot 1 holds a formatted 8 MB PS2 card
+stored as plain files in `<exe dir>/memcard/slot0/` (override the parent folder with
+`MOH_MEMCARD_DIR`); slot 2 is empty. A profile save writes
+`BASLUS-21597<name>/{iconlist.ico, icon.sys, BASLUS-21597<name>}`.
+
+In the profile dialogs ("Do you want to save your profile?") the highlighted option is confirmed
+with CROSS; the CIRCLE=Yes rule only holds for dialogs that show button icons. When the host is
+loaded, hold buttons longer (`press cross 1000`): a 200 ms press can fall between game frames.
+
 ## Open blockers
 
 1. Crash after the difficulty screen: `FATAL: unmapped indirect call target 0x27BDFFC0

@@ -47,6 +47,7 @@ def main():
         os.path.join(ROOT, "hle", "kernel.c"),
         os.path.join(ROOT, "hle", "iso9660.c"),
         os.path.join(ROOT, "hle", "sif.c"),
+        os.path.join(ROOT, "hle", "memcard.c"),
         os.path.join(ROOT, "gs", "gs.c"),
         os.path.join(ROOT, "gs", "vif1.c"),
         os.path.join(ROOT, "gs", "vu1.c"),
