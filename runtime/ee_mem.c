@@ -42,7 +42,7 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
     SprDmaChan *c = &g_dma_spr[ch];
     int to_spr = (ch == 1);
     uint32_t mode = (c->chcr >> 2) & 3u;
-    if (mode == 0) { /* normal */
+    if (mode == 0 || mode == 2) { /* normal; interleave (2) is done as normal, as fmv's ipu.c did */
         spr_dma_copy(ctx, to_spr, c->madr, c->sadr, c->qwc & 0xFFFFu);
         c->madr += (c->qwc & 0xFFFFu) * 16u;
         c->sadr += (c->qwc & 0xFFFFu) * 16u;
@@ -53,6 +53,8 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
             c->madr += (c->qwc & 0xFFFFu) * 16u;
             c->sadr += (c->qwc & 0xFFFFu) * 16u;
         }
+        int asp = (int)((c->chcr >> 4) & 3u); /* CHCR.ASP: call stack depth (ASR0/ASR1) */
+        uint32_t asr[2] = { 0, 0 };
         for (int guard = 0; guard < 4096; guard++) {
             uint32_t tagp = c->tadr;
             uint64_t tag = ee_rd64(ctx, tagp);
@@ -62,7 +64,7 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
                 spr_dma_copy(ctx, 1, tagp, c->sadr, 1);
                 c->sadr += 16u;
             }
-            uint32_t data = (id == 1 || id == 2 || id == 7) ? tagp + 16u : addr;
+            uint32_t data = (id == 1 || id == 2 || id == 5 || id == 6 || id == 7) ? tagp + 16u : addr;
             spr_dma_copy(ctx, 1, data, c->sadr, qwc);
             c->sadr += qwc * 16u;
             c->madr = data + qwc * 16u;
@@ -70,13 +72,18 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
             if (id == 1) c->tadr = data + qwc * 16u;          /* cnt */
             else if (id == 2) c->tadr = addr;                 /* next */
             else if (id == 3 || id == 4) c->tadr = tagp + 16u; /* ref / refs */
-            else {                                            /* refe / end / call / ret */
-                if (id == 5 || id == 6) {
+            else if (id == 5) {                               /* call: push the next tag address */
+                if (asp >= 2) {
                     static int warn_cr = 0;
-                    if (warn_cr++ < 4) fprintf(stderr, "[DMA-SPR] toSPR call/ret tag not supported (tag=0x%016llX)\n", (unsigned long long)tag);
+                    if (warn_cr++ < 4) fprintf(stderr, "[DMA-SPR] toSPR call with full ASR stack (tag=0x%016llX)\n", (unsigned long long)tag);
+                    break;
                 }
-                break;
-            }
+                asr[asp++] = data + qwc * 16u;
+                c->tadr = addr;
+            } else if (id == 6) {                             /* ret: pop, or end at depth 0 */
+                if (asp == 0) break;
+                c->tadr = asr[--asp];
+            } else break;                                     /* refe / end */
             if ((c->chcr & 0x80u) && (tag & 0x80000000u)) break; /* TIE + IRQ */
         }
         c->qwc = 0;
