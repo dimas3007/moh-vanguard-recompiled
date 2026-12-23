@@ -120,6 +120,13 @@ static uint32_t *vu_mapped_word(uint32_t phys) {
         default: return (uint32_t *)(void *)((uint8_t *)g_vu1.mem + off);
     }
 }
+static void vu_mapped_write(uint32_t phys, const uint8_t *src, uint32_t bytes) {
+    switch ((phys >> 14) & 3u) { /* program memory goes through write_code, which drops cached decodes */
+        case 0:  vu0_write_code(phys & 0xFFCu, src, bytes); break;
+        case 2:  vu1_write_code(phys & 0x3FFCu, src, bytes); break;
+        default: memcpy(vu_mapped_word(phys), src, bytes); break;
+    }
+}
 #define IS_VU_MAPPED(phys) (((phys) & 0xFFFF0000u) == 0x11000000u)
 
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
@@ -297,7 +304,7 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
         if (reg == 0x30u) { g_timers[idx].hold = val & 0xFFFFu; return; }
     }
 
-    if (IS_VU_MAPPED(phys)) { *vu_mapped_word(phys) = val; return; }
+    if (IS_VU_MAPPED(phys)) { vu_mapped_write(phys, (const uint8_t *)&val, 4); return; }
 
     /* VIF0 (0x10003800) and VIF1 (0x10003C00) registers */
     if ((phys & 0xFFFFFF00u) == 0x10003800u) { vif0_wr32(phys, val); return; }
@@ -410,7 +417,7 @@ void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
         gs_priv_wr64(phys, val);
         return;
     }
-    if (IS_VU_MAPPED(phys)) { memcpy(vu_mapped_word(phys & ~7u), &val, 8); return; }
+    if (IS_VU_MAPPED(phys)) { vu_mapped_write(phys & ~7u, (const uint8_t *)&val, 8); return; }
     static int warn_cnt = 0;
     if (warn_cnt++ < 16) {
         fprintf(stderr, "[MMIO] wr64 0x%08X <- 0x%016llX\n", addr, (unsigned long long)val);

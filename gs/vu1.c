@@ -105,8 +105,12 @@ static void vu1_print_stats(void) {
     fflush(stdout);
 }
 
+/* Operand analysis of each instruction pair, valid until its program word is rewritten */
+static uint8_t g_reads_valid[VU_PC_MASK + 1u];
+
 void vu1_init(void) {
     memset(&g_vu1, 0, sizeof(g_vu1));
+    memset(g_reads_valid, 0, sizeof(g_reads_valid));
     g_vu1.vf[0].f[0] = 0.0f;
     g_vu1.vf[0].f[1] = 0.0f;
     g_vu1.vf[0].f[2] = 0.0f;
@@ -117,6 +121,7 @@ void vu1_init(void) {
 }
 
 void vu1_write_code(uint32_t byte_addr, const uint8_t *src, uint32_t bytes) {
+    for (uint32_t a = byte_addr & ~7u; a < byte_addr + bytes; a += 8u) g_reads_valid[(a >> 3) & VU_PC_MASK] = 0;
     for (uint32_t i = 0; i < bytes; i++) {
         g_vu1.code[(byte_addr + i) & VU_CODE_MASK] = src[i];
     }
@@ -142,11 +147,19 @@ static inline uint32_t vu1_as_u(float f) {
     return u;
 }
 
+/* Masked register / memory copy with whole-vector stores: lane stores followed by a vector load
+ * of the same register defeat store forwarding. */
+static inline void vu1_copy(Vu1Reg *dst, const float *src, uint32_t dest) {
+#define L(b) { (b) & 8 ? -1 : 0, (b) & 4 ? -1 : 0, (b) & 2 ? -1 : 0, (b) & 1 ? -1 : 0 }
+    static const int32_t mask[16][4] = { L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7),
+                                         L(8), L(9), L(10), L(11), L(12), L(13), L(14), L(15) };
+#undef L
+    __m128i m = _mm_loadu_si128((const __m128i *)(const void *)mask[dest & 15u]);
+    _mm_storeu_ps(dst->f, vuf_select(m, _mm_loadu_ps(src), _mm_loadu_ps(dst->f)));
+}
+
 static inline void vu1_enforce_zero(void) {
-    g_vu1.vf[0].f[0] = 0.0f;
-    g_vu1.vf[0].f[1] = 0.0f;
-    g_vu1.vf[0].f[2] = 0.0f;
-    g_vu1.vf[0].f[3] = 1.0f;
+    _mm_storeu_ps(g_vu1.vf[0].f, _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f));
     g_vu1.vi[0] = 0;
 }
 
@@ -222,13 +235,13 @@ static void vu1_commit_upper(void) {
     if (w->kind == 1 || w->kind == 3) {
         if (w->idx != 0) {
             uint64_t rdy = g_vu1.cycle + 4u;
+            vu1_copy(&g_vu1.vf[w->idx], w->val.f, w->dest);
             for (int i = 0; i < 4; i++) if (w->dest & (8u >> i)) {
-                g_vu1.vf[w->idx].u[i] = w->val.u[i];
                 g_vu1.vf_ready[w->idx][i] = rdy;
             }
         }
     } else if (w->kind == 2) {
-        for (int i = 0; i < 4; i++) if (w->dest & (8u >> i)) g_vu1.acc.u[i] = w->val.u[i];
+        vu1_copy(&g_vu1.acc, w->val.f, w->dest);
     } else if (w->kind == 4) {
         g_vu1.clip_int = w->clip;
         vu1_flags_push();
@@ -247,6 +260,8 @@ typedef struct {
     uint8_t  nvi;
     uint8_t  qwait;     /* needs FDIV unit idle (DIV/SQRT/RSQRT/WAITQ) */
     uint8_t  pwait;     /* needs EFU idle */
+    uint8_t  drop_vf;   /* VF register written by both halves (0 = none): the lower write is dropped */
+    uint8_t  lower_nop; /* MOVE with an empty dest or to vf0 */
 } Vu1Reads;
 
 static inline void rd_vf(Vu1Reads *r, uint32_t reg, uint32_t mask) {
@@ -580,9 +595,13 @@ static uint32_t vu1_lower_vf_write(uint32_t lo) {
     }
 }
 
-/* VF register the staged upper result writes (0 = none). */
-static inline uint32_t vu1_upper_vf_write(void) {
-    return (g_up_wb.kind == 1 || g_up_wb.kind == 3) ? g_up_wb.idx : 0u;
+/* VF register an upper instruction writes (0 = none). */
+static uint32_t vu1_upper_vf_write(uint32_t up) {
+    uint32_t fn = up & 0x3Fu;
+    if (fn < 0x30u) return (up >> 6) & 0x1Fu;
+    if (fn < 0x3Cu) return 0;
+    uint32_t op = ((up >> 6) & 0x1Fu) * 4u + (fn & 3u);
+    return ((op >= 0x10u && op <= 0x17u) || op == 0x1Du) ? (up >> 16) & 0x1Fu : 0u; /* ITOF/FTOI/ABS */
 }
 
 /* Returns 1 if a branch is taken (target in *branch_pc). link = value BAL/JALR store. */
@@ -619,7 +638,7 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                 uint32_t ftf = (lo >> 23) & 3u;
                 switch (op2) {
                     case 0x30: /* MOVE */
-                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = g_vu1.vf[fs].u[i]; vu1_vf_written(ft, dest); }
+                        if (ft != 0) { vu1_copy(&g_vu1.vf[ft], g_vu1.vf[fs].f, dest); vu1_vf_written(ft, dest); }
                         break;
                     case 0x31: /* MR32 */
                         if (ft != 0) {
@@ -630,14 +649,14 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         break;
                     case 0x34: { /* LQI */
                         uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
-                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
+                        if (ft != 0) { vu1_copy(&g_vu1.vf[ft], VU_MEM(addr).f, dest); vu1_vf_written(ft, dest); }
                         vu1_backup_vi(fs);
                         g_vu1.vi[fs & 15]++;
                         break;
                     }
                     case 0x35: { /* SQI */
                         uint32_t addr = g_vu1.vi[ft & 15] & VU_QW_MASK;
-                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
+                        vu1_copy(&VU_MEM(addr), g_vu1.vf[fs].f, dest);
                         vu1_backup_vi(ft);
                         g_vu1.vi[ft & 15]++;
                         break;
@@ -647,7 +666,7 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         g_vu1.vi[fs & 15]--;
                         if ((fs & 15) == 0) g_vu1.vi[0] = 0;
                         uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
-                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
+                        if (ft != 0) { vu1_copy(&g_vu1.vf[ft], VU_MEM(addr).f, dest); vu1_vf_written(ft, dest); }
                         break;
                     }
                     case 0x37: { /* SQD */
@@ -655,7 +674,7 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         g_vu1.vi[ft & 15]--;
                         if ((ft & 15) == 0) g_vu1.vi[0] = 0;
                         uint32_t addr = g_vu1.vi[ft & 15] & VU_QW_MASK;
-                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
+                        vu1_copy(&VU_MEM(addr), g_vu1.vf[fs].f, dest);
                         break;
                     }
                     case 0x38: { /* DIV */
@@ -788,12 +807,12 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
     switch (op) {
         case 0x00: { /* LQ */
             uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & VU_QW_MASK;
-            if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
+            if (ft != 0) { vu1_copy(&g_vu1.vf[ft], VU_MEM(addr).f, dest); vu1_vf_written(ft, dest); }
             break;
         }
         case 0x01: { /* SQ */
             uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[ft & 15] + sext11(lo)) & VU_QW_MASK;
-            for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
+            vu1_copy(&VU_MEM(addr), g_vu1.vf[fs].f, dest);
             break;
         }
         case 0x04: { /* ILW: last enabled lane (w > z > y > x) wins */
@@ -968,21 +987,32 @@ void vu1_run(uint32_t start_pc, int is_continue) {
         if (g_vu_stats && (up & 0x18000000u)) g_st_ev[EV_DTBIT]++; /* D/T: only act with FBRST DE/TE, ignored */
 
         /* Issue: one cycle, plus stalls for operands still in the FMAC / load pipeline */
+        static Vu1Reads cache[VU_PC_MASK + 1u];
+        Vu1Reads *rp = &cache[pc];
         uint64_t before = g_vu1.cycle;
         g_vu1.cycle++;
         {
-            Vu1Reads rd;
-            memset(&rd, 0, sizeof(rd));
-            vu1_upper_reads(up, &rd);
-            if (!i_bit) vu1_lower_reads(lo, &rd);
+            if (!g_reads_valid[pc]) {
+                memset(rp, 0, sizeof(*rp));
+                vu1_upper_reads(up, rp);
+                if (!i_bit) {
+                    uint32_t uvf = vu1_upper_vf_write(up);
+                    vu1_lower_reads(lo, rp);
+                    if (uvf != 0 && vu1_lower_vf_write(lo) == uvf) rp->drop_vf = (uint8_t)uvf;
+                    rp->lower_nop = (lo & 0xFE0007FFu) == 0x8000033Cu && ((lo & 0x01E00000u) == 0 || (lo & 0x001F0000u) == 0);
+                }
+                g_reads_valid[pc] = 1;
+            }
             uint64_t need = g_vu1.cycle;
-            for (int k = 0; k < rd.nvf; k++)
-                for (int l = 0; l < 4; l++)
-                    if ((rd.vfm[k] & (8u >> l)) && g_vu1.vf_ready[rd.vf[k]][l] > need) need = g_vu1.vf_ready[rd.vf[k]][l];
-            for (int k = 0; k < rd.nvi; k++)
-                if (g_vu1.vi_ready[rd.vi[k]] > need) need = g_vu1.vi_ready[rd.vi[k]];
-            if (rd.qwait && g_vu1.q_busy && g_vu1.q_ready > need) need = g_vu1.q_ready;
-            if (rd.pwait && g_vu1.p_busy && g_vu1.p_ready > need) need = g_vu1.p_ready;
+            for (int k = 0; k < rp->nvf; k++)
+                for (int l = 0; l < 4; l++) {
+                    uint64_t t = (rp->vfm[k] & (8u >> l)) ? g_vu1.vf_ready[rp->vf[k]][l] : 0;
+                    need = t > need ? t : need;
+                }
+            for (int k = 0; k < rp->nvi; k++)
+                if (g_vu1.vi_ready[rp->vi[k]] > need) need = g_vu1.vi_ready[rp->vi[k]];
+            if (rp->qwait && g_vu1.q_busy && g_vu1.q_ready > need) need = g_vu1.q_ready;
+            if (rp->pwait && g_vu1.p_busy && g_vu1.p_ready > need) need = g_vu1.p_ready;
             if (need > g_vu1.cycle) {
                 if (g_vu_stats) { g_st_ev[EV_STALLS]++; g_st_ev[EV_STALL_CYC] += need - g_vu1.cycle; }
                 g_vu1.cycle = need;
@@ -1000,11 +1030,11 @@ void vu1_run(uint32_t start_pc, int is_continue) {
 
         if (i_bit) {
             g_vu1.i_reg = vu1_as_f(lo);
-        } else {
+        } else if (!rp->lower_nop) {
             /* Upper and lower write the same VF: the lower VF write is dropped, other effects of
              * the lower instruction (LQI/LQD VI update) remain (PCSX2 microVU noWriteVF) */
-            uint32_t uvf = vu1_upper_vf_write();
-            int nowrite = uvf != 0 && vu1_lower_vf_write(lo) == uvf;
+            uint32_t uvf = rp->drop_vf;
+            int nowrite = uvf != 0;
             Vu1Reg keep_vf;
             uint64_t keep_rdy[4];
             if (nowrite) {
