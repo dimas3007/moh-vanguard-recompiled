@@ -18,9 +18,10 @@
  *   CSR.VSINT / CSR.FIELD: from the guest VBLANK clock (moh_vblank_index), not from the GS.
  *   VRAM (TRXDIR = 1, read by VIF1 DMA with DIR = 0): gs_local_to_host drains the FIFO first.
  * GS interrupts (INTC cause 0) are not raised: the game masks all of them in IMR (0xFF00).
- * The worker thread runs the existing synchronous entry points (gs_gif_feed_sync, gs_gif_feed_packet_sync,
- * gs_priv_wr64_sync) with the game thread's MXCSR (round toward zero, FTZ, DAZ), so the
- * rasterizer output is unchanged.
+ * The worker thread runs the existing synchronous entry points (gs_gif_feed_sync,
+ * gs_gif_feed_packet_sync, gs_priv_wr64_sync) with the game thread's MXCSR (round toward zero,
+ * FTZ, DAZ), so the rasterizer output is unchanged. It is the producer of the banded rasterizer
+ * threads in gs.c, which take over its rounding mode.
  *
  * Back-pressure: at most MOH_GS_MAX_FLIPS DISPFB2 writes may wait in the FIFO, so the EE runs at
  * most about one frame ahead of the GS (as on hardware, where EAGL waits for the previous
@@ -32,6 +33,7 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdatomic.h>
 #include "gs.h"
 
 /* Synchronous implementations (gs/gs.c). */
@@ -48,8 +50,13 @@ typedef struct { uint32_t type, qwc, phys, pad; uint64_t val, pad2; } GqHdr; /* 
 static int g_async = -1;
 static int g_log;                     /* MOH_GS_ASYNC_LOG: per-frame worker busy time, EE waits */
 static uint8_t *g_q;
-static uint64_t g_wr, g_rd;           /* monotonic byte positions, guarded by g_lock */
-static int g_flips_pending;
+/* Monotonic byte positions. One producer (the game thread) advances g_wr, one consumer (the GS
+ * thread) advances g_rd; a level frame queues thousands of small packets, so the lock and the
+ * condition variables are only used when a side actually sleeps (the sequentially consistent
+ * sleeper flags close the race between "nothing to do" and "going to sleep"). */
+static _Atomic uint64_t g_wr, g_rd;
+static _Atomic int g_flips_pending;
+static _Atomic int g_worker_sleeps, g_waiters;
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_cv_data = CONDITION_VARIABLE_INIT;
 static CONDITION_VARIABLE g_cv_space = CONDITION_VARIABLE_INIT;
@@ -81,101 +88,95 @@ static void note_wait(LARGE_INTEGER t0) {
     g_waits++;
 }
 
-/* Enqueue one record (header + payload of qwc qwords). Blocks while the FIFO is full. */
+static int gq_ready(uint64_t need, int flip) {
+    if (flip && atomic_load(&g_flips_pending) >= MOH_GS_MAX_FLIPS) return 0;
+    return atomic_load_explicit(&g_wr, memory_order_relaxed) + need - atomic_load(&g_rd) <= GQ_SIZE;
+}
+
+/* Block the calling thread until the FIFO has drained up to position `target`. */
+static void gq_wait_drain(uint64_t target) {
+    if (atomic_load(&g_rd) >= target) return;
+    AcquireSRWLockExclusive(&g_lock);
+    atomic_fetch_add(&g_waiters, 1);
+    while (atomic_load(&g_rd) < target) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
+    atomic_fetch_sub(&g_waiters, 1);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+/* Enqueue one record (header + payload of qwc qwords). Blocks while the FIFO is full, and a flip
+ * while MOH_GS_MAX_FLIPS earlier flips are still queued. */
 static void gq_push(uint32_t type, const uint8_t *data, uint32_t qwc, uint32_t phys, uint64_t val) {
-    uint32_t bytes = (uint32_t)sizeof(GqHdr) + qwc * 16u;
-    bytes = (bytes + 31u) & ~31u;
-    if (bytes > GQ_SIZE / 2) { /* larger than the FIFO can take: drain, then run it here */
+    uint32_t bytes = ((uint32_t)sizeof(GqHdr) + qwc * 16u + 31u) & ~31u;
+    if (qwc > GQ_SIZE / 64u) { /* larger than the FIFO can take: drain, then run it here */
         LARGE_INTEGER t0 = qpc();
-        AcquireSRWLockExclusive(&g_lock);
-        while (g_rd != g_wr) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
-        ReleaseSRWLockExclusive(&g_lock);
+        gq_wait_drain(atomic_load(&g_wr));
         note_wait(t0);
         if (type == GQ_PACKET) gs_gif_feed_packet_sync(data, qwc); else gs_gif_feed_sync(data, qwc);
         return;
     }
-    AcquireSRWLockExclusive(&g_lock);
-    int waited = 0;
-    LARGE_INTEGER t0 = qpc();
-    for (;;) {
-        uint32_t pos = (uint32_t)(g_wr & (GQ_SIZE - 1u));
-        uint32_t tail = GQ_SIZE - pos;
-        uint64_t need = bytes + (tail < bytes ? tail : 0u);
-        int flip_block = (type == GQ_PRIV && phys == 0x12000090u && g_flips_pending >= MOH_GS_MAX_FLIPS);
-        if (g_wr + need - g_rd <= GQ_SIZE && !flip_block) {
-            if (tail < bytes) { /* skip the end of the buffer */
-                GqHdr *w = (GqHdr *)(g_q + pos);
-                w->type = GQ_WRAP;
-                w->qwc = tail;
-                g_wr += tail;
-            }
-            break;
-        }
-        waited = 1;
-        SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
-    }
-    if (type == GQ_PRIV && phys == 0x12000090u) g_flips_pending++;
-    uint8_t *dst = g_q + (uint32_t)(g_wr & (GQ_SIZE - 1u));
-    ReleaseSRWLockExclusive(&g_lock);
-    if (waited) {
+    uint64_t wr = atomic_load_explicit(&g_wr, memory_order_relaxed);
+    uint32_t pos = (uint32_t)(wr & (GQ_SIZE - 1u));
+    uint32_t skip = GQ_SIZE - pos < bytes ? GQ_SIZE - pos : 0u; /* the record does not fit before the end */
+    int flip = (type == GQ_PRIV && phys == 0x12000090u);
+    if (!gq_ready(bytes + skip, flip)) {
+        LARGE_INTEGER t0 = qpc();
+        AcquireSRWLockExclusive(&g_lock);
+        atomic_fetch_add(&g_waiters, 1);
+        while (!gq_ready(bytes + skip, flip)) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
+        atomic_fetch_sub(&g_waiters, 1);
+        ReleaseSRWLockExclusive(&g_lock);
         note_wait(t0);
-        if (g_log) {
-            static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
-            LARGE_INTEGER t1 = qpc();
-            printf("[GSQ] EE waited %.1f ms (%s) t=%lu\n", (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart,
-                   (type == GQ_PRIV && phys == 0x12000090u) ? "flip" : "space", (unsigned long)GetTickCount());
-        }
     }
-    /* The worker never reads past g_wr, so the record can be written outside the lock. */
+    if (skip) {
+        GqHdr *w = (GqHdr *)(g_q + pos);
+        w->type = GQ_WRAP;
+        w->qwc = skip;
+        wr += skip;
+    }
+    uint8_t *dst = g_q + (uint32_t)(wr & (GQ_SIZE - 1u));
     GqHdr *h = (GqHdr *)dst;
     h->type = type;
     h->qwc = qwc;
     h->phys = phys;
     h->val = val;
     if (qwc) memcpy(dst + sizeof(GqHdr), data, (size_t)qwc * 16u);
-    AcquireSRWLockExclusive(&g_lock);
-    g_wr += bytes;
-    ReleaseSRWLockExclusive(&g_lock);
-    WakeConditionVariable(&g_cv_data);
+    if (flip) atomic_fetch_add(&g_flips_pending, 1);
+    atomic_store(&g_wr, wr + bytes); /* publishes the record */
+    if (atomic_load(&g_worker_sleeps)) {
+        AcquireSRWLockExclusive(&g_lock);
+        ReleaseSRWLockExclusive(&g_lock);
+        WakeConditionVariable(&g_cv_data);
+    }
 }
 
 static DWORD WINAPI gs_worker(LPVOID p) {
     (void)p;
-    ee_fpu_set_host_mode(); /* same MXCSR as the game thread, which ran the rasterizer before */
+    ee_fpu_set_host_mode();
     uint64_t rd = 0;
     LARGE_INTEGER f, busy0, idle_acc = {0}, busy_acc = {0};
     QueryPerformanceFrequency(&f);
     for (;;) {
-        AcquireSRWLockExclusive(&g_lock);
         LARGE_INTEGER i0 = qpc();
-        while (g_wr == rd) SleepConditionVariableSRW(&g_cv_data, &g_lock, INFINITE, 0);
-        uint64_t end = g_wr;
-        ReleaseSRWLockExclusive(&g_lock);
+        for (int spin = 0; spin < 500 && atomic_load(&g_wr) == rd; spin++) YieldProcessor();
+        if (atomic_load(&g_wr) == rd) {
+            AcquireSRWLockExclusive(&g_lock);
+            atomic_store(&g_worker_sleeps, 1);
+            while (atomic_load(&g_wr) == rd) SleepConditionVariableSRW(&g_cv_data, &g_lock, INFINITE, 0);
+            atomic_store(&g_worker_sleeps, 0);
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+        uint64_t end = atomic_load(&g_wr);
         busy0 = qpc();
         idle_acc.QuadPart += busy0.QuadPart - i0.QuadPart;
         while (rd < end) {
             const GqHdr *h = (const GqHdr *)(g_q + (uint32_t)(rd & (GQ_SIZE - 1u)));
-            uint32_t bytes;
+            uint32_t bytes = ((uint32_t)sizeof(GqHdr) + h->qwc * 16u + 31u) & ~31u;
             int flip = 0;
             switch (h->type) {
-                case GQ_WRAP: bytes = h->qwc; break;
-                case GQ_FEED:
-                    gs_gif_feed_sync((const uint8_t *)(h + 1), h->qwc);
-                    bytes = ((uint32_t)sizeof(GqHdr) + h->qwc * 16u + 31u) & ~31u;
-                    break;
-                case GQ_PACKET:
-                    gs_gif_feed_packet_sync((const uint8_t *)(h + 1), h->qwc);
-                    bytes = ((uint32_t)sizeof(GqHdr) + h->qwc * 16u + 31u) & ~31u;
-                    break;
-                case GQ_PRIV:
-                    gs_priv_wr64_sync(h->phys, h->val);
-                    flip = (h->phys == 0x12000090u);
-                    bytes = 32u;
-                    break;
-                default:
-                    printf("[GS] async FIFO corrupt (type %u)\n", h->type);
-                    bytes = 32u;
-                    break;
+                case GQ_WRAP:   bytes = h->qwc; break;
+                case GQ_FEED:   gs_gif_feed_sync((const uint8_t *)(h + 1), h->qwc); break;
+                case GQ_PACKET: gs_gif_feed_packet_sync((const uint8_t *)(h + 1), h->qwc); break;
+                default:        gs_priv_wr64_sync(h->phys, h->val); flip = (h->phys == 0x12000090u); break;
             }
             rd += bytes;
             if (flip && g_log) {
@@ -186,11 +187,13 @@ static DWORD WINAPI gs_worker(LPVOID p) {
                        (double)idle_acc.QuadPart * 1000.0 / (double)f.QuadPart, (unsigned long)GetTickCount());
                 busy_acc.QuadPart = idle_acc.QuadPart = 0;
             }
-            AcquireSRWLockExclusive(&g_lock);
-            g_rd = rd;
-            if (flip) g_flips_pending--;
-            ReleaseSRWLockExclusive(&g_lock);
-            WakeAllConditionVariable(&g_cv_space);
+            if (flip) atomic_fetch_sub(&g_flips_pending, 1);
+            atomic_store(&g_rd, rd);
+            if (atomic_load(&g_waiters)) {
+                AcquireSRWLockExclusive(&g_lock);
+                ReleaseSRWLockExclusive(&g_lock);
+                WakeAllConditionVariable(&g_cv_space);
+            }
         }
         LARGE_INTEGER b1 = qpc();
         busy_acc.QuadPart += b1.QuadPart - busy0.QuadPart;
@@ -241,10 +244,7 @@ void gs_priv_wr64(uint32_t phys, uint64_t val) {
 /* Wait until the GS has processed everything queued so far (screenshots, shutdown). */
 void gs_async_sync(void) {
     if (g_async <= 0) return;
-    AcquireSRWLockExclusive(&g_lock);
-    uint64_t target = g_wr;
-    while (g_rd < target) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
-    ReleaseSRWLockExclusive(&g_lock);
+    gq_wait_drain(atomic_load(&g_wr));
 }
 
 void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc); /* gs/gs.c */

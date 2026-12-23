@@ -287,14 +287,28 @@ static void moh_hw_timebase(LARGE_INTEGER *now) {
 #define MOH_VB_CATCHUP_PERIODS 60
 static uint64_t g_vb_dropped = 0; /* periods skipped after long stalls */
 
-/* VBLANKs since boot by the guest clock, including those due but not delivered yet (interrupts
- * disabled, no poll): CSR.VSINT is set by the CRTC whether or not the EE takes the interrupt. */
+static LONGLONG g_vb_delivered_at = 0;   /* when the last VBLANK start interrupt was delivered */
+
+/* CSR.VSINT / CSR.FIELD clock: number of vertical syncs the GS has signalled since boot. The GS
+ * raises VSINT and swaps FIELD about 3.5 HBLANKs after the VBLANK start interrupt (PCSX2
+ * Counters.cpp GSVSync). The game depends on the order: the frame limiter leaves its loop on the
+ * VBLANK start interrupt, then the buffer swap (0x003250D0) clears VSINT and waits until it is set
+ * again. With both at the same instant the swap waits for the next VBLANK and every frame
+ * takes 3 VBLANKs instead of 2. VBLANK interrupts are delivered up to ~1 ms after they are due
+ * (host timer), so the delay counts from the delivery; if the EE cannot take the interrupt
+ * (disabled, or inside a handler) VSINT follows the due time. */
 uint64_t moh_vblank_index(void) {
+    static uint64_t last = 0;
     LARGE_INTEGER now;
     moh_hw_timebase(&now);
     LONGLONG period = g_qpf.QuadPart * 1001 / 60000;
-    LONGLONG late = now.QuadPart - g_next_vb.QuadPart;
-    return g_pump_vblanks + g_vb_dropped + (late >= 0 ? 1u + (uint64_t)(late / period) : 0u);
+    LONGLONG delay = g_qpf.QuadPart * 7 / (2 * 15734);
+    LONGLONG late = now.QuadPart - g_next_vb.QuadPart - delay;
+    uint64_t n = g_pump_vblanks + g_vb_dropped;
+    if (late >= 0) n += 1u + (uint64_t)(late / period);
+    else if (n && now.QuadPart - g_vb_delivered_at < delay) n--;
+    if (n > last) last = n;
+    return last;
 }
 
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
@@ -312,6 +326,11 @@ static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
             g_next_vb.QuadPart = now.QuadPart + period;
         }
         g_pump_vblanks++;
+        {
+            LARGE_INTEGER t;
+            QueryPerformanceCounter(&t);
+            g_vb_delivered_at = t.QuadPart;
+        }
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
