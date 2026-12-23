@@ -59,8 +59,8 @@ typedef struct {
     int      p_busy;
     /* FMAC/load latency (4 cycles): cycle at which each VF lane / VI register can be read
      * without stalling. Stalls advance 'cycle', which moves Q/P/flag visibility. */
-    uint64_t vf_ready[32][4];
-    uint64_t vi_ready[16];
+    uint32_t vf_ready[32][4] __attribute__((aligned(16))); /* counted from the start of the run */
+    uint32_t vi_ready[16];
     /* Integer branch quirk: a conditional branch directly after an IALU write of its
      * operand reads the value from before the write. */
     uint32_t vi_bak_cycles;
