@@ -159,15 +159,15 @@ class Gen:
         self.ad(0x14 + ctx, r.randrange(2) | (r.randrange(2) << 5) | (r.randrange(6) << 6) |
                 ((r.choice([0, 16, 0xFF0, 0xFC0]) & 0xFFF) << 32))
 
-    def texture(self, bp, bw, psm, lw, lh, ctx=0):
+    def texture(self, bp, bw, psm, lw, lh, ctx=0, clut=None):
         """TEX0 for a texture at bp; indexed formats load a CLUT from a random palette."""
         r = self.r
         tfx = r.choice([0, 0, 0, 1, 2, 3])
         if psm in INDEXED:
             cpsm = r.choice([0, 0, 2, 0xA])
             csa = r.randrange(16) if psm in (0x14, 0x24, 0x2C) else 0
-            self.tex0(bp, bw, psm, lw, lh, r.randrange(2), tfx, r.choice(self.cluts), cpsm,
-                      0, csa, r.choice([1, 1, 1, 2, 3, 4, 5, 0]), ctx)
+            self.tex0(bp, bw, psm, lw, lh, r.randrange(2), tfx, clut or r.choice(self.cluts), cpsm,
+                      0, csa, 1 if clut else r.choice([1, 1, 1, 2, 3, 4, 5, 0]), ctx)
         else:
             self.tex0(bp, bw, psm, lw, lh, r.randrange(2), tfx, ctx=ctx)
         self.clamp(ctx)
@@ -297,6 +297,9 @@ class Gen:
                 self.ad(0x47, 0x30000)
                 self.prims(4, 64, 32, 8, (3, 6))
                 self.scissor(0, 255, 0, 223)
+                self.frame(b, 4, fmt)
+                self.texture(self.pages[-1] * 32, 4, r.choice(INDEXED), 7, 7, clut=c)
+                self.prims(2, 256, 224, r.choice([0x10, 0x110]), (3, 6), 1.0)
             elif k == 2:
                 self.local_copy()
             a, b = b, a
@@ -389,10 +392,16 @@ def main():
     d = os.path.abspath(opt["--dir"])
     os.makedirs(d, exist_ok=True)
     exe = {}
-    for name, src in (("old", old), ("new", os.path.abspath(opt["--new"]))):
+    for name, src in (("old", old), ("new", os.path.abspath(opt["--new"])),
+                      ("small", os.path.abspath(opt["--new"]))):
         exe[name] = os.path.join(d, "replay_%s.exe" % name)
-        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsreplay.py"), "--gs", src, "--out", exe[name]], check=True)
-    variants = [("t0", "0", []), ("sim4a", "4", ["-sim", "1"]), ("sim4d", "4", ["-sim", "2"]), ("sim3d", "3", ["-sim", "2"]),
+        env = dict(os.environ)
+        if name == "small":
+            env["MOH_EXTRA_CFLAGS"] = env.get("MOH_EXTRA_CFLAGS", "") + " -DGS_QCAP=37u -DGS_ARENA_CAP=2900u"
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsreplay.py"), "--gs", src, "--out", exe[name]],
+                       check=True, env=env)
+    variants = [("t0", "0", []), ("small4a", "4", ["-sim", "1"]), ("small4d", "4", ["-sim", "2"]),
+                ("small3", "3", []), ("sim4a", "4", ["-sim", "1"]), ("sim4d", "4", ["-sim", "2"]), ("sim3d", "3", ["-sim", "2"]),
                 ("sim7a", "7", ["-sim", "1"]), ("sim8d", "8", ["-sim", "2"]), ("t2", "2", []), ("t3", "3", []),
                 ("t4", "4", []), ("t4r", "4", ["-restart", "3"]), ("t8", "8", [])]
     if opt["--variants"]:
@@ -413,7 +422,7 @@ def main():
         if rc or len(ref) != int(opt["--flips"]):
             print("seed %d: old replay failed rc=%d flips=%d" % (seed, rc, len(ref))); bad += 1; continue
         for name, t, extra in variants:
-            rc, got, tail = replay(exe["new"], t, extra)
+            rc, got, tail = replay(exe["small" if name.startswith("small") else "new"], t, extra)
             total += len(got)
             diff = [i for i in range(len(ref)) if i >= len(got) or got[i] != ref[i]]
             if rc or diff:

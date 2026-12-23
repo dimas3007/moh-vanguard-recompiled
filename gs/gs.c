@@ -1870,8 +1870,10 @@ typedef struct {
     GsVtx v[3];
 } GsCmd;
 
+#ifndef GS_QCAP /* tools/test/gsfuzz.py also tests tiny limits */
 #define GS_QCAP      16384u
 #define GS_ARENA_CAP (2u << 20)
+#endif
 static GsCmd   *g_q;
 static uint32_t g_qn;                  /* commands in the current batch (all published) */
 static uint8_t *g_arena;
