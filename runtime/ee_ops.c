@@ -94,6 +94,7 @@ int ee_cop2_cond(EEContext *ctx) {
 
 /* VU0 control registers 16..31 that EEContext does not hold: 16 status, 17 MAC, 18 clip,
  * 20 R, 21 I, 22 Q (mirrors ctx->vq). ee_exec_cop2 is in ee_cop2.h. */
+EEU128 g_vu0_mem[256]; /* VU0 data memory */
 uint32_t g_vu0_ctl[32] = { [20] = 0x3F800000u };
 
 void ee_cop2_warn_callms(uint32_t pc) {

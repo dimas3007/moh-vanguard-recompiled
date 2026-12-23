@@ -5,7 +5,9 @@
 #include <windows.h>
 #include "ee_mem.h"
 #include "gs.h"
+#include "vif0.h"
 #include "vif1.h"
+#include "vu1.h"
 #include "ipu.h"
 
 /* Guest EE RAM (32 MB) and scratchpad (16 KB); main() points ctx->ram / ctx->spr here. */
@@ -17,7 +19,17 @@ typedef struct {
     uint32_t chcr, madr, qwc, tadr, asr0, asr1;
 } DmaChan;
 
-static DmaChan g_dma_vif1, g_dma_gif;
+static DmaChan g_dma_vif0, g_dma_vif1, g_dma_gif;
+
+/* VU local memories in the EE map: VU0 code/data, VU1 code/data */
+static uint8_t *vu_mem_ptr(uint32_t phys) {
+    uint32_t o = phys & 0xFFFFu;
+    if (o < 0x1000u) return g_vu0_code + (o & ~3u);
+    if (o >= 0x4000u && o < 0x5000u) return (uint8_t *)g_vu0_mem + ((o - 0x4000u) & ~3u);
+    if (o >= 0x8000u && o < 0xC000u) return g_vu1.code + ((o - 0x8000u) & ~3u);
+    if (o >= 0xC000u) return (uint8_t *)g_vu1.mem + ((o - 0xC000u) & ~3u);
+    return NULL;
+}
 uint32_t g_dmac_stat = 0;
 
 /* DMAC channels 8 (fromSPR, 0x1000D000) and 9 (toSPR, 0x1000D400), run synchronously when
@@ -110,6 +122,7 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
     moh_fire_dmac(ctx, 8u + (uint32_t)ch);
 }
 
+#ifdef MOH_DBG_WATCH
 uint32_t g_dbg_watch_val = 0;
 static int g_dbg_watch_n = 0;
 __attribute__((constructor)) static void ee_dbg_watch_init(void) {
@@ -149,6 +162,8 @@ void ee_dbg_watch_hit(EEContext *ctx, uint32_t addr, const void *p, int kind) {
         }
     }
 }
+
+#endif /* MOH_DBG_WATCH */
 
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
 typedef struct {
@@ -257,6 +272,24 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
             case 0x80: return c->sadr;
             default: return 0;
         }
+    }
+
+    /* VIF0 registers and DMAC channel 0 */
+    if ((phys & 0xFFFFFE00u) == 0x10003800u) return vif0_rd32(phys);
+    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
+        switch (phys & 0xFFu) {
+            case 0x00: return g_dma_vif0.chcr;
+            case 0x10: return g_dma_vif0.madr;
+            case 0x20: return g_dma_vif0.qwc;
+            case 0x30: return g_dma_vif0.tadr;
+            default: return 0;
+        }
+    }
+    if ((phys & 0xFFFF0000u) == 0x11000000u) {
+        const uint8_t *p = vu_mem_ptr(phys);
+        uint32_t v = 0;
+        if (p) memcpy(&v, p, 4);
+        return v;
     }
 
     /* DMAC / INTC / VIF / GIF stub reads */
@@ -382,11 +415,26 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     /* DMAC Channel 0: VIF0 (0x10008000) & D_STAT (0x1000E010) */
     if (phys == 0x10008000u) {
         extern uint32_t g_dmac_stat;
-        { static int n0 = 0; if ((val & 0x100u) && (n0++ < 40 || (n0 % 1000) == 0)) fprintf(stderr, "[VIF0DMA] #%d chcr=0x%08X ra=0x%08X\n", n0, val, ctx->r[31].u32[0]); }
         if (val & 0x100u) {
+            vif0_dma_kick(ctx, val, &g_dma_vif0.madr, &g_dma_vif0.qwc, &g_dma_vif0.tadr);
             g_dmac_stat |= 1u; /* CIS0 = Ch0 DMA completed */
             moh_fire_dmac(ctx, 0);
         }
+        g_dma_vif0.chcr = val & ~0x100u;
+        return;
+    }
+    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
+        switch (phys & 0xFFu) {
+            case 0x10: g_dma_vif0.madr = val; return;
+            case 0x20: g_dma_vif0.qwc  = val & 0xFFFFu; return;
+            case 0x30: g_dma_vif0.tadr = val; return;
+            default: return;
+        }
+    }
+    if ((phys & 0xFFFFFE00u) == 0x10003800u) { vif0_wr32(phys, val); return; }
+    if ((phys & 0xFFFF0000u) == 0x11000000u) {
+        uint8_t *p = vu_mem_ptr(phys);
+        if (p) memcpy(p, &val, 4);
         return;
     }
     if (phys == 0x1000E010u) {
@@ -401,10 +449,6 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
         return;
     }
 
-    if ((phys & 0xFFFF0000u) == 0x11000000u || (phys & 0xFFFFFF00u) == 0x10003800u || (phys & 0xFFFFFF00u) == 0x10008000u) {
-        static int n11 = 0; if (n11++ < 60) fprintf(stderr, "[VU0MEM] wr32 0x%08X <- 0x%08X ra=0x%08X\n", addr, val, ctx->r[31].u32[0]);
-        return;
-    }
     static int warn_cnt = 0;
     if (warn_cnt++ < 20) {
         fprintf(stderr, "[MMIO] wr32 0x%08X <- 0x%08X (ra=0x%08X)\n", addr, val, ctx->r[31].u32[0]);

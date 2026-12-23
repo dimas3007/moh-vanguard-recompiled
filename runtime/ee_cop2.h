@@ -11,6 +11,8 @@ void ee_cop2_warn_unimpl(uint32_t pc, uint32_t word);
 /* VU0 control registers 16..31 that EEContext does not hold: 16 status, 17 MAC, 18 clip,
  * 20 R, 21 I, 22 Q (mirrors ctx->vq). */
 extern uint32_t g_vu0_ctl[32];
+/* VU0 data memory (4 KB), loaded through VIF0 (gs/vif0.c) and by VSQI/VSQD/VISWR */
+extern EEU128 g_vu0_mem[256];
 static inline float vu0_i(void) { float f; memcpy(&f, &g_vu0_ctl[21], 4); return f; }
 static inline int32_t vu0_ftoi(float f) {
     if (f != f) return 0;
@@ -299,10 +301,32 @@ static inline __attribute__((always_inline)) void ee_exec_cop2(EEContext *ctx, u
                 }
                 return;
             }
-            if (sub == 0x34) { /* vlqi */ if (fs < 16) ctx->vi[fs] = (ctx->vi[fs] + 1u) & 0xFFFFu; return; }
-            if (sub == 0x35) { /* vsqi */ if (ft < 16) ctx->vi[ft] = (ctx->vi[ft] + 1u) & 0xFFFFu; return; }
-            if (sub == 0x36) { /* vlqd */ if (fs < 16) ctx->vi[fs] = (ctx->vi[fs] - 1u) & 0xFFFFu; return; }
-            if (sub == 0x37) { /* vsqd */ if (ft < 16) ctx->vi[ft] = (ctx->vi[ft] - 1u) & 0xFFFFu; return; }
+            if (sub == 0x34 || sub == 0x36) { /* vlqi ft, (fs++) / vlqd ft, (--fs) */
+                uint32_t base = fs & 15u;
+                if (sub == 0x36 && base != 0) ctx->vi[base] = (ctx->vi[base] - 1u) & 0xFFFFu;
+                const EEU128 *m = &g_vu0_mem[ctx->vi[base] & 0xFFu];
+                if (ft != 0) for (int i = 0; i < 4; i++) if (dest & (8 >> i)) vf[ft].u32[i] = m->u32[i];
+                if (sub == 0x34 && base != 0) ctx->vi[base] = (ctx->vi[base] + 1u) & 0xFFFFu;
+                return;
+            }
+            if (sub == 0x35 || sub == 0x37) { /* vsqi fs, (ft++) / vsqd fs, (--ft) */
+                uint32_t base = ft & 15u;
+                if (sub == 0x37 && base != 0) ctx->vi[base] = (ctx->vi[base] - 1u) & 0xFFFFu;
+                EEU128 *m = &g_vu0_mem[ctx->vi[base] & 0xFFu];
+                for (int i = 0; i < 4; i++) if (dest & (8 >> i)) m->u32[i] = vf[fs].u32[i];
+                if (sub == 0x35 && base != 0) ctx->vi[base] = (ctx->vi[base] + 1u) & 0xFFFFu;
+                return;
+            }
+            if (sub == 0x3E) { /* vilwr it, (is) */
+                const EEU128 *m = &g_vu0_mem[ctx->vi[fs & 15u] & 0xFFu];
+                if ((ft & 15u) != 0) for (int i = 0; i < 4; i++) if (dest & (8 >> i)) ctx->vi[ft & 15u] = m->u32[i] & 0xFFFFu;
+                return;
+            }
+            if (sub == 0x3F) { /* viswr it, (is) */
+                EEU128 *m = &g_vu0_mem[ctx->vi[fs & 15u] & 0xFFu];
+                for (int i = 0; i < 4; i++) if (dest & (8 >> i)) m->u32[i] = ctx->vi[ft & 15u] & 0xFFFFu;
+                return;
+            }
             if (sub == 0x38) { /* vdiv */
                 float num = vf[fs].f32[(dest >> 0) & 3];
                 float den = vf[ft].f32[(dest >> 2) & 3];
