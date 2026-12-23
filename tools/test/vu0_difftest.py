@@ -359,7 +359,8 @@ def rnd_state(rng, n):
     m = n % 3
     vf = [0, 0, 0, ONE] + [rnd_float(rng, m) for _ in range(124)]
     w = vf + [rnd_float(rng, m) for _ in range(4)]
-    w += [0] + [rng.choice([rng.getrandbits(8), rng.getrandbits(16) & 0xFBFF]) for _ in range(15)]
+    # odd, bit 10 clear: neither the address nor address - 1 falls in VU1's register window
+    w += [0] + [rng.choice([rng.getrandbits(8), rng.getrandbits(16) & 0xFBFF]) | 1 for _ in range(15)]
     w += [rnd_float(rng, m), rnd_float(rng, m), ONE | rng.getrandbits(23), rng.getrandbits(24), 0, 0]
     return w + [rng.getrandbits(32) for _ in range(1024)]
 
