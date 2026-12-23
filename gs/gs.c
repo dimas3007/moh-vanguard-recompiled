@@ -1973,6 +1973,59 @@ static uint32_t gs_map_sig(uint32_t bp_blk, uint32_t bwe, int l) {
     return 1u + ((bp_blk & 0x3FFFu) | ((bwe & 0x3Fu) << 14) | ((uint32_t)l << 20));
 }
 
+/* ---- MOH_GS_TEXCHECK=1: texture completeness check -------------------------------------------
+ * Remembers which transfer (or draw) last wrote every 256-byte VRAM block. Each textured draw is
+ * checked against it: "never" = blocks nothing has written since boot, "foreign" = blocks whose
+ * last upload had another pixel format class (stale data of an evicted texture). Every distinct
+ * texture is reported once per problem kind ([TEXCHK] lines), with a summary every 600 flips. */
+static int g_txc_on = -1;
+static uint8_t  g_txc_kind[16384];   /* 0 never, 1 drawn, 2 + layout uploaded */
+static uint32_t g_txc_dbp[16384];
+static uint64_t g_txc_draws, g_txc_never, g_txc_foreign;
+static int gs_txc_enabled(void) {
+    if (g_txc_on < 0) { const char *e = getenv("MOH_GS_TEXCHECK"); g_txc_on = (e && *e && *e != '0'); }
+    return g_txc_on;
+}
+static void gs_txc_upload(int l, uint32_t bwe) {
+    uint32_t base = g_dbp * (l == LAY_4 ? 512u : 256u);
+    for (uint32_t y = g_dsay & ~7u; y < g_dsay + g_rrh; y += 8)
+        for (uint32_t x = g_dsax & ~7u; x < g_dsax + g_rrw; x += 8) {
+            uint32_t b = (gs_lay_addr(&g_lay[l], base, bwe, x, y) >> (l == LAY_4 ? 9 : 8)) & 16383u;
+            g_txc_kind[b] = (uint8_t)(2 + l);
+            g_txc_dbp[b] = g_dbp;
+        }
+}
+static void gs_txc_draw(const GsDraw *d, int32_t u0, int32_t v0, int32_t u1, int32_t v1, const uint16_t *fp, int nf) {
+    if (d->textured && d->tlay_id >= 0) {
+        int l = d->tlay_id;
+        uint32_t never = 0, foreign = 0, n = 0, fdbp = 0; int fk = 0;
+        for (int32_t v = v0 & ~7; v <= v1; v += 8)
+            for (int32_t u = u0 & ~7; u <= u1; u += 8) {
+                uint32_t b = (gs_lay_addr(&g_lay[l], d->tbase, d->tbwe, (uint32_t)u, (uint32_t)v) >> (l == LAY_4 ? 9 : 8)) & 16383u;
+                int k = g_txc_kind[b];
+                n++;
+                if (k == 0) never++;
+                else if (k >= 2 && k != 2 + l && l != LAY_32) { foreign++; fk = k - 2; fdbp = g_txc_dbp[b]; }
+            }
+        g_txc_draws++;
+        if (never) g_txc_never++;
+        if (foreign) g_txc_foreign++;
+        if (never || foreign) {
+            static struct { uint32_t tbp, key; } seen[4096]; static int ns;
+            uint32_t key = d->tpsm | (uint32_t)d->tw << 8 | (uint32_t)d->th << 20 | (never ? 0x40u : 0u);
+            int i;
+            for (i = 0; i < ns; i++) if (seen[i].tbp == d->tbp && seen[i].key == key) break;
+            if (i == ns && ns < 4096) {
+                seen[ns].tbp = d->tbp; seen[ns++].key = key;
+                printf("[TEXCHK] kick=%llu tbp=0x%X tbw=%u psm=0x%X %dx%d uv=%d,%d..%d,%d fbp=0x%X blocks=%u never=%u foreign=%u (last upload layout %d dbp=0x%X)\n",
+                       (unsigned long long)g_gif_kicks, d->tbp, d->tbw, d->tpsm, d->tw, d->th, u0, v0, u1, v1,
+                       d->fb_bp / 32u, n, never, foreign, fk, fdbp);
+            }
+        }
+    }
+    for (int i = 0; i < nf; i++) memset(&g_txc_kind[(uint32_t)fp[i] * 32u], 1, 32);
+}
+
 /* Queue (or draw) one primitive with the state in g_d. bx0..by1: inclusive pixel bounds after
  * scissor (used for hazard pages). */
 static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, uint32_t flat,
@@ -1981,7 +2034,7 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     GsCmd cmd;
     cmd.kind = (uint32_t)kind; cmd.flat = flat;
     cmd.v[0] = *a; if (b) cmd.v[1] = *b; if (c) cmd.v[2] = *c;
-    if (g_nworkers <= 0) {
+    if (g_nworkers <= 0 && !gs_txc_enabled()) {
         cmd.d = &g_d;
         gs_raster_cmd(&cmd, 0, 1, &g_wstat[GS_MAX_WORKERS]);
         return;
@@ -2013,7 +2066,9 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
             gs_tex_range(va, vb, d->bilinear, d->wmt, d->th, d->minv, d->maxv, &v0, &v1);
         }
         nt = gs_pages_rect(d->tbp, d->tlay_id, d->tbwe, u0, v0, u1, v1, tp, 0, GS_PG_MAX);
-    }
+        if (gs_txc_enabled()) gs_txc_draw(d, u0, v0, u1, v1, fp, nf > 0 ? nf : 0);
+    } else if (gs_txc_enabled()) gs_txc_draw(d, 0, 0, 0, 0, fp, nf > 0 ? nf : 0);
+    if (g_nworkers <= 0) serial = 1;
     if (nf < 0 || nz < 0 || nt < 0) serial = 1;
     int need = 0;
     if (!serial) {
@@ -2082,7 +2137,7 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
 static void gs_upload_begin(void) {
     memset(g_pg_upl, 0, sizeof g_pg_upl);
     g_upl_all = 0;
-    if (g_nworkers <= 0) return;
+    if (g_nworkers <= 0 && !gs_txc_enabled()) return;
     gs_lay_init();
     uint32_t psm = g_dpsm;
     int l;
@@ -2096,6 +2151,8 @@ static void gs_upload_begin(void) {
     const GsLayout *L = &g_lay[l];
     uint32_t bwe = L->half_bw ? ((g_dbw + 1u) >> 1) : g_dbw;
     if (bwe == 0) bwe = 1u;
+    if (gs_txc_enabled()) gs_txc_upload(l, bwe);
+    if (g_nworkers <= 0) return;
     static uint16_t up[GS_PG_MAX];
     int n = (g_rrw && g_rrh) ? gs_pages_rect(g_dbp, l, bwe, (int32_t)g_dsax, (int32_t)g_dsay,
                                              (int32_t)(g_dsax + g_rrw - 1u), (int32_t)(g_dsay + g_rrh - 1u), up, 0, GS_PG_MAX) : 0;
