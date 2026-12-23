@@ -285,6 +285,18 @@ static void moh_hw_timebase(LARGE_INTEGER *now) {
  * hundred ms happen on heavy frames and memory card saves (pump_vb fell to 150..450 per 10 s
  * on the profile save screen with the old 8-period limit). */
 #define MOH_VB_CATCHUP_PERIODS 60
+static uint64_t g_vb_dropped = 0; /* periods skipped after long stalls */
+
+/* VBLANKs since boot by the guest clock, including those due but not delivered yet (interrupts
+ * disabled, no poll): CSR.VSINT is set by the CRTC whether or not the EE takes the interrupt. */
+uint64_t moh_vblank_index(void) {
+    LARGE_INTEGER now;
+    moh_hw_timebase(&now);
+    LONGLONG period = g_qpf.QuadPart * 1001 / 60000;
+    LONGLONG late = now.QuadPart - g_next_vb.QuadPart;
+    return g_pump_vblanks + g_vb_dropped + (late >= 0 ? 1u + (uint64_t)(late / period) : 0u);
+}
+
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
@@ -295,8 +307,10 @@ static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
          * a stall longer than MOH_VB_CATCHUP_PERIODS resynchronizes. */
         LONGLONG period = g_qpf.QuadPart * 1001 / 60000;
         g_next_vb.QuadPart += period;
-        if (now.QuadPart - g_next_vb.QuadPart > MOH_VB_CATCHUP_PERIODS * period)
-            g_next_vb.QuadPart = now.QuadPart + period; /* host stalled */
+        if (now.QuadPart - g_next_vb.QuadPart > MOH_VB_CATCHUP_PERIODS * period) { /* host stalled */
+            g_vb_dropped += (uint64_t)((now.QuadPart - g_next_vb.QuadPart) / period);
+            g_next_vb.QuadPart = now.QuadPart + period;
+        }
         g_pump_vblanks++;
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */

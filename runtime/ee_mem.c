@@ -370,13 +370,6 @@ void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
     (void)ctx;
     if (ipu_owns_addr(phys) && ipu_mmio_wr64(ctx, phys, val)) return;
     if ((phys & 0xFFFF0000u) == 0x12000000u) {
-        static int flog = -1;
-        if (flog < 0) flog = getenv("MOH_GS_ASYNC_LOG") ? 1 : 0;
-        if (flog && phys == 0x12000090u) {
-            static int n = 0;
-            if (n++ < 400) printf("[FLIPDBG] DISPFB2 ra=0x%08X intc=%d vb=%u last=%u t=%lu\n", ctx->r[31].u32[0], ctx->in_intc,
-                                  ee_rd32(ctx, 0x004EDB10u), ee_rd32(ctx, 0x004EDAE0u), (unsigned long)GetTickCount());
-        }
         gs_priv_wr64(phys, val);
         return;
     }

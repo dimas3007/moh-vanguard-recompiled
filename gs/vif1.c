@@ -397,6 +397,14 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
         }
     }
 
+    if (!(chcr & 1u)) { /* DIR = 0: GS -> memory (VRAM read-back, BUSDIR = 1) */
+        uint8_t *p = ee_ptr(ctx, madr);
+        static int s_n = 0;
+        if (s_n < 8) { s_n++; printf("[VIF1] read-back DMA: madr=0x%08X qwc=%u chcr=0x%X\n", madr, qwc, chcr); }
+        if (p && qwc) gs_local_to_host(p, qwc);
+        return chcr & 0xFFFFFEFFu;
+    }
+
     uint32_t mode = (chcr >> 2) & 3u;
     int tte = (int)((chcr >> 6) & 1u);
     int tie = (int)((chcr >> 7) & 1u);

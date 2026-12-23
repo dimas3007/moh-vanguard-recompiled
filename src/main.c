@@ -77,9 +77,6 @@ static LONG WINAPI moh_crash_handler(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-void gs_async_sync(void);                              /* gs/gs_async.c */
-void gs_async_wait_stats(uint64_t *us, uint64_t *count);
-
 static DWORD WINAPI headless_watchdog(LPVOID param) {
     EEContext *ctx = (EEContext *)param;
     if (g_test_campaign) {

@@ -11,9 +11,14 @@
  * Model: everything the GS sees goes through one FIFO in EE program order: GIF packets (PATH1
  * VU1 XGKICK, PATH2 VIF1 DIRECT, PATH3 GIF DMA; the data is copied at kick time, so the game may
  * reuse its buffers at once) and privileged register writes (DISPFB2 takes the presented
- * snapshot, CSR reset). Nothing on the EE side reads GS state back: CSR reads return constants
- * (gs_priv_rd64), there are no GS interrupts and no local->host transfers. The worker thread
- * runs the existing synchronous entry points (gs_gif_feed_sync, gs_gif_feed_packet_sync,
+ * snapshot, CSR reset). What the EE reads back:
+ *   CSR.SIGNAL / CSR.FINISH, SIGLBLID: set by the GS thread when it reaches the SIGNAL / FINISH /
+ *     LABEL register write (FINISH after all earlier primitives are drawn). Writing 1 to the CSR
+ *     bit clears it at once.
+ *   CSR.VSINT / CSR.FIELD: from the guest VBLANK clock (moh_vblank_index), not from the GS.
+ *   VRAM (TRXDIR = 1, read by VIF1 DMA with DIR = 0): gs_local_to_host drains the FIFO first.
+ * GS interrupts (INTC cause 0) are not raised: the game masks all of them in IMR (0xFF00).
+ * The worker thread runs the existing synchronous entry points (gs_gif_feed_sync, gs_gif_feed_packet_sync,
  * gs_priv_wr64_sync) with the game thread's MXCSR (round toward zero, FTZ, DAZ), so the
  * rasterizer output is unchanged.
  *
@@ -206,7 +211,29 @@ uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t max_qwc) {
     return max_qwc;
 }
 
+/* ---- Privileged registers, EE side ---- */
+extern volatile LONG   g_gs_events;      /* gs/gs.c */
+extern volatile LONG64 g_gs_siglblid;
+static uint64_t g_vsint_seen;            /* VBLANK index when the game last cleared CSR.VSINT */
+
+uint64_t gs_priv_rd64(uint32_t phys) {
+    if (phys == 0x12001000u) { /* CSR: REV 0x1B, ID 0x55, FIFO empty, FIELD, VSINT, FINISH, SIGNAL */
+        uint64_t vb = moh_vblank_index();
+        return 0x551B4000ull | ((vb & 1u) << 13) | (vb != g_vsint_seen ? 8u : 0u) | (uint32_t)(g_gs_events & 3);
+    }
+    if (phys == 0x12001080u) return (uint64_t)g_gs_siglblid;
+    return 0;
+}
+
 void gs_priv_wr64(uint32_t phys, uint64_t val) {
+    if (phys == 0x12001000u) { /* CSR: event bits are cleared by writing 1; only RESET reaches the GS */
+        if (val & 0x208u) g_vsint_seen = moh_vblank_index();
+        if (val & 0x203u) InterlockedAnd(&g_gs_events, ~(LONG)((val & 0x200u) ? 3u : (val & 3u)));
+        if (!(val & 0x200u)) return;
+    } else if (phys == 0x12001080u) {
+        InterlockedExchange64(&g_gs_siglblid, (LONG64)val);
+        return;
+    }
     if (gs_async_on()) gq_push(GQ_PRIV, NULL, 0, phys, val);
     else gs_priv_wr64_sync(phys, val);
 }
@@ -218,6 +245,14 @@ void gs_async_sync(void) {
     uint64_t target = g_wr;
     while (g_rd < target) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
     ReleaseSRWLockExclusive(&g_lock);
+}
+
+void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc); /* gs/gs.c */
+void gs_local_to_host(uint8_t *dst, uint32_t qwc) {
+    LARGE_INTEGER t0 = qpc();
+    gs_async_sync(); /* the EE thread is the only producer: the worker stays idle until we return */
+    note_wait(t0);
+    gs_local_to_host_sync(dst, qwc);
 }
 
 /* Game-thread time spent waiting for the GS worker (perf script command). */
