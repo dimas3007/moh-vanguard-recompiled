@@ -514,7 +514,7 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ret = 0;
             }
             {   /* MOH_FILEIO_LOG=1: one line per FILEIO call (time since boot, fd, args, result);
-                 * tools/fio.py maps them to files, archive members and short reads. */
+                 * tools/assets.py log maps them to files, archive members and short reads. */
                 static int fio_log = -1;
                 static ULONGLONG fio_t0;
                 if (fio_log < 0) { fio_log = getenv("MOH_FILEIO_LOG") ? 1 : 0; fio_t0 = GetTickCount64(); }
