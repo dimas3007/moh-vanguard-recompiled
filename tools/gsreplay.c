@@ -11,13 +11,20 @@
  *   gsreplay.exe <log> [-q] [-dump <dir> <flip>[,<flip>...]] [-vram <dir> <flip>[,<flip>...]]
  *     -q      only print the summary (and a final combined hash)
  *     -stop N stop after N flips
+ *     -sim K  (gs.c with GS_TEST_HOOKS) race test: no threads; every batch is drawn at its barrier
+ *             one worker after the other, K=1 ascending, K=2 descending (MOH_GS_THREADS workers)
+ *     -restart N  join and restart the rasterizer threads every N flips
  *     -dump   write <dir>/f<flip>.ppm for the listed flips (presented frame)
  *     -vram   write <dir>/v<flip>.bin (raw 4 MB VRAM) for the listed flips
+ * PATH2/PATH3 records run with the EE thread's MXCSR (round toward zero), PATH1 records with VU1's
+ * (round to nearest), as in the game: texture coordinates depend on it.
  */
+#define GS_TEST_HOOKS 1
 #ifndef GS_C
 #define GS_C "../gs/gs.c"
 #endif
 #include GS_C
+#include <xmmintrin.h>
 
 /* ---- stubs for the few runtime symbols gs.c references ---- */
 uint8_t g_ee_ram[32u * 1024u * 1024u];
@@ -73,12 +80,15 @@ static int in_list(const char *list, unsigned v) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: gsreplay <log> [-q] [-dump dir flips] [-vram dir flips]\n"); return 2; }
-    int quiet = 0;
+    int quiet = 0, sim = 0;
+    unsigned restart = 0;
     unsigned stop = 0xFFFFFFFFu;
     const char *dump_dir = NULL, *dump_list = NULL, *vram_dir = NULL, *vram_list = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-stop") && i + 1 < argc) stop = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "-sim") && i + 1 < argc) sim = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-restart") && i + 1 < argc) restart = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-dump") && i + 2 < argc) { dump_dir = argv[i + 1]; dump_list = argv[i + 2]; i += 2; }
         else if (!strcmp(argv[i], "-vram") && i + 2 < argc) { vram_dir = argv[i + 1]; vram_list = argv[i + 2]; i += 2; }
     }
@@ -91,6 +101,11 @@ int main(int argc, char **argv) {
     unsigned flips = 0;
     uint64_t combined = 0, feeds = 0, qw = 0;
     double t_gs = 0;
+#ifdef GS_ACQ /* gs.c versions with the threaded rasterizer */
+    g_q_sim = sim;
+#else
+    if (sim || restart) { fprintf(stderr, "-sim/-restart: not supported by this gs.c\n"); return 2; }
+#endif
     gs_init();
     for (;;) {
         int type = fgetc(f);
@@ -103,7 +118,10 @@ int main(int argc, char **argv) {
             if ((size_t)n * 16u > cap) { while ((size_t)n * 16u > cap) cap *= 2; buf = (uint8_t *)realloc(buf, cap); }
             if (fread(buf, 16, n, f) != n) break;
             double t0 = now_ms();
+            unsigned csr = _mm_getcsr();
+            _mm_setcsr(type == 'F' ? 0xFFC0u : 0x9FC0u);
             if (type == 'F') gs_gif_feed(buf, n); else gs_gif_feed_packet(buf, n);
+            _mm_setcsr(csr);
             t_gs += now_ms() - t0;
             feeds++; qw += n;
         } else if (type == 'P') {
@@ -134,6 +152,9 @@ int main(int argc, char **argv) {
                     if (o) { fwrite(g_vram, 1, GS_VRAM_SIZE, o); fclose(o); }
                 }
                 flips++;
+#ifdef GS_ACQ
+                if (restart && flips % restart == 0) gs_shutdown();
+#endif
                 if (flips >= stop) break;
             }
         } else {
@@ -141,6 +162,10 @@ int main(int argc, char **argv) {
             return 3;
         }
     }
+#ifdef GS_ACQ
+    printf("batches=%llu serial=%llu\n", (unsigned long long)g_q_stat_barrier, (unsigned long long)g_q_stat_serial);
+    { double t0 = now_ms(); gs_shutdown(); t_gs += now_ms() - t0; }
+#endif
     FILETIME c, e, k, u;
     double main_cpu = 0, proc_cpu = 0;
     if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) main_cpu = ft_ms(k, u);
