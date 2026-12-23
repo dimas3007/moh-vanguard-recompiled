@@ -127,7 +127,10 @@ def gen_c(work):
 
     with open(os.path.join(ROOT, "runtime", "ee_mem.c"), encoding="utf-8") as f:
         mem_src = f.read()
-    helpers = "uint8_t g_ee_ram[EE_RAM_SIZE]; uint8_t g_ee_spr[EE_SPR_SIZE];\n" + mem_src[mem_src.index("void ee_lq_mmio("):]
+    vu_stubs = ("void vif0_fifo_write(EEContext *c, const uint32_t *q) {} void vif1_fifo_write(EEContext *c, const uint32_t *q) {}\n"
+                "void ee_vu0_callms(EEContext *c, uint32_t pc, uint32_t s) {} void ee_vu1_callms(EEContext *c, uint32_t s) {}\n"
+                "uint32_t *ee_vu0_mem(uint32_t a) { static uint32_t q[4]; return q; }\n")
+    helpers = vu_stubs + "uint8_t g_ee_ram[EE_RAM_SIZE]; uint8_t g_ee_spr[EE_SPR_SIZE];\n" + mem_src[mem_src.index("void ee_lq_mmio("):]
 
     fpu_table = ",\n".join(f'    {{ {c}, 0x{fn:02X}, "{k}", {fd}, "{n}" }}' for c, fn, k, fd, n in tests)
     main_src = HARNESS_MAIN.replace("{ FVALS }", "{ " + ", ".join(f"0x{v:08X}u" for v in FVALS) + " }")
