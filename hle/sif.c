@@ -478,22 +478,15 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ret = -1;
                 if (sp) {
                     const char *fname = (const char *)(sp + 20);
-                    /* Movies (.mpc) are skipped by default: the open fails and the game moves on.
-                     * MOH_FMV=1 plays them through the IPU emulation (hle/ipu.c), except
-                     * titleVid.mpc: with the title menu background clip playing, the 48 kHz
-                     * mixer thread calls through a null voice table (0x366EC0, probably the clip's
-                     * audio stream, while audio is stubbed). MOH_FMV=2 plays all movies.
-                     * MOH_FMV=<text> (not a number) plays only the movies whose name contains it,
-                     * e.g. MOH_FMV=husIntro. */
+                    /* Movies (.mpc) play through the IPU emulation (hle/ipu.c). MOH_FMV=0 skips
+                     * them (the open fails and the game moves on); MOH_FMV=<text> (not a number)
+                     * plays only the movies whose name contains it, e.g. MOH_FMV=husIntro. */
                     const char *fmv_env = getenv("MOH_FMV");
                     char *fmv_end = NULL;
-                    long fmv_num = (fmv_env && *fmv_env) ? strtol(fmv_env, &fmv_end, 10) : 0;
+                    long fmv_num = (fmv_env && *fmv_env) ? strtol(fmv_env, &fmv_end, 10) : 1;
                     int fmv_named = fmv_env && *fmv_env && *fmv_end != '\0';
-                    int fmv_mode = fmv_named ? 2 : (int)fmv_num;
                     int is_mpc = strstr(fname, ".mpc") || strstr(fname, ".MPC");
-                    int is_title = strstr(fname, "titleVid") || strstr(fname, "TITLEVID");
-                    if (is_mpc && (fmv_mode <= 0 || (fmv_mode == 1 && is_title) ||
-                                   (fmv_named && !strstr(fname, fmv_env)))) {
+                    if (is_mpc && (fmv_named ? !strstr(fname, fmv_env) : fmv_num <= 0)) {
                         ret = -1;
                         printf("      [FILEIO] skip FMV '%s' -> fd=-1\n", fname);
                     } else {
