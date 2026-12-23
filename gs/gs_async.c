@@ -1,33 +1,38 @@
-/* Asynchronous GS: the software rasterizer runs on its own host thread.
+/* Asynchronous VU1 and GS: VIF1 + VU1 and the software rasterizer run on their own host threads.
  *
- * Why: on a PS2 the GS draws while the EE runs on, and the game's frame limiter (0x0012ED38)
- * counts VBLANKs from the end of the frame's render call. With the rasterizer running inside
- * the GIF/VIF1 DMA kick on the game thread, the VBLANKs that pass during the raster are
- * delivered before the limiter takes its snapshot, and the limiter then waits two more VBLANKs:
- * a frame took raster + max(EE work, 33 ms) instead of max(raster, EE work, 33 ms). In the main
- * menu that was 18-19 frames/s with ~18 ms per frame spent spinning in the limiter, in level
- * 1_1 7.3 frames/s with the same spin.
+ * Why: on a PS2 the VU1 and the GS work while the EE runs on, and the game's frame limiter
+ * (0x0012ED38) counts VBLANKs from the end of the frame's render call. With both running inside
+ * the GIF/VIF1 DMA kick on the game thread, the VBLANKs that pass meanwhile are delivered
+ * before the limiter takes its snapshot, and the limiter then waits two more VBLANKs: a frame
+ * took VU1 + raster + max(EE work, 33 ms) instead of max(EE, VU1, raster, 33 ms).
  *
- * Model: everything the GS sees goes through one FIFO in EE program order: GIF packets (PATH1
- * VU1 XGKICK, PATH2 VIF1 DIRECT, PATH3 GIF DMA; the data is copied at kick time, so the game may
- * reuse its buffers at once) and privileged register writes (DISPFB2 takes the presented
- * snapshot, CSR reset). What the EE reads back:
+ * Model: a pipeline of two FIFOs in EE program order.
+ *   EE thread  -> VU1 thread: complete VIF1 commands (PATH1 + PATH2), GIF DMA data (PATH3) and
+ *                             privileged register writes; the data is copied at kick time, so the
+ *                             game may reuse its buffers at once.
+ *   VU1 thread -> GS thread:  the GIF packets VU1 (XGKICK) and DIRECT produce, with the PATH3 data
+ *                             and register writes (DISPFB2 takes the presented snapshot)
+ *                             in their places between them.
+ * VIF1 command decoding (register values, i-bit interrupts and the PATH3 uploads their handler
+ * starts) stays on the EE thread: see gs/vif1.c. What the EE reads back:
  *   CSR.SIGNAL / CSR.FINISH, SIGLBLID: set by the GS thread when it reaches the SIGNAL / FINISH /
  *     LABEL register write (FINISH after all earlier primitives are drawn). Writing 1 to the CSR
  *     bit clears it at once.
  *   CSR.VSINT / CSR.FIELD: from the guest VBLANK clock (moh_vblank_index), not from the GS.
- *   VRAM (TRXDIR = 1, read by VIF1 DMA with DIR = 0): gs_local_to_host drains the FIFO first.
+ *   VRAM (TRXDIR = 1, read by VIF1 DMA with DIR = 0): gs_local_to_host drains both FIFOs first.
+ *   VU1 code/data at 0x11008000: vu1_async_sync drains the VU1 FIFO first.
  * GS interrupts (INTC cause 0) are not raised: the game masks all of them in IMR (0xFF00).
- * The worker thread runs the existing synchronous entry points (gs_gif_feed_sync,
- * gs_gif_feed_packet_sync, gs_priv_wr64_sync) with the game thread's MXCSR (round toward zero,
- * FTZ, DAZ), so the rasterizer output is unchanged. It is the producer of the banded rasterizer
+ *
+ * Both threads run the synchronous entry points with the game thread's MXCSR (round toward zero,
+ * FTZ, DAZ), so the output is unchanged. The GS thread is the producer of the banded rasterizer
  * threads in gs.c, which take over its rounding mode.
  *
- * Back-pressure: at most MOH_GS_MAX_FLIPS DISPFB2 writes may wait in the FIFO, so the EE runs at
- * most about one frame ahead of the GS (as on hardware, where EAGL waits for the previous
+ * Back-pressure: at most MOH_GS_MAX_FLIPS DISPFB2 writes may be on their way to the GS, so the
+ * EE runs at most about one frame ahead (as on hardware, where EAGL waits for the previous
  * frame's DMA before it flips); the FIFO size is a second limit.
  *
- * MOH_GS_ASYNC=0 runs the rasterizer on the game thread as before. */
+ * MOH_GS_ASYNC=0 runs everything on the game thread, MOH_VU1_ASYNC=0 only VIF1/VU1.
+ * MOH_GS_ASYNC_LOG=1 prints the busy time of both threads for every flip. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,182 +41,237 @@
 #include <stdatomic.h>
 #include "gs.h"
 
-/* Synchronous implementations (gs/gs.c). */
-void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc);
+void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc);                      /* gs/gs.c */
 uint32_t gs_gif_feed_packet_sync(const uint8_t *data, uint32_t max_qwc);
 void gs_priv_wr64_sync(uint32_t phys, uint64_t val);
+void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc);
+void vif1_run_back(const uint32_t *words, uint32_t count);                     /* gs/vif1.c */
 void ee_fpu_set_host_mode(void);
 
-#define GQ_SIZE           (64u << 20)   /* FIFO bytes (power of two) */
+#define GQ_SIZE           (32u << 20)   /* bytes per FIFO (power of two) */
+#define GQ_MAX_QWC        (GQ_SIZE / 64u)
 #define MOH_GS_MAX_FLIPS  1
-enum { GQ_FEED = 1, GQ_PACKET = 2, GQ_PRIV = 3, GQ_WRAP = 4 };
-typedef struct { uint32_t type, qwc, phys, pad; uint64_t val, pad2; } GqHdr; /* 32 bytes */
+enum { GQ_WRAP, GQ_FEED, GQ_PACKET, GQ_PRIV, GQ_VIF };
+typedef struct { uint32_t type, qwc, phys, words; uint64_t val, pad; } GqHdr; /* 32 bytes */
 
-static int g_async = -1;
-static int g_log;                     /* MOH_GS_ASYNC_LOG: per-frame worker busy time, EE waits */
-static uint8_t *g_q;
-/* Monotonic byte positions. One producer (the game thread) advances g_wr, one consumer (the GS
- * thread) advances g_rd; a level frame queues thousands of small packets, so the lock and the
- * condition variables are only used when a side actually sleeps (the sequentially consistent
- * sleeper flags close the race between "nothing to do" and "going to sleep"). */
-static _Atomic uint64_t g_wr, g_rd;
-static _Atomic int g_flips_pending;
-static _Atomic int g_worker_sleeps, g_waiters;
-static SRWLOCK g_lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE g_cv_data = CONDITION_VARIABLE_INIT;
-static CONDITION_VARIABLE g_cv_space = CONDITION_VARIABLE_INIT;
-static uint64_t g_wait_us, g_waits;   /* time the game thread blocked on the GS */
+/* Single-producer single-consumer FIFO. Positions are monotonic byte counts. A level frame queues
+ * thousands of small packets, so the lock and the condition variables are only used when a side
+ * sleeps; the sequentially consistent sleeper counts close the race between "nothing to do" and
+ * "going to sleep". */
+typedef struct {
+    uint8_t *buf;
+    _Atomic uint64_t wr;              /* producer */
+    char pad1[56];
+    _Atomic uint64_t rd;              /* consumer */
+    char pad2[56];
+    _Atomic int consumer_sleeps, waiters;
+    SRWLOCK lock;
+    CONDITION_VARIABLE cv_data, cv_space;
+} Fifo;
+static Fifo g_vuq = { .lock = SRWLOCK_INIT, .cv_data = CONDITION_VARIABLE_INIT, .cv_space = CONDITION_VARIABLE_INIT };
+static Fifo g_gsq = { .lock = SRWLOCK_INIT, .cv_data = CONDITION_VARIABLE_INIT, .cv_space = CONDITION_VARIABLE_INIT };
 
-static DWORD WINAPI gs_worker(LPVOID p);
+static int g_async = -1, g_vu_async = 0;
+static int g_log;
+static _Atomic int g_flips;           /* DISPFB2 writes issued by the EE and not yet done by the GS */
+static uint64_t g_wait_us, g_waits;   /* time the game thread blocked on the FIFOs */
+static LONGLONG g_qpf;
+static _Thread_local int t_vu_thread; /* 1 on the VU1 thread */
 
-static int gs_async_on(void) {
-    if (g_async < 0) {
-        const char *e = getenv("MOH_GS_ASYNC");
-        g_async = e ? atoi(e) != 0 : 1;
-        g_log = getenv("MOH_GS_ASYNC_LOG") ? 1 : 0;
-        if (g_async) {
-            g_q = (uint8_t *)VirtualAlloc(NULL, GQ_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!g_q || !CreateThread(NULL, 0, gs_worker, NULL, 0, NULL)) g_async = 0;
-        }
-        printf("[GS] rasterizer: %s\n", g_async ? "worker thread (MOH_GS_ASYNC=0 to disable)" : "game thread");
-    }
-    return g_async;
-}
+static LONGLONG qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 
-static LARGE_INTEGER qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t; }
-
-static void note_wait(LARGE_INTEGER t0) {
-    static LARGE_INTEGER f;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER t1 = qpc();
-    g_wait_us += (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+static void note_wait(LONGLONG t0) {
+    g_wait_us += (uint64_t)((qpc() - t0) * 1000000 / g_qpf);
     g_waits++;
 }
 
-static int gq_ready(uint64_t need, int flip) {
-    if (flip && atomic_load(&g_flips_pending) >= MOH_GS_MAX_FLIPS) return 0;
-    return atomic_load_explicit(&g_wr, memory_order_relaxed) + need - atomic_load(&g_rd) <= GQ_SIZE;
+static void fifo_notify_waiters(Fifo *q) {
+    if (!atomic_load(&q->waiters)) return;
+    AcquireSRWLockExclusive(&q->lock);
+    ReleaseSRWLockExclusive(&q->lock);
+    WakeAllConditionVariable(&q->cv_space);
 }
 
-/* Block the calling thread until the FIFO has drained up to position `target`. */
-static void gq_wait_drain(uint64_t target) {
-    if (atomic_load(&g_rd) >= target) return;
-    AcquireSRWLockExclusive(&g_lock);
-    atomic_fetch_add(&g_waiters, 1);
-    while (atomic_load(&g_rd) < target) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
-    atomic_fetch_sub(&g_waiters, 1);
-    ReleaseSRWLockExclusive(&g_lock);
+/* Block the calling thread until the consumer has passed position `target`. */
+static void fifo_wait_drain(Fifo *q, uint64_t target) {
+    if (atomic_load(&q->rd) >= target) return;
+    AcquireSRWLockExclusive(&q->lock);
+    atomic_fetch_add(&q->waiters, 1);
+    while (atomic_load(&q->rd) < target) SleepConditionVariableSRW(&q->cv_space, &q->lock, INFINITE, 0);
+    atomic_fetch_sub(&q->waiters, 1);
+    ReleaseSRWLockExclusive(&q->lock);
 }
 
-/* Enqueue one record (header + payload of qwc qwords). Blocks while the FIFO is full, and a flip
- * while MOH_GS_MAX_FLIPS earlier flips are still queued. */
-static void gq_push(uint32_t type, const uint8_t *data, uint32_t qwc, uint32_t phys, uint64_t val) {
+/* Append one record (header + payload); blocks while the FIFO is full. qwc <= GQ_MAX_QWC. */
+static void fifo_push(Fifo *q, uint32_t type, const void *data, uint32_t qwc, uint32_t phys, uint32_t words, uint64_t val) {
     uint32_t bytes = ((uint32_t)sizeof(GqHdr) + qwc * 16u + 31u) & ~31u;
-    if (qwc > GQ_SIZE / 64u) { /* larger than the FIFO can take: drain, then run it here */
-        LARGE_INTEGER t0 = qpc();
-        gq_wait_drain(atomic_load(&g_wr));
-        note_wait(t0);
-        if (type == GQ_PACKET) gs_gif_feed_packet_sync(data, qwc); else gs_gif_feed_sync(data, qwc);
-        return;
-    }
-    uint64_t wr = atomic_load_explicit(&g_wr, memory_order_relaxed);
+    uint64_t wr = atomic_load_explicit(&q->wr, memory_order_relaxed);
     uint32_t pos = (uint32_t)(wr & (GQ_SIZE - 1u));
     uint32_t skip = GQ_SIZE - pos < bytes ? GQ_SIZE - pos : 0u; /* the record does not fit before the end */
-    int flip = (type == GQ_PRIV && phys == 0x12000090u);
-    if (!gq_ready(bytes + skip, flip)) {
-        LARGE_INTEGER t0 = qpc();
-        AcquireSRWLockExclusive(&g_lock);
-        atomic_fetch_add(&g_waiters, 1);
-        while (!gq_ready(bytes + skip, flip)) SleepConditionVariableSRW(&g_cv_space, &g_lock, INFINITE, 0);
-        atomic_fetch_sub(&g_waiters, 1);
-        ReleaseSRWLockExclusive(&g_lock);
-        note_wait(t0);
+    if (wr + skip + bytes - atomic_load(&q->rd) > GQ_SIZE) {
+        LONGLONG t0 = qpc();
+        fifo_wait_drain(q, wr + skip + bytes - GQ_SIZE);
+        if (!t_vu_thread) note_wait(t0);
     }
     if (skip) {
-        GqHdr *w = (GqHdr *)(g_q + pos);
+        GqHdr *w = (GqHdr *)(q->buf + pos);
         w->type = GQ_WRAP;
         w->qwc = skip;
         wr += skip;
     }
-    uint8_t *dst = g_q + (uint32_t)(wr & (GQ_SIZE - 1u));
-    GqHdr *h = (GqHdr *)dst;
+    GqHdr *h = (GqHdr *)(q->buf + (uint32_t)(wr & (GQ_SIZE - 1u)));
     h->type = type;
     h->qwc = qwc;
     h->phys = phys;
+    h->words = words;
     h->val = val;
-    if (qwc) memcpy(dst + sizeof(GqHdr), data, (size_t)qwc * 16u);
-    if (flip) atomic_fetch_add(&g_flips_pending, 1);
-    atomic_store(&g_wr, wr + bytes); /* publishes the record */
-    if (atomic_load(&g_worker_sleeps)) {
-        AcquireSRWLockExclusive(&g_lock);
-        ReleaseSRWLockExclusive(&g_lock);
-        WakeConditionVariable(&g_cv_data);
+    if (qwc) memcpy(h + 1, data, (size_t)qwc * 16u);
+    atomic_store(&q->wr, wr + bytes); /* publishes the record */
+    if (atomic_load(&q->consumer_sleeps)) {
+        AcquireSRWLockExclusive(&q->lock);
+        ReleaseSRWLockExclusive(&q->lock);
+        WakeConditionVariable(&q->cv_data);
     }
 }
 
-static DWORD WINAPI gs_worker(LPVOID p) {
-    (void)p;
-    ee_fpu_set_host_mode();
+static void gs_consume(const GqHdr *h) {
+    switch (h->type) {
+        case GQ_FEED:   gs_gif_feed_sync((const uint8_t *)(h + 1), h->qwc); break;
+        case GQ_PACKET: gs_gif_feed_packet_sync((const uint8_t *)(h + 1), h->qwc); break;
+        default:
+            gs_priv_wr64_sync(h->phys, h->val);
+            if (h->phys == 0x12000090u) {
+                atomic_fetch_sub(&g_flips, 1);
+                fifo_notify_waiters(&g_gsq);
+            }
+            break;
+    }
+}
+
+static void vu_consume(const GqHdr *h) {
+    if (h->type == GQ_VIF) vif1_run_back((const uint32_t *)(h + 1), h->words);
+    else fifo_push(&g_gsq, h->type, h + 1, h->qwc, h->phys, 0, h->val);
+}
+
+static DWORD WINAPI fifo_thread(LPVOID param) {
+    Fifo *q = (Fifo *)param;
+    int vu = (q == &g_vuq);
+    void (*consume)(const GqHdr *) = vu ? vu_consume : gs_consume;
     uint64_t rd = 0;
-    LARGE_INTEGER f, busy0, idle_acc = {0}, busy_acc = {0};
-    QueryPerformanceFrequency(&f);
+    LONGLONG busy = 0, idle = 0, t0 = qpc();
+    t_vu_thread = vu;
+    ee_fpu_set_host_mode();
     for (;;) {
-        LARGE_INTEGER i0 = qpc();
-        for (int spin = 0; spin < 500 && atomic_load(&g_wr) == rd; spin++) YieldProcessor();
-        if (atomic_load(&g_wr) == rd) {
-            AcquireSRWLockExclusive(&g_lock);
-            atomic_store(&g_worker_sleeps, 1);
-            while (atomic_load(&g_wr) == rd) SleepConditionVariableSRW(&g_cv_data, &g_lock, INFINITE, 0);
-            atomic_store(&g_worker_sleeps, 0);
-            ReleaseSRWLockExclusive(&g_lock);
+        for (int spin = 0; spin < 500 && atomic_load(&q->wr) == rd; spin++) YieldProcessor();
+        if (atomic_load(&q->wr) == rd) {
+            AcquireSRWLockExclusive(&q->lock);
+            atomic_store(&q->consumer_sleeps, 1);
+            while (atomic_load(&q->wr) == rd) SleepConditionVariableSRW(&q->cv_data, &q->lock, INFINITE, 0);
+            atomic_store(&q->consumer_sleeps, 0);
+            ReleaseSRWLockExclusive(&q->lock);
         }
-        uint64_t end = atomic_load(&g_wr);
-        busy0 = qpc();
-        idle_acc.QuadPart += busy0.QuadPart - i0.QuadPart;
-        while (rd < end) {
-            const GqHdr *h = (const GqHdr *)(g_q + (uint32_t)(rd & (GQ_SIZE - 1u)));
-            uint32_t bytes = ((uint32_t)sizeof(GqHdr) + h->qwc * 16u + 31u) & ~31u;
-            int flip = 0;
-            switch (h->type) {
-                case GQ_WRAP:   bytes = h->qwc; break;
-                case GQ_FEED:   gs_gif_feed_sync((const uint8_t *)(h + 1), h->qwc); break;
-                case GQ_PACKET: gs_gif_feed_packet_sync((const uint8_t *)(h + 1), h->qwc); break;
-                default:        gs_priv_wr64_sync(h->phys, h->val); flip = (h->phys == 0x12000090u); break;
+        LONGLONG t1 = qpc();
+        idle += t1 - t0;
+        for (uint64_t end = atomic_load(&q->wr); rd < end; ) {
+            const GqHdr *h = (const GqHdr *)(q->buf + (uint32_t)(rd & (GQ_SIZE - 1u)));
+            if (h->type == GQ_WRAP) {
+                rd += h->qwc;
+            } else {
+                int flip = (h->type == GQ_PRIV && h->phys == 0x12000090u);
+                consume(h);
+                rd += ((uint32_t)sizeof(GqHdr) + h->qwc * 16u + 31u) & ~31u;
+                if (flip && g_log) {
+                    t0 = qpc();
+                    busy += t0 - t1;
+                    t1 = t0;
+                    printf("[GSQ] %s flip: busy %.1f ms idle %.1f ms t=%.1f\n", vu ? "VU" : "GS", (double)busy * 1000.0 / (double)g_qpf,
+                           (double)idle * 1000.0 / (double)g_qpf, (double)t0 * 1000.0 / (double)g_qpf);
+                    busy = idle = 0;
+                }
             }
-            rd += bytes;
-            if (flip && g_log) {
-                LARGE_INTEGER b1 = qpc();
-                busy_acc.QuadPart += b1.QuadPart - busy0.QuadPart;
-                busy0 = b1;
-                printf("[GSQ] flip: worker busy %.1f ms idle %.1f ms t=%lu\n", (double)busy_acc.QuadPart * 1000.0 / (double)f.QuadPart,
-                       (double)idle_acc.QuadPart * 1000.0 / (double)f.QuadPart, (unsigned long)GetTickCount());
-                busy_acc.QuadPart = idle_acc.QuadPart = 0;
-            }
-            if (flip) atomic_fetch_sub(&g_flips_pending, 1);
-            atomic_store(&g_rd, rd);
-            if (atomic_load(&g_waiters)) {
-                AcquireSRWLockExclusive(&g_lock);
-                ReleaseSRWLockExclusive(&g_lock);
-                WakeAllConditionVariable(&g_cv_space);
-            }
+            atomic_store(&q->rd, rd);
+            fifo_notify_waiters(q);
         }
-        LARGE_INTEGER b1 = qpc();
-        busy_acc.QuadPart += b1.QuadPart - busy0.QuadPart;
+        t0 = qpc();
+        busy += t0 - t1;
     }
     return 0;
 }
 
-void gs_gif_feed(const uint8_t *data, uint32_t qwc) {
-    if (!qwc) return;
-    if (gs_async_on()) gq_push(GQ_FEED, data, qwc, 0, 0);
-    else gs_gif_feed_sync(data, qwc);
+static int fifo_start(Fifo *q) {
+    q->buf = (uint8_t *)VirtualAlloc(NULL, GQ_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    HANDLE h = q->buf ? CreateThread(NULL, 0, fifo_thread, q, 0, NULL) : NULL;
+    if (h) CloseHandle(h);
+    return h != NULL;
 }
 
-/* PATH1: callers pass the packet length (vu1_gif_packet_len); the worker stops at EOP. */
+/* First use is on the game thread (boot code), before either worker exists. */
+static int gs_async_on(void) {
+    if (g_async < 0) {
+        const char *e = getenv("MOH_GS_ASYNC"), *v = getenv("MOH_VU1_ASYNC");
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        g_qpf = f.QuadPart;
+        g_log = getenv("MOH_GS_ASYNC_LOG") ? 1 : 0;
+        g_async = (!e || atoi(e) != 0) && fifo_start(&g_gsq);
+        g_vu_async = g_async && (!v || atoi(v) != 0) && fifo_start(&g_vuq);
+        printf("[GS] rasterizer on the %s, VU1 on the %s\n", g_async ? "GS thread" : "game thread", g_vu_async ? "VU1 thread" : "game thread");
+    }
+    return g_async;
+}
+
+/* Queue GIF data or a register write in program order. On the VU1 thread the next stage is the GS;
+ * on the EE it is the VU1 thread, if there is one. */
+static void ee_push(uint32_t type, const uint8_t *data, uint32_t qwc, uint32_t phys, uint64_t val) {
+    Fifo *q = (g_vu_async && !t_vu_thread) ? &g_vuq : &g_gsq;
+    if (type == GQ_PRIV && phys == 0x12000090u) {
+        if (atomic_load(&g_flips) >= MOH_GS_MAX_FLIPS) {
+            LONGLONG t0 = qpc();
+            AcquireSRWLockExclusive(&g_gsq.lock);
+            atomic_fetch_add(&g_gsq.waiters, 1);
+            while (atomic_load(&g_flips) >= MOH_GS_MAX_FLIPS) SleepConditionVariableSRW(&g_gsq.cv_space, &g_gsq.lock, INFINITE, 0);
+            atomic_fetch_sub(&g_gsq.waiters, 1);
+            ReleaseSRWLockExclusive(&g_gsq.lock);
+            note_wait(t0);
+        }
+        atomic_fetch_add(&g_flips, 1);
+    }
+    fifo_push(q, type, data, qwc, phys, 0, val);
+}
+
+void gs_gif_feed(const uint8_t *data, uint32_t qwc) {
+    if (!qwc) return;
+    if (!gs_async_on()) { gs_gif_feed_sync(data, qwc); return; }
+    if (qwc > GQ_MAX_QWC) { /* 8 MB in one transfer (GS memory is 4 MB): drain, then run it here */
+        if (t_vu_thread) fifo_wait_drain(&g_gsq, atomic_load(&g_gsq.wr));
+        else gs_async_sync();
+        gs_gif_feed_sync(data, qwc);
+        return;
+    }
+    ee_push(GQ_FEED, data, qwc, 0, 0);
+}
+
+/* PATH1: callers pass the packet length (vu1_gif_packet_len, at most 1024); the GS stops at EOP. */
 uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t max_qwc) {
     if (!gs_async_on()) return gs_gif_feed_packet_sync(data, max_qwc);
-    if (max_qwc) gq_push(GQ_PACKET, data, max_qwc, 0, 0);
+    if (max_qwc) ee_push(GQ_PACKET, data, max_qwc, 0, 0);
     return max_qwc;
+}
+
+/* ---- VIF1 / VU1 thread ---- */
+int vu1_async_on(void) { gs_async_on(); return g_vu_async; }
+
+void vu1_async_vif(const uint32_t *words, uint32_t count) {
+    if (count > GQ_MAX_QWC * 4u) { /* cannot be queued: drain, then run it here (its GIF output is queued as usual) */
+        vu1_async_sync();
+        vif1_run_back(words, count);
+        return;
+    }
+    if (count) fifo_push(&g_vuq, GQ_VIF, words, (count + 3u) / 4u, 0, count, 0);
+}
+
+void vu1_async_sync(void) {
+    if (g_vu_async && !t_vu_thread) fifo_wait_drain(&g_vuq, atomic_load(&g_vuq.wr));
 }
 
 /* ---- Privileged registers, EE side ---- */
@@ -231,32 +291,33 @@ uint64_t gs_priv_rd64(uint32_t phys) {
 void gs_priv_wr64(uint32_t phys, uint64_t val) {
     if (phys == 0x12001000u) { /* CSR: event bits are cleared by writing 1; only RESET reaches the GS */
         if (val & 0x208u) g_vsint_seen = moh_vblank_index();
-        if (g_log && (val & 8u)) { extern double moh_vblank_age_ms(void); printf("[VSCLR] age %.3f ms\n", moh_vblank_age_ms()); }
         if (val & 0x203u) InterlockedAnd(&g_gs_events, ~(LONG)((val & 0x200u) ? 3u : (val & 3u)));
         if (!(val & 0x200u)) return;
     } else if (phys == 0x12001080u) {
         InterlockedExchange64(&g_gs_siglblid, (LONG64)val);
         return;
     }
-    if (gs_async_on()) gq_push(GQ_PRIV, NULL, 0, phys, val);
+    if (gs_async_on()) ee_push(GQ_PRIV, NULL, 0, phys, val);
     else gs_priv_wr64_sync(phys, val);
 }
 
-/* Wait until the GS has processed everything queued so far (screenshots, shutdown). */
+/* Wait until the GS has processed everything queued so far (screenshots, read-back). */
 void gs_async_sync(void) {
     if (g_async <= 0) return;
-    gq_wait_drain(atomic_load(&g_wr));
+    vu1_async_sync();
+    fifo_wait_drain(&g_gsq, atomic_load(&g_gsq.wr));
 }
 
-void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc); /* gs/gs.c */
 void gs_local_to_host(uint8_t *dst, uint32_t qwc) {
-    LARGE_INTEGER t0 = qpc();
-    gs_async_sync(); /* the EE thread is the only producer: the worker stays idle until we return */
-    note_wait(t0);
+    if (gs_async_on()) {
+        LONGLONG t0 = qpc();
+        gs_async_sync(); /* the EE thread is the only source: both workers stay idle until we return */
+        note_wait(t0);
+    }
     gs_local_to_host_sync(dst, qwc);
 }
 
-/* Game-thread time spent waiting for the GS worker (perf script command). */
+/* Game-thread time spent waiting for the VU1/GS threads (perf script command). */
 void gs_async_wait_stats(uint64_t *us, uint64_t *count) {
     if (us) *us = g_wait_us;
     if (count) *count = g_waits;

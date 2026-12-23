@@ -43,6 +43,11 @@ uint64_t gs_priv_rd64(uint32_t phys);
 void gs_local_to_host(uint8_t *dst, uint32_t qwc);
 /* Wait until the GS thread has processed everything queued so far (gs/gs_async.c) */
 void gs_async_sync(void);
+/* VIF1/VU1 on its own thread (gs/gs_async.c): vu1_async_vif queues complete VIF1 commands;
+ * vu1_async_sync must run before the EE thread touches VU1 state directly. */
+int  vu1_async_on(void);
+void vu1_async_vif(const uint32_t *words, uint32_t count);
+void vu1_async_sync(void);
 void gs_async_wait_stats(uint64_t *us, uint64_t *count);
 /* VBLANKs since boot by the guest clock, delivered or not yet (hle/kernel.c); drives CSR.VSINT/FIELD */
 uint64_t moh_vblank_index(void);

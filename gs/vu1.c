@@ -68,7 +68,7 @@ Vu1Reg *vu1_reg_window(uint32_t idx) {
     return &tmp;
 }
 /* ctc2 $31 (CMSAR1) starts a VU1 program from VU0 macro mode */
-void ee_vu1_callms(EEContext *ctx, uint32_t start) { (void)ctx; vu1_run(start, 0); }
+void ee_vu1_callms(EEContext *ctx, uint32_t start) { (void)ctx; vu1_async_sync(); vu1_run(start, 0); }
 #endif
 
 static uint64_t g_st_up[64 + 128];
