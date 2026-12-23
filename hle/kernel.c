@@ -278,16 +278,25 @@ static void moh_hw_timebase(LARGE_INTEGER *now) {
 }
 
 /* VBLANK start/end if one is due (59.94 Hz of wall time). */
+/* Missed periods are caught up (delivered back to back) after a host stall of up to this many
+ * periods; a longer stall drops the backlog. The game measures time in VBLANKs (the frame
+ * limiter at 0x0012ED38 returns the VBLANKs elapsed since the last frame as the frame's time
+ * step), so dropped VBLANKs slow the game clock down against the wall clock. Stalls of a few
+ * hundred ms happen on heavy frames and memory card saves (pump_vb fell to 150..450 per 10 s
+ * on the profile save screen with the old 8-period limit). */
+#define MOH_VB_CATCHUP_PERIODS 60
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
          * without a back-edge poll) must not stretch the period, or the game's VBLANK-counted
          * frame limiter (2 VBLANKs per menu frame) waits longer than 1/30 s. Polls come only
          * ~30 times a second under load (and not at all during a long GS raster), so missed
-         * periods are delivered back to back, at most 8 per poll; a longer stall resynchronizes. */
+         * periods are delivered back to back, at most 8 per poll (the rest at the next polls);
+         * a stall longer than MOH_VB_CATCHUP_PERIODS resynchronizes. */
         LONGLONG period = g_qpf.QuadPart * 1001 / 60000;
         g_next_vb.QuadPart += period;
-        if (now.QuadPart - g_next_vb.QuadPart > 8 * period) g_next_vb.QuadPart = now.QuadPart + period; /* host stalled */
+        if (now.QuadPart - g_next_vb.QuadPart > MOH_VB_CATCHUP_PERIODS * period)
+            g_next_vb.QuadPart = now.QuadPart + period; /* host stalled */
         g_pump_vblanks++;
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
@@ -295,10 +304,18 @@ static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     }
 }
 
-/* Timer 1 compare interrupt (cause 10) at 100 Hz. */
+/* Timer 1 compare interrupt (cause 10) at 100 Hz. The game programs T1 as a 10 ms tick
+ * (MODE 0x182: BUSCLK/256 with compare interrupt, period 0x1680 at 0x51068C); its handler
+ * (0x00355300) adds one to the timer library's tick counters (0x510A14 / 0x510A18), which
+ * GetTicks (0x00356908) and the software alarms (0x00356818) use. Like VBLANK, the period
+ * advances from the due time and missed ticks are delivered back to back: re-arming from `now`
+ * lost every tick that fell into a poll gap (GS raster), and the timer library ran at 20..75 Hz
+ * (KSTAT c10 = 180..760 per 10 s instead of 1000). */
 static void moh_t1_due(EEContext *ctx, LARGE_INTEGER now) {
-    if (now.QuadPart >= g_next_t1.QuadPart) {
-        g_next_t1.QuadPart = now.QuadPart + g_qpf.QuadPart / 100;
+    LONGLONG period = g_qpf.QuadPart / 100;
+    for (int n = 0; n < 8 && now.QuadPart >= g_next_t1.QuadPart; n++) {
+        g_next_t1.QuadPart += period;
+        if (now.QuadPart - g_next_t1.QuadPart > 100 * period) g_next_t1.QuadPart = now.QuadPart + period; /* host stalled */
         moh_fire_intc(ctx, 10u); /* Timer 1 */
     }
 }
@@ -363,12 +380,13 @@ static void moh_periodic_stats(void) {
     uint64_t now = GetTickCount64();
     if (last_ms == 0) { last_ms = now; return; }
     if (now - last_ms < 10000u) return;
-    printf("[KSTAT] %llums: idle=%llums ticks=%llu polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X\n",
+    printf("[KSTAT] %llums: idle=%llums ticks=%llu polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X t1mode=0x%X t1comp=0x%X\n",
            (unsigned long long)(now - last_ms), (unsigned long long)(g_idle_ms - last_idle),
            (unsigned long long)((uint64_t)g_timer_ticks - last_ticks), (unsigned long long)(g_polls - last_polls), (unsigned long long)(g_pump_vblanks - last_vb),
            (unsigned long long)(g_intc_fired[2] - last_fired[2]), (unsigned long long)(g_intc_fired[3] - last_fired[3]),
            (unsigned long long)(g_intc_fired[9] - last_fired[9]), (unsigned long long)(g_intc_fired[10] - last_fired[10]),
-           g_cur_tid, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000000u) & 0xFFFFu : 0u);
+           g_cur_tid, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000000u) & 0xFFFFu : 0u,
+           g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000810u) : 0u, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000820u) : 0u);
     last_ms = now; last_idle = g_idle_ms; last_polls = g_polls; last_ticks = (uint64_t)g_timer_ticks; last_vb = g_pump_vblanks;
     memcpy(last_fired, g_intc_fired, sizeof(last_fired));
 }

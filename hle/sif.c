@@ -520,6 +520,16 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 (void)w6;
                 ret = 0;
             }
+            {   /* MOH_FILEIO_LOG=1: one line per FILEIO call (time since boot, fd, args, result) */
+                static int fio_log = -1;
+                if (fio_log < 0) fio_log = getenv("MOH_FILEIO_LOG") ? 1 : 0;
+                if (fio_log && rpc_num <= 4u) {
+                    static ULONGLONG fio_t0;
+                    if (!fio_t0) fio_t0 = GetTickCount64();
+                    printf("[FIO] t=%.2f fn=%u fd=%d a=0x%X b=0x%X mode=%u -> %d\n",
+                           (double)(GetTickCount64() - fio_t0) / 1000.0, rpc_num, (int)w3, w4, w5, mode, ret);
+                }
+            }
             if (write_ret) {
                 if (recv_ptr) ee_wr32(ctx, recv_ptr, (uint32_t)ret);
                 if (w1 && ee_ptr(ctx, w1)) ee_wr32(ctx, w1, (uint32_t)ret);

@@ -386,7 +386,7 @@ static void gs_stat_flush(uint64_t dispfb) {
     g_stat_raster_cyc = 0;
 }
 
-void gs_priv_wr64(uint32_t phys, uint64_t val) {
+void gs_priv_wr64_sync(uint32_t phys, uint64_t val) {
     switch (phys) {
         case 0x12000000u: g_pmode = val; break;
         case 0x12000070u: g_dispfb1 = val; break;
@@ -1721,11 +1721,13 @@ static uint32_t gs_gif_feed_timed(const uint8_t *data, uint32_t qwc, int stop_at
 }
 
 /* PATH2/PATH3 stream: may hold several packets back to back. */
-void gs_gif_feed(const uint8_t *data, uint32_t qwc) { gs_gif_feed_timed(data, qwc, 0); }
+/* gs_gif_feed / gs_gif_feed_packet / gs_priv_wr64 (gs/gs_async.c) queue to the GS worker thread
+ * or call these directly (MOH_GS_ASYNC=0). */
+void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc) { gs_gif_feed_timed(data, qwc, 0); }
 
 /* PATH1 (VU1 XGKICK): exactly one packet, ending at the first tag with EOP=1. Whatever follows
  * in VU memory is unrelated data and must not be parsed. Returns qwords consumed. */
-uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t max_qwc) { return gs_gif_feed_timed(data, max_qwc, 1); }
+uint32_t gs_gif_feed_packet_sync(const uint8_t *data, uint32_t max_qwc) { return gs_gif_feed_timed(data, max_qwc, 1); }
 
 static uint32_t gs_gif_feed_inner(const uint8_t *data, uint32_t qwc, int stop_at_eop) {
     uint32_t pos = 0;
