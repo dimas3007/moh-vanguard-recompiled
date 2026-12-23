@@ -1,7 +1,8 @@
 """Bit-exactness and race test for the GS rasterizer on synthetic GIF traffic.
 
 usage: python tools/test/gsfuzz.py <old gs.c> [--seeds a-b] [--flips n] [--dir tmp] [--keep]
-                                   [--dump flip,flip]
+                                   [--dump flip,flip] [--new gs.c] [--variants t0,sim4a,...]
+                                   [--scenes world,rtt,...]
   Generates one GS log per seed (the format of MOH_GS_RECORD, see gs/gs.c) with the cases that
   recorded gameplay may lack: textured/gouraud/fogged triangles, strips and fans, lines, points,
   every frame, Z and texture format, dithering, DATE, all AFAIL modes, SCANMSK, FBMSK, TEXA, all
@@ -360,13 +361,15 @@ class Gen:
             self.prims(r.randrange(2, 8), 1200, 1900, r.choice([0, 8, 0x48]), (3, 4, 6, 2, 0), 0.4)
         return 0, 10, 0
 
-    def run(self, flips):
+    def run(self, flips, only=""):
         self.begin()
         r = self.r
         sc = [self.scene_world] * 4 + [self.scene_formats] * 5 + [self.scene_rtt] * 5 + [self.scene_upload] * 4 + [self.scene_wrap] * 2
+        if only:
+            sc = [getattr(self, "scene_" + n) for n in only.split(",")]
         kinds = []
         for i in range(flips):
-            s = self.scene_long if i in (flips // 3, 2 * flips // 3) else r.choice(sc)
+            s = self.scene_long if not only and i in (flips // 3, 2 * flips // 3) else r.choice(sc)
             kinds.append(s.__name__)
             fb, bw, psm = s()
             self.flip(fb, bw, psm if psm in CT else 0)
@@ -376,7 +379,8 @@ class Gen:
 def main():
     a = sys.argv[1:]
     old = os.path.abspath(a.pop(0))
-    opt = {"--seeds": "1-8", "--flips": "60", "--dir": os.path.join(ROOT, "build", "gsfuzz"), "--dump": ""}
+    opt = {"--seeds": "1-8", "--flips": "60", "--dir": os.path.join(ROOT, "build", "gsfuzz"), "--dump": "",
+           "--new": os.path.join(ROOT, "gs", "gs.c"), "--variants": "", "--scenes": ""}
     keep = "--keep" in a
     a = [x for x in a if x != "--keep"]
     while a:
@@ -385,17 +389,19 @@ def main():
     d = os.path.abspath(opt["--dir"])
     os.makedirs(d, exist_ok=True)
     exe = {}
-    for name, src in (("old", old), ("new", os.path.join(ROOT, "gs", "gs.c"))):
+    for name, src in (("old", old), ("new", os.path.abspath(opt["--new"]))):
         exe[name] = os.path.join(d, "replay_%s.exe" % name)
         subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gsreplay.py"), "--gs", src, "--out", exe[name]], check=True)
     variants = [("t0", "0", []), ("sim4a", "4", ["-sim", "1"]), ("sim4d", "4", ["-sim", "2"]), ("sim3d", "3", ["-sim", "2"]),
                 ("sim7a", "7", ["-sim", "1"]), ("sim8d", "8", ["-sim", "2"]), ("t2", "2", []), ("t3", "3", []),
                 ("t4", "4", []), ("t4r", "4", ["-restart", "3"]), ("t8", "8", [])]
+    if opt["--variants"]:
+        variants = [v for v in variants if v[0] in opt["--variants"].split(",")]
     bad = total = 0
     for seed in range(int(lo), int(hi or lo) + 1):
         log = os.path.join(d, "fuzz%d.bin" % seed)
         with open(log, "wb") as f:
-            kinds = Gen(seed, f).run(int(opt["--flips"]))
+            kinds = Gen(seed, f).run(int(opt["--flips"]), opt["--scenes"])
 
         def replay(e, threads, extra):
             env = dict(os.environ, MOH_GS_THREADS=threads)

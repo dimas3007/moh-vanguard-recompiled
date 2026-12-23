@@ -1587,18 +1587,21 @@ GS_FI void gs_sprite_rows(const GsDraw *dp, const GsSpriteSetup *s, const GsVtx 
     wsp->bil[0] += wl.bil[0]; wsp->bil[1] += wl.bil[1];
 }
 
+static int gs_draw_tk(const GsDraw *d) {
+    if (d->textured && d->tlay_id >= 0) {
+        if (d->tpsm == 0x00u || d->tpsm == 0x30u) return TK_CT32;
+        if (d->tpsm == 0x13u) return TK_T8;
+        if (d->tpsm == 0x14u) return TK_T4;
+    }
+    return TK_GEN;
+}
+
 static void gs_rs_sprite(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, int bk, int bn, GsWStat *ws) {
     GsSpriteSetup s;
     gs_sprite_setup(d, v0, v1, &s);
     uint64_t cnt = 0;
     if (!gs_sprite_fill(d, &s, v1, bk, bn, &cnt)) {
-        int tk = TK_GEN;
-        if (d->textured && d->tlay_id >= 0) {
-            if (d->tpsm == 0x00u || d->tpsm == 0x30u) tk = TK_CT32;
-            else if (d->tpsm == 0x13u) tk = TK_T8;
-            else if (d->tpsm == 0x14u) tk = TK_T4;
-        }
-        switch (tk * 2 + (d->bilinear ? 1 : 0)) {
+        switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
             case TK_CT32 * 2:     gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 0); break;
             case TK_CT32 * 2 + 1: gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 1); break;
             case TK_T8 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 0); break;
@@ -1631,10 +1634,43 @@ static int64_t gs_tri_bounds(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, 
     return 0;
 }
 
+/* Perspective/affine texel lookup with the format (TK) and filter (BIL) known at compile time;
+ * same values as gs_tex_sample. */
+GS_FI uint32_t gs_tk_sample(const GsDraw *d, const GsLayout *TL, GsWStat *ws, const int TK, const int BIL, float u, float v) {
+    if (TK == TK_GEN) return gs_tex_sample(d, ws, u, v);
+    const uint32_t *ux = g_txt[d->tlay_id][0], *ux1 = g_txt[d->tlay_id][1];
+    if (!BIL) {
+        uint32_t ui = (uint32_t)gs_wrap(gs_floor_i(u), d->wms, d->tw, d->minu, d->maxu);
+        uint32_t vi = (uint32_t)gs_wrap(gs_floor_i(v), d->wmt, d->th, d->minv, d->maxv);
+        uint32_t rb = d->tbase + (vi >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[vi & TL->phm];
+        const uint32_t *ut = (TK != TK_CT32 && (((vi >> 1) ^ (vi >> 2)) & 1u)) ? ux1 : ux;
+        return gs_tk_fetch(d, TK, (rb + ut[ui]) & TL->mask);
+    }
+    float fu = u - 0.5f, fv = v - 0.5f;
+    int32_t iu = gs_floor_i(fu), iv = gs_floor_i(fv);
+    uint32_t wu = (uint32_t)((fu - (float)iu) * 16.0f), wv = (uint32_t)((fv - (float)iv) * 16.0f);
+    if (wu > 16u) wu = 16u;
+    if (wv > 16u) wv = 16u;
+    ws->bil[(wu | wv) != 0u]++;
+    uint32_t ua = (uint32_t)gs_wrap(iu, d->wms, d->tw, d->minu, d->maxu);
+    uint32_t ub = (uint32_t)gs_wrap(iu + 1, d->wms, d->tw, d->minu, d->maxu);
+    uint32_t va = (uint32_t)gs_wrap(iv, d->wmt, d->th, d->minv, d->maxv);
+    uint32_t vb = (uint32_t)gs_wrap(iv + 1, d->wmt, d->th, d->minv, d->maxv);
+    uint32_t rba = d->tbase + (va >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[va & TL->phm];
+    uint32_t rbb = d->tbase + (vb >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[vb & TL->phm];
+    const uint32_t *uta = (TK != TK_CT32 && (((va >> 1) ^ (va >> 2)) & 1u)) ? ux1 : ux;
+    const uint32_t *utb = (TK != TK_CT32 && (((vb >> 1) ^ (vb >> 2)) & 1u)) ? ux1 : ux;
+    uint32_t c00 = gs_tk_fetch(d, TK, (rba + uta[ua]) & TL->mask);
+    uint32_t c10 = gs_tk_fetch(d, TK, (rba + uta[ub]) & TL->mask);
+    uint32_t c01 = gs_tk_fetch(d, TK, (rbb + utb[ua]) & TL->mask);
+    uint32_t c11 = gs_tk_fetch(d, TK, (rbb + utb[ub]) & TL->mask);
+    return gs_bilerp(c00, c10, c01, c11, wu, wv);
+}
+
 /* Triangle in 12.4 space; pixel (x, y) sampled at (x*16, y*16); top-left fill rule.
  * v0, v1, v2 are already wound counter-clockwise (positive area); vlast gives the flat colour. */
-static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, const GsVtx *pv2, uint32_t flat_rgba,
-                      int bk, int bn, GsWStat *wsp) {
+GS_FI void gs_tri_rows(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, const GsVtx *pv2, uint32_t flat_rgba,
+                       int bk, int bn, GsWStat *wsp, const int TK, const int BIL) {
     const GsDraw dl = *dp, *d = &dl;
     GsWStat wl = { { 0, 0 } }, *ws = &wl;
     GsVtx v0 = *pv0, v1 = *pv1, v2 = *pv2;
@@ -1650,6 +1686,7 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
     const GsLayout *FL = &g_lay[d->flay], *ZL = &g_lay[d->zlay];
     const uint32_t *fxt = g_fxt[d->flay], *zxt = g_fxt[d->zlay];
     const uint32_t vm = GS_VRAM_SIZE - 1u;
+    const GsLayout *TL = (TK != TK_GEN) ? &g_lay[d->tlay_id] : NULL;
     uint64_t cnt = 0;
 
     /* Edge e (a -> b): w = (px - ax)*(by - ay) - (py - ay)*(bx - ax), linear in the pixel x:
@@ -1710,6 +1747,10 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
                 z = (zd >= 4294967295.0) ? 0xFFFFFFFFu : (zd <= 0.0) ? 0u : (uint32_t)zd;
             }
 
+            uint32_t fo = (frow + fxt[x]) & vm, zo = (zrow + zxt[x]) & vm;
+            GsPx p;
+            if (!gs_px_pre(d, &p, x, fo, zo, z)) continue;
+
             uint32_t col = flat_rgba;
             if (gouraud) {
                 uint32_t r = (uint32_t)(b0*(v0.rgba&0xFFu) + b1*(v1.rgba&0xFFu) + b2*(v2.rgba&0xFFu));
@@ -1733,11 +1774,25 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
                     tv = (b0 * v0.t + b1 * v1.t + b2 * v2.t) * inv_q * (float)d->th;
                 }
             }
-            gs_pixel(d, ws, x, y, (frow + fxt[x]) & vm, (zrow + zxt[x]) & vm, z, col, tu, tv, fog);
+            uint32_t tc = textured ? gs_tk_sample(d, TL, ws, TK, BIL, tu, tv) : 0u;
+            gs_px_post(d, &p, x, y, fo, zo, col, tc, fog);
         }
     }
     wsp->bil[0] += wl.bil[0]; wsp->bil[1] += wl.bil[1];
     if (d->stat && cnt) InterlockedAdd64((volatile LONG64 *)&d->stat->px, (LONG64)cnt);
+}
+
+static void gs_rs_tri(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, const GsVtx *v2, uint32_t flat,
+                      int bk, int bn, GsWStat *ws) {
+    switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
+        case TK_CT32 * 2:     gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 0); break;
+        case TK_CT32 * 2 + 1: gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 1); break;
+        case TK_T8 * 2:       gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T8, 0); break;
+        case TK_T8 * 2 + 1:   gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T8, 1); break;
+        case TK_T4 * 2:       gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T4, 0); break;
+        case TK_T4 * 2 + 1:   gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T4, 1); break;
+        default:              gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_GEN, 0); break;
+    }
 }
 
 static void gs_rs_point(const GsDraw *d, const GsVtx *v, int bk, int bn, GsWStat *ws) {
