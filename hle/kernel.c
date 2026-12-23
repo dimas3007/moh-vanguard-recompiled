@@ -311,6 +311,10 @@ uint64_t moh_vblank_index(void) {
     return last;
 }
 
+double moh_vblank_age_ms(void) {
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - g_vb_delivered_at) * 1000.0 / (double)g_qpf.QuadPart;
+}
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
