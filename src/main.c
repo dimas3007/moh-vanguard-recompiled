@@ -143,6 +143,9 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   pad                       print the game's port-0 pad record (type, state, buttons, sticks)
  *   memdump <addr> <len> <f>  write <len> bytes of guest RAM at <addr> (hex) to file <f>
  *   live <file>               continue with commands appended to <file> as they arrive
+ *   peek <addr>               print one guest word (hex)
+ *   peekf <addr> [n]          print n guest floats
+ *   raster <0|1>              0 = skip GS drawing (fast-forward menus and loading), 1 = draw
  *   exit                      quit the process
  * Buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square */
 static const char *g_script_path = NULL;
@@ -366,6 +369,20 @@ static DWORD WINAPI script_driver(LPVOID param) {
             if (p) memcpy(&v, p, 4);
             if (p) printf("[PEEK] %08X = %08X (%u)\n", a, v, v);
             else printf("[PEEK] %08X unmapped (not RAM/scratchpad)\n", a);
+        } else if (strcmp(cmd, "peekf") == 0) {
+            /* peekf <hex addr> [n]: print n guest floats (default 4) */
+            uint32_t a = (uint32_t)strtoul(arg, NULL, 16) & ~3u;
+            int cnt = n >= 3 ? hold : 4;
+            printf("[PEEKF] %08X:", a);
+            for (int i = 0; i < cnt; i++) {
+                const uint8_t *p = ee_ptr(ctx, a + 4u * (uint32_t)i);
+                float v = 0;
+                if (p) memcpy(&v, p, 4);
+                printf(" %g", v);
+            }
+            printf("\n");
+        } else if (strcmp(cmd, "raster") == 0) {
+            gs_set_raster(atoi(arg));
         } else if (strcmp(cmd, "prof") == 0) {
             prof_command(arg, line);
         } else if (strcmp(cmd, "exit") == 0) {

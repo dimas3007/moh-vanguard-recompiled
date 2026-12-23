@@ -40,7 +40,8 @@ typedef struct EEContext {
     uint32_t vi[16];
     float    vq;
     float    vp;
-    uint32_t vu0_status;
+    uint32_t vu0_mac;        /* MAC flags of the last FMAC macro instruction */
+    uint32_t vu0_mac_sticky; /* OR of vu0_mac since the last status write */
 
     /* Guest memory */
     uint8_t *ram; /* 32 MB EE main RAM (0x00000000..0x01FFFFFF) */

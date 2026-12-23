@@ -2142,8 +2142,14 @@ static void gs_tex_range(float a, float b, int bil, uint32_t mode, int32_t size,
 
 /* Queue (or draw) one primitive with the state in g_d. bx0..by1: inclusive pixel bounds after
  * scissor (used for hazard pages). */
+/* Script command "raster 0": drop draws (uploads and register state still run) to fast-forward
+ * headless runs through menus and loading screens. */
+static volatile int g_gs_raster = 1;
+void gs_set_raster(int on) { g_gs_raster = on; }
+
 static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, uint32_t flat,
                       int32_t bx0, int32_t by0, int32_t bx1, int32_t by1) {
+    if (!g_gs_raster) return;
     gs_threads_init();
     GsCmd cmd;
     cmd.kind = (uint32_t)kind; cmd.flat = flat;
