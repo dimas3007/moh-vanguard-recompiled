@@ -51,10 +51,11 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 
 ## Open blockers
 
-1. No 3D world in level 1_1: the GS receives only sprites (about 450 per frame: HUD, captions and
-   full-screen passes; `MOH_GS_STATS=1` shows `types=0/0/0/0/0/0/446`), so the screen is white
-   with HUD text. The VU1 world path produces no triangles; the vu report saw degenerate vertices
-   (all at the screen centre, huge w), which points at the matrices or input data (EE/VU0 side).
+1. (Fixed) No 3D world in level 1_1. The game's "set identity matrix" helper `0x004B0EB0` (about
+   270 call sites) reads a constant matrix from VU0 data memory with `vlqi`; the recompiler's
+   COP2 code ignored VU0 memory, so every such matrix held stale registers and all geometry was
+   far off screen. See "VU0" below. The same fix removes the stale captions and overlapping story
+   paragraphs, because the world now overwrites the back buffer.
 2. The pause menu opens with START but neither START nor CROSS closes it in scripted runs.
    In-level prompts lose their button glyph ("Press    to Flare Chute", "Pressssss to Change
    Weapons"), and the loading-screen story paragraphs overlap (as on the gs branch).
@@ -74,6 +75,23 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    stays in the parachute drop, with no world), not the audio pipeline; not confirmed.
 5. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
    the copies inside the `.VIV` archives, so this is expected, not missing data.
+
+## VU0
+
+- Macro mode (`runtime/ee_cop2.h`, arithmetic shared with the micro-mode interpreter in
+  `runtime/vu_fmac.h`) follows PCSX2, including MAC/status/clip flags (the game reads the MAC flags
+  with `cfc2 $17` at 81 places) and VU0 data memory. VU0 chops; VU1 keeps round-to-nearest
+  (`MOH_VU_ROUND=chop` changes it).
+- Micro mode (`gs/vu0.c`) is `gs/vu1.c` built with VU0's memory sizes. `vcallms` runs a program to
+  its E bit at once, on the VF/VI/ACC/Q/flags of the calling EE context. The game has one VU0
+  program image (0x14A instructions, ELF address 0x542300), the inner loops of its collision
+  library at `0x0048C7F0`..`0x0048E000`. `MOH_VU0_STATS=1` prints each start address and caller.
+- VIF0 (`gs/vif0.c`) is `gs/vif1.c` built for VU0: DMA channel 0, FIFO `0x10004000`, registers
+  `0x10003800`. The VU memories are mapped at `0x11000000`..`0x1100FFFF`.
+- Not modelled: the FMAC underflow flag, the overflow flag while chopping (the host returns Fmax,
+  as in PCSX2), D/T stops, and VU0 programs writing VU1's integer registers through `0x4200`.
+- `python tools/test/vu0_difftest.py [workdir] [seed]` checks every op (macro and micro, all
+  aliasing, masks and edge values), flow control, transfers and VIF0 against an exact model.
 
 ## Compared with downhill-revived
 
