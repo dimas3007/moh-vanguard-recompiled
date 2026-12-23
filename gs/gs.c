@@ -4,6 +4,7 @@
 #include <math.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <xmmintrin.h>
 #include "gs.h"
 #include "ee_mem.h"
 
@@ -899,6 +900,7 @@ typedef struct {
     uint32_t tbase, tbwe;
     const uint32_t *pal;                /* decoded CLUT (indexed textures) */
     GsStatRow *stat;
+    uint32_t csr;                       /* MXCSR of the submitting thread (see gs_worker_main) */
 } GsDraw;
 static GsDraw g_d;
 
@@ -1100,6 +1102,7 @@ static void gs_setup_draw(uint32_t ep) {
         }
     }
     d->stat = g_stat_cur;
+    d->csr = _mm_getcsr() & 0xFFC0u;
 }
 
 /* ---- Pixel pipeline ----------------------------------------------------------------------- */
@@ -1584,18 +1587,21 @@ GS_FI void gs_sprite_rows(const GsDraw *dp, const GsSpriteSetup *s, const GsVtx 
     wsp->bil[0] += wl.bil[0]; wsp->bil[1] += wl.bil[1];
 }
 
+static int gs_draw_tk(const GsDraw *d) {
+    if (d->textured && d->tlay_id >= 0) {
+        if (d->tpsm == 0x00u || d->tpsm == 0x30u) return TK_CT32;
+        if (d->tpsm == 0x13u) return TK_T8;
+        if (d->tpsm == 0x14u) return TK_T4;
+    }
+    return TK_GEN;
+}
+
 static void gs_rs_sprite(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, int bk, int bn, GsWStat *ws) {
     GsSpriteSetup s;
     gs_sprite_setup(d, v0, v1, &s);
     uint64_t cnt = 0;
     if (!gs_sprite_fill(d, &s, v1, bk, bn, &cnt)) {
-        int tk = TK_GEN;
-        if (d->textured && d->tlay_id >= 0) {
-            if (d->tpsm == 0x00u || d->tpsm == 0x30u) tk = TK_CT32;
-            else if (d->tpsm == 0x13u) tk = TK_T8;
-            else if (d->tpsm == 0x14u) tk = TK_T4;
-        }
-        switch (tk * 2 + (d->bilinear ? 1 : 0)) {
+        switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
             case TK_CT32 * 2:     gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 0); break;
             case TK_CT32 * 2 + 1: gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 1); break;
             case TK_T8 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 0); break;
@@ -1628,10 +1634,43 @@ static int64_t gs_tri_bounds(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, 
     return 0;
 }
 
+/* Perspective/affine texel lookup with the format (TK) and filter (BIL) known at compile time;
+ * same values as gs_tex_sample. */
+GS_FI uint32_t gs_tk_sample(const GsDraw *d, const GsLayout *TL, GsWStat *ws, const int TK, const int BIL, float u, float v) {
+    if (TK == TK_GEN) return gs_tex_sample(d, ws, u, v);
+    const uint32_t *ux = g_txt[d->tlay_id][0], *ux1 = g_txt[d->tlay_id][1];
+    if (!BIL) {
+        uint32_t ui = (uint32_t)gs_wrap(gs_floor_i(u), d->wms, d->tw, d->minu, d->maxu);
+        uint32_t vi = (uint32_t)gs_wrap(gs_floor_i(v), d->wmt, d->th, d->minv, d->maxv);
+        uint32_t rb = d->tbase + (vi >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[vi & TL->phm];
+        const uint32_t *ut = (TK != TK_CT32 && (((vi >> 1) ^ (vi >> 2)) & 1u)) ? ux1 : ux;
+        return gs_tk_fetch(d, TK, (rb + ut[ui]) & TL->mask);
+    }
+    float fu = u - 0.5f, fv = v - 0.5f;
+    int32_t iu = gs_floor_i(fu), iv = gs_floor_i(fv);
+    uint32_t wu = (uint32_t)((fu - (float)iu) * 16.0f), wv = (uint32_t)((fv - (float)iv) * 16.0f);
+    if (wu > 16u) wu = 16u;
+    if (wv > 16u) wv = 16u;
+    ws->bil[(wu | wv) != 0u]++;
+    uint32_t ua = (uint32_t)gs_wrap(iu, d->wms, d->tw, d->minu, d->maxu);
+    uint32_t ub = (uint32_t)gs_wrap(iu + 1, d->wms, d->tw, d->minu, d->maxu);
+    uint32_t va = (uint32_t)gs_wrap(iv, d->wmt, d->th, d->minv, d->maxv);
+    uint32_t vb = (uint32_t)gs_wrap(iv + 1, d->wmt, d->th, d->minv, d->maxv);
+    uint32_t rba = d->tbase + (va >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[va & TL->phm];
+    uint32_t rbb = d->tbase + (vb >> TL->phs) * d->tbwe * TL->pagesz + TL->yt[vb & TL->phm];
+    const uint32_t *uta = (TK != TK_CT32 && (((va >> 1) ^ (va >> 2)) & 1u)) ? ux1 : ux;
+    const uint32_t *utb = (TK != TK_CT32 && (((vb >> 1) ^ (vb >> 2)) & 1u)) ? ux1 : ux;
+    uint32_t c00 = gs_tk_fetch(d, TK, (rba + uta[ua]) & TL->mask);
+    uint32_t c10 = gs_tk_fetch(d, TK, (rba + uta[ub]) & TL->mask);
+    uint32_t c01 = gs_tk_fetch(d, TK, (rbb + utb[ua]) & TL->mask);
+    uint32_t c11 = gs_tk_fetch(d, TK, (rbb + utb[ub]) & TL->mask);
+    return gs_bilerp(c00, c10, c01, c11, wu, wv);
+}
+
 /* Triangle in 12.4 space; pixel (x, y) sampled at (x*16, y*16); top-left fill rule.
  * v0, v1, v2 are already wound counter-clockwise (positive area); vlast gives the flat colour. */
-static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, const GsVtx *pv2, uint32_t flat_rgba,
-                      int bk, int bn, GsWStat *wsp) {
+GS_FI void gs_tri_rows(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, const GsVtx *pv2, uint32_t flat_rgba,
+                       int bk, int bn, GsWStat *wsp, const int TK, const int BIL) {
     const GsDraw dl = *dp, *d = &dl;
     GsWStat wl = { { 0, 0 } }, *ws = &wl;
     GsVtx v0 = *pv0, v1 = *pv1, v2 = *pv2;
@@ -1647,6 +1686,7 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
     const GsLayout *FL = &g_lay[d->flay], *ZL = &g_lay[d->zlay];
     const uint32_t *fxt = g_fxt[d->flay], *zxt = g_fxt[d->zlay];
     const uint32_t vm = GS_VRAM_SIZE - 1u;
+    const GsLayout *TL = (TK != TK_GEN) ? &g_lay[d->tlay_id] : NULL;
     uint64_t cnt = 0;
 
     /* Edge e (a -> b): w = (px - ax)*(by - ay) - (py - ay)*(bx - ax), linear in the pixel x:
@@ -1707,6 +1747,10 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
                 z = (zd >= 4294967295.0) ? 0xFFFFFFFFu : (zd <= 0.0) ? 0u : (uint32_t)zd;
             }
 
+            uint32_t fo = (frow + fxt[x]) & vm, zo = (zrow + zxt[x]) & vm;
+            GsPx p;
+            if (!gs_px_pre(d, &p, x, fo, zo, z)) continue;
+
             uint32_t col = flat_rgba;
             if (gouraud) {
                 uint32_t r = (uint32_t)(b0*(v0.rgba&0xFFu) + b1*(v1.rgba&0xFFu) + b2*(v2.rgba&0xFFu));
@@ -1730,11 +1774,25 @@ static void gs_rs_tri(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, cons
                     tv = (b0 * v0.t + b1 * v1.t + b2 * v2.t) * inv_q * (float)d->th;
                 }
             }
-            gs_pixel(d, ws, x, y, (frow + fxt[x]) & vm, (zrow + zxt[x]) & vm, z, col, tu, tv, fog);
+            uint32_t tc = textured ? gs_tk_sample(d, TL, ws, TK, BIL, tu, tv) : 0u;
+            gs_px_post(d, &p, x, y, fo, zo, col, tc, fog);
         }
     }
     wsp->bil[0] += wl.bil[0]; wsp->bil[1] += wl.bil[1];
     if (d->stat && cnt) InterlockedAdd64((volatile LONG64 *)&d->stat->px, (LONG64)cnt);
+}
+
+static void gs_rs_tri(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, const GsVtx *v2, uint32_t flat,
+                      int bk, int bn, GsWStat *ws) {
+    switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
+        case TK_CT32 * 2:     gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 0); break;
+        case TK_CT32 * 2 + 1: gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 1); break;
+        case TK_T8 * 2:       gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T8, 0); break;
+        case TK_T8 * 2 + 1:   gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T8, 1); break;
+        case TK_T4 * 2:       gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T4, 0); break;
+        case TK_T4 * 2 + 1:   gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_T4, 1); break;
+        default:              gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_GEN, 0); break;
+    }
 }
 
 static void gs_rs_point(const GsDraw *d, const GsVtx *v, int bk, int bn, GsWStat *ws) {
@@ -1795,14 +1853,16 @@ static void gs_rs_line(const GsDraw *d, const GsVtx *pv0, const GsVtx *pv1, int 
 }
 
 /* ---- Rasterizer threads ---------------------------------------------------------------------
- * MOH_GS_THREADS=<n> (default min(4, cores / 2); 0 or 1 = rasterize on the GS thread). Primitives
+ * MOH_GS_THREADS=<n> (default: see gs_threads_init; 0 or 1 = rasterize on the GS thread). Primitives
  * are queued with a snapshot of their state; every worker walks the whole queue in order and
  * draws only the rows it owns, so per pixel the primitive order is the same as drawing serially.
  * The queue is drained (gs_barrier) before anything that reads or writes VRAM outside the
  * rasterizer (uploads, local copies, CLUT loads, display read-out), and when a primitive reads
  * (texture) or writes (frame/Z through a different address mapping) a VRAM page that a queued
  * primitive writes, or writes a page a queued primitive reads. A primitive that reads its own
- * output, or whose frame and Z share a page, is drawn alone on the GS thread. */
+ * output, or whose frame and Z share a page, is drawn alone on the GS thread.
+ * Rounding: the EE thread runs with round-toward-zero and VU1 (PATH1) with round-to-nearest, and
+ * texture coordinates depend on it, so each draw carries its submitter's MXCSR to the workers. */
 enum { CMD_POINT, CMD_LINE, CMD_TRI, CMD_SPRITE };
 typedef struct {
     const GsDraw *d;
@@ -1810,21 +1870,31 @@ typedef struct {
     GsVtx v[3];
 } GsCmd;
 
+#ifndef GS_QCAP /* tools/test/gsfuzz.py also tests tiny limits */
 #define GS_QCAP      16384u
 #define GS_ARENA_CAP (2u << 20)
+#endif
 static GsCmd   *g_q;
 static uint32_t g_qn;                  /* commands in the current batch (all published) */
 static uint8_t *g_arena;
 static uint32_t g_arena_used;
-static const GsDraw *g_q_last_d;
+static const GsDraw *g_q_last_d;       /* newest snapshot in the arena ... */
+static GsDraw   g_q_last_src;          /* ... and the g_d it was taken from */
 static int      g_nworkers = -1;
-static volatile LONG g_q_pub, g_q_epoch, g_q_sig, g_q_sleepers, g_q_prod_wait;
+static volatile LONG g_q_pub, g_q_epoch, g_q_sig, g_q_sleepers, g_q_prod_wait, g_q_quit;
+static HANDLE   g_worker_h[GS_MAX_WORKERS];
+#ifdef GS_TEST_HOOKS
+/* Race test (tools/gsreplay.c -sim): no threads; the batch is drawn at the barrier, one worker
+ * after the other (1 = ascending, 2 = descending). Any missing barrier or any dependence between
+ * rows of different workers then changes the output deterministically. */
+static int      g_q_sim = 0;
+#endif
 typedef struct { volatile LONG64 done; char pad[56]; } GsWDone;
 static GsWDone  g_wdone[GS_MAX_WORKERS];
 static SRWLOCK  g_q_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_q_cv = CONDITION_VARIABLE_INIT, g_q_done_cv = CONDITION_VARIABLE_INIT;
 /* VRAM page hazard tracking for the queued batch */
-static uint32_t g_pg_wsig[512];        /* address mapping that queued primitives write (0 = none) */
+static uint32_t g_pg_wsig[512];        /* gs_map_sig of the queued primitives that write it (0 = none) */
 static uint8_t  g_pg_rd[512];          /* read as texture by a queued primitive */
 static uint8_t  g_pg_upl[512];         /* destination of the active HWREG upload */
 static int      g_upl_all = 0;         /* upload rectangle too large to track: every page */
@@ -1839,18 +1909,25 @@ static void gs_raster_cmd(const GsCmd *c, int bk, int bn, GsWStat *ws) {
     }
 }
 
+#define GS_ACQ(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
+
 static DWORD WINAPI gs_worker_main(LPVOID param) {
     int k = (int)(intptr_t)param;
+    uint32_t csr = _mm_getcsr() & 0xFFC0u;
     LONG e = -1;
     LONG i = 0;
     for (;;) {
-        LONG s = g_q_sig;
-        LONG ce = g_q_epoch;
-        LONG n = g_q_pub;
-        if (g_q_epoch != ce) continue;       /* batch reset while reading: retry */
+        LONG s = GS_ACQ(g_q_sig);
+        LONG ce = GS_ACQ(g_q_epoch);
+        LONG n = GS_ACQ(g_q_pub);
+        if (GS_ACQ(g_q_epoch) != ce) continue; /* batch reset while reading: retry */
         if (ce != e) { e = ce; i = 0; }
         if (i < n) {
-            while (i < n) { gs_raster_cmd(&g_q[i], k, g_nworkers, &g_wstat[k]); i++; }
+            for (; i < n; i++) {
+                const GsCmd *c = &g_q[i];
+                if (c->d->csr != csr) { csr = c->d->csr; _mm_setcsr(csr); }
+                gs_raster_cmd(c, k, g_nworkers, &g_wstat[k]);
+            }
             continue;
         }
         InterlockedExchange64(&g_wdone[k].done, ((LONG64)e << 32) | (LONG64)(uint32_t)i);
@@ -1859,6 +1936,7 @@ static DWORD WINAPI gs_worker_main(LPVOID param) {
             ReleaseSRWLockExclusive(&g_q_lock);
             WakeAllConditionVariable(&g_q_done_cv);
         }
+        if (GS_ACQ(g_q_quit)) return 0;
         for (int spin = 0; spin < 4000 && g_q_sig == s; spin++) YieldProcessor();
         if (g_q_sig != s) continue;
         InterlockedIncrement(&g_q_sleepers);
@@ -1867,7 +1945,15 @@ static DWORD WINAPI gs_worker_main(LPVOID param) {
         ReleaseSRWLockExclusive(&g_q_lock);
         InterlockedDecrement(&g_q_sleepers);
     }
-    return 0;
+}
+
+static void gs_wake_workers(void) {
+    InterlockedIncrement(&g_q_sig);
+    if (g_q_sleepers) {
+        AcquireSRWLockExclusive(&g_q_lock);
+        ReleaseSRWLockExclusive(&g_q_lock);
+        WakeAllConditionVariable(&g_q_cv);
+    }
 }
 
 static void gs_threads_init(void) {
@@ -1881,32 +1967,75 @@ static void gs_threads_init(void) {
     g_q = (GsCmd *)malloc(sizeof(GsCmd) * GS_QCAP);
     g_arena = (uint8_t *)malloc(GS_ARENA_CAP);
     if (!g_q || !g_arena) { g_nworkers = 0; return; }
-    g_nworkers = n;
+#ifdef GS_TEST_HOOKS
+    if (g_q_sim) { g_nworkers = n; return; }
+#endif
+    /* Workers read g_nworkers only after a command is published, so it is set to the number that
+     * really started (the band ownership depends on it). */
+    int started = 0;
     for (int k = 0; k < n; k++) {
         g_wdone[k].done = -1;
         HANDLE h = CreateThread(NULL, 0, gs_worker_main, (LPVOID)(intptr_t)k, 0, NULL);
-        if (h) CloseHandle(h);
+        if (!h) break;
+        g_worker_h[started++] = h;
     }
+    n = started;
+    g_nworkers = n;
     printf("[GS] %d rasterizer threads\n", n);
+}
+
+/* Finish the queue and join the workers. GS thread only; the next draw starts them again. */
+void gs_shutdown(void) {
+    gs_barrier();
+    if (g_nworkers > 0 && g_worker_h[0]) {
+        InterlockedExchange(&g_q_quit, 1);
+        gs_wake_workers();
+        for (int k = 0; k < g_nworkers; k++) {
+            WaitForSingleObject(g_worker_h[k], INFINITE);
+            CloseHandle(g_worker_h[k]);
+            g_worker_h[k] = NULL;
+        }
+        InterlockedExchange(&g_q_quit, 0);
+    }
+    free(g_q); free(g_arena);
+    g_q = NULL; g_arena = NULL;
+    g_nworkers = -1;
 }
 
 /* Wait until the workers have drawn every queued primitive, then start a new batch. */
 static void gs_barrier(void) {
     if (g_nworkers <= 0 || g_qn == 0) return;
+#ifdef GS_TEST_HOOKS
+    if (g_q_sim) {
+        unsigned saved = _mm_getcsr();
+        for (int i = 0; i < g_nworkers; i++) {
+            int k = (g_q_sim == 2) ? g_nworkers - 1 - i : i;
+            for (uint32_t j = 0; j < g_qn; j++) {
+                _mm_setcsr(g_q[j].d->csr);
+                gs_raster_cmd(&g_q[j], k, g_nworkers, &g_wstat[k]);
+            }
+        }
+        _mm_setcsr(saved);
+        goto drained;
+    }
+#endif
     LONG64 want = ((LONG64)g_q_epoch << 32) | (LONG64)g_qn;
     InterlockedExchange(&g_q_prod_wait, 1);
     for (int spin = 0;; spin++) {
         int all = 1;
-        for (int k = 0; k < g_nworkers; k++) if (g_wdone[k].done != want) { all = 0; break; }
+        for (int k = 0; k < g_nworkers; k++) if (GS_ACQ(g_wdone[k].done) != want) { all = 0; break; }
         if (all) break;
         if (spin < 2000) { YieldProcessor(); continue; }
         AcquireSRWLockExclusive(&g_q_lock);
         all = 1;
-        for (int k = 0; k < g_nworkers; k++) if (g_wdone[k].done != want) { all = 0; break; }
+        for (int k = 0; k < g_nworkers; k++) if (GS_ACQ(g_wdone[k].done) != want) { all = 0; break; }
         if (!all) SleepConditionVariableSRW(&g_q_done_cv, &g_q_lock, 1, 0);
         ReleaseSRWLockExclusive(&g_q_lock);
     }
     InterlockedExchange(&g_q_prod_wait, 0);
+#ifdef GS_TEST_HOOKS
+drained:
+#endif
     InterlockedExchange(&g_q_pub, 0);
     InterlockedIncrement(&g_q_epoch);
     g_qn = 0;
@@ -1918,29 +2047,36 @@ static void gs_barrier(void) {
     g_q_stat_barrier++;
 }
 
-static void *gs_arena_alloc(uint32_t n) {
-    n = (n + 15u) & ~15u;
-    if (g_arena_used + n > GS_ARENA_CAP) gs_barrier();
-    void *p = g_arena + g_arena_used;
-    g_arena_used += n;
-    return p;
+/* Address mapping of a frame/Z page: two primitives (or a frame and a Z buffer) that write the same
+ * page with the same signature put the same (x, y) at the same address, so rows owned by different
+ * workers cannot collide. The page row r is part of it: a buffer that wraps around VRAM, or a Z
+ * write at x >= the buffer width, puts two different y in one page. */
+static uint32_t gs_map_sig(uint32_t bp_blk, uint32_t bwe, int l) {
+    return 1u + ((bp_blk & 0x3FFFu) | ((bwe & 0x3Fu) << 14) | ((uint32_t)l << 20));
 }
+#define GS_SIG_ROW(r) ((uint32_t)(r) << 24)
 
-/* Page list of a rectangle [x0, x1] x [y0, y1] of a buffer (base in blocks, layout l, width bwe). */
+/* Page list of a rectangle [x0, x1] x [y0, y1] of a buffer (base in blocks, layout l, width bwe);
+ * with sig != NULL also the gs_map_sig of each page. */
 #define GS_PG_MAX 1100
 static int gs_pages_rect(uint32_t bp_blk, int l, uint32_t bwe, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
-                         uint16_t *out, int n, int max) {
+                         uint16_t *out, uint32_t *sig) {
     const GsLayout *L = &g_lay[l];
-    uint32_t pg0 = bp_blk >> 5;
+    uint32_t pg0 = bp_blk >> 5, sbase = sig ? gs_map_sig(bp_blk, bwe, l) : 0u;
+    int n = 0;
     int extra = (bp_blk & 31u) != 0u;
     uint32_t r0 = (uint32_t)y0 >> L->phs, r1 = (uint32_t)y1 >> L->phs;
     uint32_t c0 = (uint32_t)x0 >> L->pws, c1 = (uint32_t)x1 >> L->pws;
-    if ((uint64_t)(r1 - r0 + 1) * (c1 - c0 + 1) * (extra ? 2u : 1u) + (uint64_t)n > (uint64_t)max) return -1;
+    if ((uint64_t)(r1 - r0 + 1) * (c1 - c0 + 1) * (extra ? 2u : 1u) > GS_PG_MAX) return -1;
     for (uint32_t r = r0; r <= r1; r++)
         for (uint32_t c = c0; c <= c1; c++) {
             uint32_t p = pg0 + r * bwe + c;
+            if (sig) sig[n] = sbase + GS_SIG_ROW(r);
             out[n++] = (uint16_t)(p & 511u);
-            if (extra) out[n++] = (uint16_t)((p + 1u) & 511u);
+            if (extra) {
+                if (sig) sig[n] = sbase + GS_SIG_ROW(r);
+                out[n++] = (uint16_t)((p + 1u) & 511u);
+            }
         }
     return n;
 }
@@ -1969,10 +2105,6 @@ static void gs_tex_range(float a, float b, int bil, uint32_t mode, int32_t size,
     }
 }
 
-static uint32_t gs_map_sig(uint32_t bp_blk, uint32_t bwe, int l) {
-    return 1u + ((bp_blk & 0x3FFFu) | ((bwe & 0x3Fu) << 14) | ((uint32_t)l << 20));
-}
-
 /* Queue (or draw) one primitive with the state in g_d. bx0..by1: inclusive pixel bounds after
  * scissor (used for hazard pages). */
 /* Script command "raster 0": drop draws (uploads and register state still run) to fast-forward
@@ -1994,19 +2126,14 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     }
     const GsDraw *d = &g_d;
     static uint16_t fp[GS_PG_MAX], zp[GS_PG_MAX], tp[GS_PG_MAX];
+    static uint32_t fsig[GS_PG_MAX], zsig[GS_PG_MAX];
     int nf = 0, nz = 0, nt = 0, serial = 0;
-    uint32_t fsig = 0, zsig = 0;
     if ((!d->fb_off || d->date) && d->fbw != 0) {
         int32_t fx1 = bx1 < (int32_t)d->fb_wpx - 1 ? bx1 : (int32_t)d->fb_wpx - 1;
-        if (fx1 >= bx0) {
-            nf = gs_pages_rect(d->fb_bp, d->flay, d->fbwe, bx0, by0, fx1, by1, fp, 0, GS_PG_MAX);
-            fsig = gs_map_sig(d->fb_bp, d->fbwe, d->flay);
-        }
+        if (fx1 >= bx0) nf = gs_pages_rect(d->fb_bp, d->flay, d->fbwe, bx0, by0, fx1, by1, fp, fsig);
     }
-    if (d->zte && (d->ztst >= 2u || d->zwrite)) {
-        nz = gs_pages_rect(d->z_bp, d->zlay, d->fbwe, bx0, by0, bx1, by1, zp, 0, GS_PG_MAX);
-        zsig = gs_map_sig(d->z_bp, d->fbwe, d->zlay);
-    }
+    if (d->zte && (d->ztst >= 2u || d->zwrite))
+        nz = gs_pages_rect(d->z_bp, d->zlay, d->fbwe, bx0, by0, bx1, by1, zp, zsig);
     if (d->textured && d->tlay_id >= 0) {
         int32_t u0 = 0, u1 = gs_tex_full_hi(d->wms, d->tw, d->minu, d->maxu);
         int32_t v0 = 0, v1 = gs_tex_full_hi(d->wmt, d->th, d->minv, d->maxv);
@@ -2018,31 +2145,23 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
             gs_tex_range(ua, ub, d->bilinear, d->wms, d->tw, d->minu, d->maxu, &u0, &u1);
             gs_tex_range(va, vb, d->bilinear, d->wmt, d->th, d->minv, d->maxv, &v0, &v1);
         }
-        nt = gs_pages_rect(d->tbp, d->tlay_id, d->tbwe, u0, v0, u1, v1, tp, 0, GS_PG_MAX);
+        nt = gs_pages_rect(d->tbp, d->tlay_id, d->tbwe, u0, v0, u1, v1, tp, NULL);
     }
     if (nf < 0 || nz < 0 || nt < 0) serial = 1;
     int need = 0;
     if (!serial) {
-        static uint32_t s_stamp[512], s_id;
-        static uint8_t s_bits[512];
+        static uint32_t s_stamp[512], s_sig[512], s_id; /* pages this primitive writes */
         s_id++;
-        for (int i = 0; i < nf; i++) {
-            uint32_t p = fp[i];
-            if ((g_pg_wsig[p] && g_pg_wsig[p] != fsig) || g_pg_rd[p]) need = 1;
-            if (s_stamp[p] != s_id) { s_stamp[p] = s_id; s_bits[p] = 0; }
-            s_bits[p] |= 1;
-        }
-        for (int i = 0; i < nz; i++) {
-            uint32_t p = zp[i];
-            if ((g_pg_wsig[p] && g_pg_wsig[p] != zsig) || g_pg_rd[p]) need = 1;
-            if (s_stamp[p] != s_id) { s_stamp[p] = s_id; s_bits[p] = 0; }
-            if ((s_bits[p] & 1) && fsig != zsig) serial = 1;
-            s_bits[p] |= 2;
+        for (int i = 0; i < nf + nz; i++) {
+            uint32_t p = i < nf ? fp[i] : zp[i - nf], sg = i < nf ? fsig[i] : zsig[i - nf];
+            if ((g_pg_wsig[p] && g_pg_wsig[p] != sg) || g_pg_rd[p]) need = 1;
+            if (s_stamp[p] != s_id) { s_stamp[p] = s_id; s_sig[p] = sg; }
+            else if (s_sig[p] != sg) serial = 1;
         }
         for (int i = 0; i < nt; i++) {
             uint32_t p = tp[i];
             if (g_pg_wsig[p]) need = 1;
-            if (s_stamp[p] == s_id && (s_bits[p] & 3)) serial = 1;
+            if (s_stamp[p] == s_id) serial = 1;
         }
         if (g_trx_active) {
             for (int i = 0; i < nf && !serial; i++) if (g_upl_all || g_pg_upl[fp[i]]) serial = 1;
@@ -2057,16 +2176,20 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
         gs_raster_cmd(&cmd, 0, 1, &g_wstat[GS_MAX_WORKERS]);
         return;
     }
-    if (need || g_qn >= GS_QCAP) gs_barrier();
-    for (int i = 0; i < nf; i++) g_pg_wsig[fp[i]] = fsig;
-    for (int i = 0; i < nz; i++) g_pg_wsig[zp[i]] = zsig;
+    /* Barrier before the pages are marked: it clears the marks. */
+    uint32_t snap = (uint32_t)((sizeof(GsDraw) + 15u) & ~15u), snap_all = snap + 1024u;
+    if (need || g_qn >= GS_QCAP || g_arena_used + snap_all > GS_ARENA_CAP) gs_barrier();
+    for (int i = 0; i < nf; i++) g_pg_wsig[fp[i]] = fsig[i];
+    for (int i = 0; i < nz; i++) g_pg_wsig[zp[i]] = zsig[i];
     for (int i = 0; i < nt; i++) g_pg_rd[tp[i]] = 1;
     /* Snapshot the draw state (shared with the previous primitive when unchanged). */
-    if (!g_q_last_d || g_pal_fresh || memcmp(g_q_last_d, &g_d, sizeof g_d) != 0) {
-        GsDraw *nd = (GsDraw *)gs_arena_alloc(sizeof(GsDraw) + (g_d.pal ? 1024u : 0u));
+    if (!g_q_last_d || g_pal_fresh || memcmp(&g_q_last_src, &g_d, sizeof g_d) != 0) {
+        GsDraw *nd = (GsDraw *)(g_arena + g_arena_used);
+        g_arena_used += g_d.pal ? snap_all : snap;
         memcpy(nd, &g_d, sizeof g_d);
+        memcpy(&g_q_last_src, &g_d, sizeof g_d);
         if (g_d.pal) {
-            uint32_t *pal = (uint32_t *)(nd + 1);
+            uint32_t *pal = (uint32_t *)((uint8_t *)nd + snap);
             memcpy(pal, g_d.pal, 1024);
             nd->pal = pal;
         }
@@ -2076,19 +2199,14 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     cmd.d = g_q_last_d;
     g_q[g_qn++] = cmd;
     InterlockedExchange(&g_q_pub, (LONG)g_qn);
-    InterlockedIncrement(&g_q_sig);
-    if (g_q_sleepers) {
-        AcquireSRWLockExclusive(&g_q_lock);
-        ReleaseSRWLockExclusive(&g_q_lock);
-        WakeAllConditionVariable(&g_q_cv);
-    }
+    gs_wake_workers();
 }
 
 /* HWREG upload starting (TRXDIR=0): drain the queue if a queued primitive touches the destination. */
 static void gs_upload_begin(void) {
     memset(g_pg_upl, 0, sizeof g_pg_upl);
     g_upl_all = 0;
-    if (g_nworkers <= 0) return;
+    if (g_nworkers == 0) return; /* < 0: threads may start while this upload is still active */
     gs_lay_init();
     uint32_t psm = g_dpsm;
     int l;
@@ -2104,7 +2222,7 @@ static void gs_upload_begin(void) {
     if (bwe == 0) bwe = 1u;
     static uint16_t up[GS_PG_MAX];
     int n = (g_rrw && g_rrh) ? gs_pages_rect(g_dbp, l, bwe, (int32_t)g_dsax, (int32_t)g_dsay,
-                                             (int32_t)(g_dsax + g_rrw - 1u), (int32_t)(g_dsay + g_rrh - 1u), up, 0, GS_PG_MAX) : 0;
+                                             (int32_t)(g_dsax + g_rrw - 1u), (int32_t)(g_dsay + g_rrh - 1u), up, NULL) : 0;
     if (n < 0) { g_upl_all = 1; gs_barrier(); return; }
     int need = 0;
     for (int i = 0; i < n; i++) { g_pg_upl[up[i]] = 1; if (g_pg_wsig[up[i]] || g_pg_rd[up[i]]) need = 1; }

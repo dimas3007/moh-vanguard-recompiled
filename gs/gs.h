@@ -32,6 +32,7 @@ typedef struct {
 
 void gs_init(void);
 void gs_reset(void);
+void gs_shutdown(void); /* drain the rasterizer queue and join its threads (GS thread only) */
 void gs_set_gpu_mode(int enabled);
 
 /* Privileged GS register writes (0x12000000..0x12001080) */
