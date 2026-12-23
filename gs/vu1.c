@@ -22,6 +22,9 @@ static int      g_vu_stats = 0;
 static unsigned g_vu_csr_rc = 0;
 static uint64_t g_vu_trace_n = 0, g_vu_trace_after = 0, g_vu_trace_base = 0, g_vu_trace_every = 1, g_vu_trace_done = 0;
 int g_vu1_trace_armed = 0;
+static long g_vu_trace_pc = -1;   /* MOH_VU_TRACE_PC: only trace kicks of runs started at this pc */
+static uint32_t g_vu_run_start = 0;
+static int g_vu_trace_mem = 0;    /* MOH_VU_TRACE_MEM=n: dump VU1 data qw 0..n-1 at traced runs */
 static uint64_t g_st_up[64 + 128];
 static uint64_t g_st_lo[0x180];
 enum { EV_STALL_CYC, EV_STALLS, EV_VIBAK, EV_VIBAK_DIFF, EV_DSLOT_BR, EV_EBIT_BR, EV_XG_WRAP, EV_DTBIT,
@@ -42,6 +45,10 @@ static void vu1_dbg_init(void) {
     if (s) g_vu_trace_n = strtoull(s, NULL, 0);
     s = getenv("MOH_VU_TRACE_AFTER");
     if (s) g_vu_trace_after = strtoull(s, NULL, 0);
+    s = getenv("MOH_VU_TRACE_PC");
+    if (s) g_vu_trace_pc = strtol(s, NULL, 0);
+    s = getenv("MOH_VU_TRACE_MEM");
+    if (s) g_vu_trace_mem = atoi(s);
     s = getenv("MOH_VU_TRACE_EVERY");
     if (s && strtoull(s, NULL, 0) > 0) g_vu_trace_every = strtoull(s, NULL, 0);
 }
@@ -386,7 +393,7 @@ static void vu1_xgkick(uint32_t qw_addr) {
         g_st_ev[EV_XG_WRAP]++;
     }
     g_vu1.xgkick_count++;
-    if (g_vu_trace_n && g_vu1_trace_armed) {
+    if (g_vu_trace_n && g_vu1_trace_armed && (g_vu_trace_pc < 0 || (uint32_t)g_vu_trace_pc == g_vu_run_start)) {
         if (g_vu_trace_base == 0) g_vu_trace_base = g_vu1.xgkick_count;
         uint64_t k = g_vu1.xgkick_count - g_vu_trace_base;
         if (k >= g_vu_trace_after && (k % g_vu_trace_every) == 0 && g_vu_trace_done < g_vu_trace_n) {
@@ -1073,6 +1080,16 @@ void vu1_run(uint32_t start_pc, int is_continue) {
     }
     if (!is_continue) g_vu1.pc = start_pc & 0x7FFu;
     g_vu1.exec_count++;
+    g_vu_run_start = is_continue ? 0xFFFFu : (start_pc & 0x7FFu);
+    if (g_vu_trace_mem && g_vu_trace_n && g_vu1_trace_armed && g_vu_trace_done < g_vu_trace_n &&
+        g_vu_trace_pc >= 0 && (uint32_t)g_vu_trace_pc == g_vu_run_start) {
+        printf("[VUTRM] run=%llu pc=%u top=%u tops=%u itop=%u vi:", (unsigned long long)g_vu1.exec_count, g_vu_run_start, g_vu1.top, g_vu1.tops, g_vu1.itop);
+        for (int k = 0; k < 16; k++) printf(" %u", g_vu1.vi[k]);
+        printf("\n");
+        for (int k = 0; k < g_vu_trace_mem && k < 1024; k++)
+            printf("[VUTRM]  %4d: %g %g %g %g  (%08X %08X %08X %08X)\n", k, g_vu1.mem[k].f[0], g_vu1.mem[k].f[1], g_vu1.mem[k].f[2], g_vu1.mem[k].f[3],
+                   g_vu1.mem[k].u[0], g_vu1.mem[k].u[1], g_vu1.mem[k].u[2], g_vu1.mem[k].u[3]);
+    }
 
     /* PS2 FPU semantics on the host: denormals are zero / flush to zero (rounding: g_vu_csr_rc) */
     unsigned int saved_csr = _mm_getcsr();

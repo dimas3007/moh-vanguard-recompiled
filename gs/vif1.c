@@ -311,6 +311,21 @@ static uint32_t vif1_parse_words(const uint32_t *words, uint32_t count) {
             /* VU1 synchronous in HLE */
         } else if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17) { /* MSCAL / MSCALF / MSCNT */
             g_vif1_mscal_cnt++;
+            {
+                static int hist_on = -1; static uint32_t hist[2048]; static uint64_t last_frame = 0;
+                if (hist_on < 0) { const char *e = getenv("MOH_MSCAL_HIST"); hist_on = (e && *e && *e != '0') ? atoi(e) : 0; }
+                if (hist_on) {
+                    hist[imm & 2047u]++;
+                    uint64_t fr = gs_get_kick_count();
+                    if (fr != last_frame && (fr % (uint64_t)hist_on) == 0) {
+                        last_frame = fr;
+                        printf("[MSCAL] frame=%llu ui=%u:", (unsigned long long)fr, g_vif1_ctx ? ee_rd32(g_vif1_ctx, 0x004F0654u) : 0);
+                        for (int k = 0; k < 2048; k++) if (hist[k]) printf(" %d=%u", k, hist[k]);
+                        printf("\n");
+                        memset(hist, 0, sizeof(hist));
+                    }
+                }
+            }
             g_vif1_top = g_vif1_tops;
             g_vif1_dbf ^= 1u;
             g_vif1_tops = (g_vif1_base + (g_vif1_dbf ? g_vif1_ofst : 0u)) & 0x3FFu;

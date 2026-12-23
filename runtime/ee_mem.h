@@ -28,6 +28,12 @@ extern uint8_t g_ee_spr[EE_SPR_SIZE];
 #define EE_IS_SPR(addr) (((addr) & 0xFFFFC000u) == 0x70000000u)
 #define EE_SPR_PTR(addr) (g_ee_spr + ((addr) & (EE_SPR_SIZE - 1u)))
 
+/* Debug write watch (MOH_WATCH_VAL=hex): logs stores of that 32-bit value (ee_mem.c) */
+extern uint32_t g_dbg_watch_val;
+void ee_dbg_watch_hit(EEContext *ctx, uint32_t addr, const void *p, int kind);
+#define EE_WATCH16(ctx, addr, p, kind) do { if (EE_UNLIKELY(g_dbg_watch_val)) { const uint32_t *w_ = (const uint32_t *)(p); \
+    if (w_[0] == g_dbg_watch_val || w_[1] == g_dbg_watch_val || w_[2] == g_dbg_watch_val || w_[3] == g_dbg_watch_val) ee_dbg_watch_hit(ctx, addr, p, kind); } } while (0)
+
 static inline uint8_t *ee_ptr(EEContext *ctx, uint32_t addr) {
     /* Strip uncached / KSEG0 / KSEG1 mirrors (and the 0x2/0x3 uncached RAM mirrors) */
     uint32_t phys = addr & EE_PHYS_MASK(addr);
@@ -80,12 +86,14 @@ static inline void ee_wr16(EEContext *ctx, uint32_t addr, uint16_t val) {
 }
 
 static inline void ee_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
+    if (EE_UNLIKELY(g_dbg_watch_val) && val == g_dbg_watch_val) { uint32_t t_[4] = { val, 0, 0, 0 }; ee_dbg_watch_hit(ctx, addr, t_, 1); }
     if (EE_LIKELY(EE_IS_RAM(addr))) { memcpy(EE_RAM_PTR(addr), &val, 4); return; }
     if (EE_IS_SPR(addr)) { memcpy(EE_SPR_PTR(addr), &val, 4); return; }
     ee_mmio_wr32(ctx, addr, val);
 }
 
 static inline void ee_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
+    if (EE_UNLIKELY(g_dbg_watch_val) && ((uint32_t)val == g_dbg_watch_val || (uint32_t)(val >> 32) == g_dbg_watch_val)) { uint32_t t_[4] = { (uint32_t)val, (uint32_t)(val >> 32), 0, 0 }; ee_dbg_watch_hit(ctx, addr, t_, 4); }
     if (EE_LIKELY(EE_IS_RAM(addr))) { memcpy(EE_RAM_PTR(addr), &val, 8); return; }
     if (EE_IS_SPR(addr)) { memcpy(EE_SPR_PTR(addr), &val, 8); return; }
     ee_mmio_wr64(ctx, addr, val);
@@ -106,6 +114,7 @@ static inline void ee_lq(EEContext *ctx, int rt, uint32_t addr) {
 
 static inline void ee_sq(EEContext *ctx, int rt, uint32_t addr) {
     addr &= ~15u;
+    EE_WATCH16(ctx, addr, &ctx->r[rt], 2);
     if (EE_LIKELY(EE_IS_RAM(addr))) { memcpy(EE_RAM_PTR(addr), &ctx->r[rt], 16); return; }
     if (EE_IS_SPR(addr)) { memcpy(EE_SPR_PTR(addr), &ctx->r[rt], 16); return; }
     ee_sq_mmio(ctx, rt, addr);
@@ -121,6 +130,7 @@ static inline void ee_lqc2(EEContext *ctx, int rt, uint32_t addr) {
 
 static inline void ee_sqc2(EEContext *ctx, int rt, uint32_t addr) {
     addr &= ~15u;
+    EE_WATCH16(ctx, addr, &ctx->vf[rt], 3);
     if (EE_LIKELY(EE_IS_RAM(addr))) memcpy(EE_RAM_PTR(addr), &ctx->vf[rt], 16);
     else if (EE_IS_SPR(addr)) memcpy(EE_SPR_PTR(addr), &ctx->vf[rt], 16);
 }

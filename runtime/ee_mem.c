@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
@@ -107,6 +108,46 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
     c->chcr &= ~0x100u;
     g_dmac_stat |= 1u << (8 + ch);
     moh_fire_dmac(ctx, 8u + (uint32_t)ch);
+}
+
+uint32_t g_dbg_watch_val = 0;
+static int g_dbg_watch_n = 0;
+__attribute__((constructor)) static void ee_dbg_watch_init(void) {
+    const char *e = getenv("MOH_WATCH_VAL");
+    if (e && *e) g_dbg_watch_val = (uint32_t)strtoul(e, NULL, 16);
+}
+void ee_dbg_watch_hit(EEContext *ctx, uint32_t addr, const void *p, int kind) {
+    if (g_dbg_watch_n++ >= 40) return;
+    const uint32_t *w = (const uint32_t *)p;
+    fprintf(stderr, "[WATCH] kind=%d addr=0x%08X ra=0x%08X val=%08X %08X %08X %08X\n", kind, addr, ctx->r[31].u32[0], w[0], w[1], w[2], w[3]);
+    fprintf(stderr, "[WATCH]  sp=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X bt:", ctx->r[29].u32[0], ctx->r[4].u32[0], ctx->r[5].u32[0], ctx->r[6].u32[0]);
+    for (uint32_t o = 0; o < 0x600; o += 4) {
+        uint32_t v = ee_rd32(ctx, ctx->r[29].u32[0] + o);
+        if (v >= 0x00100000u && v < 0x004B0000u && (v & 3u) == 0) {
+            uint32_t prev = ee_rd32(ctx, v - 8u); /* jal/jalr before the delay slot? */
+            if ((prev >> 26) == 3u || ((prev >> 26) == 0 && (prev & 0x3Fu) == 9u)) fprintf(stderr, " +%X:%08X", o, v);
+        }
+    }
+    fprintf(stderr, "\n");
+    for (int m = 4; m <= 5; m++) {
+        uint32_t a = ctx->r[m].u32[0];
+        if (!ee_ptr(ctx, a)) continue;
+        fprintf(stderr, "[WATCH]  m%d:", m);
+        for (int k = 0; k < 16; k++) { uint32_t u = ee_rd32(ctx, a + 4u * k); float f; memcpy(&f, &u, 4); fprintf(stderr, " %g(%08X)", f, u); }
+        fprintf(stderr, "\n");
+    }
+    {
+        const char *e = getenv("MOH_WATCH_DUMPREG");
+        if (e) {
+            int r = atoi(e);
+            uint32_t a = ctx->r[r].u32[0];
+            if (ee_ptr(ctx, a)) for (int k = 0; k < 0x200; k += 16) {
+                fprintf(stderr, "[WATCH]  r%d+%03X:", r, k);
+                for (int j = 0; j < 4; j++) { uint32_t u = ee_rd32(ctx, a + k + 4u * j); float f; memcpy(&f, &u, 4); fprintf(stderr, " %g(%08X)", f, u); }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
 }
 
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
@@ -341,6 +382,7 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     /* DMAC Channel 0: VIF0 (0x10008000) & D_STAT (0x1000E010) */
     if (phys == 0x10008000u) {
         extern uint32_t g_dmac_stat;
+        { static int n0 = 0; if ((val & 0x100u) && (n0++ < 40 || (n0 % 1000) == 0)) fprintf(stderr, "[VIF0DMA] #%d chcr=0x%08X ra=0x%08X\n", n0, val, ctx->r[31].u32[0]); }
         if (val & 0x100u) {
             g_dmac_stat |= 1u; /* CIS0 = Ch0 DMA completed */
             moh_fire_dmac(ctx, 0);
@@ -359,6 +401,10 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
         return;
     }
 
+    if ((phys & 0xFFFF0000u) == 0x11000000u || (phys & 0xFFFFFF00u) == 0x10003800u || (phys & 0xFFFFFF00u) == 0x10008000u) {
+        static int n11 = 0; if (n11++ < 60) fprintf(stderr, "[VU0MEM] wr32 0x%08X <- 0x%08X ra=0x%08X\n", addr, val, ctx->r[31].u32[0]);
+        return;
+    }
     static int warn_cnt = 0;
     if (warn_cnt++ < 20) {
         fprintf(stderr, "[MMIO] wr32 0x%08X <- 0x%08X (ra=0x%08X)\n", addr, val, ctx->r[31].u32[0]);
