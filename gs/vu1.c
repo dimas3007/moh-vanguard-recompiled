@@ -5,6 +5,27 @@
 #include <xmmintrin.h>
 #include "vu1.h"
 #include "gs.h"
+#include "vu_fmac.h"
+
+/* This file is the micro-mode interpreter of both vector units. gs/vu0.c includes it with
+ * MOH_VU0=1, which renames the state and entry points and selects VU0's memory sizes. */
+#ifndef MOH_VU0
+#define MOH_VU0 0
+#endif
+#if MOH_VU0
+#define VU_PC_MASK 0x1FFu                        /* 4 KB program memory */
+#define VU_CODE_MASK 0xFFFu
+#define VU_QW_MASK 0xFFFFu                       /* reduced in vu0_qw(): bit 10 selects VU1's registers */
+static Vu1Reg *vu0_qw(uint32_t qw);
+#define VU_MEM(qw) (*vu0_qw(qw))
+#define VU_STAT_TAG "[VU0STAT]"
+#else
+#define VU_PC_MASK 0x7FFu
+#define VU_CODE_MASK (VU1_CODE_SIZE - 1u)
+#define VU_QW_MASK 0x3FFu
+#define VU_MEM(qw) (g_vu1.mem[qw])
+#define VU_STAT_TAG "[VUSTAT]"
+#endif
 
 Vu1State g_vu1;
 
@@ -19,12 +40,37 @@ static int      g_vu_dbg_init = 0;
 static int      g_vu_stats = 0;
 /* MXCSR rounding for VU1 math. Default round-to-nearest: chop (PCSX2's VU default, MOH_VU_ROUND=chop)
  * shifts sprite edges of the menu logo/text by 1/16 px and makes them visibly jagged in the software GS. */
-static unsigned g_vu_csr_rc = 0;
+static unsigned g_vu_csr_rc = MOH_VU0 ? 0x6000u : 0; /* VU0 chops, like macro mode */
 static uint64_t g_vu_trace_n = 0, g_vu_trace_after = 0, g_vu_trace_base = 0, g_vu_trace_every = 1, g_vu_trace_done = 0;
 int g_vu1_trace_armed = 0;
 static long g_vu_trace_pc = -1;   /* MOH_VU_TRACE_PC: only trace kicks of runs started at this pc */
 static uint32_t g_vu_run_start = 0;
 static int g_vu_trace_mem = 0;    /* MOH_VU_TRACE_MEM=n: dump VU1 data qw 0..n-1 at traced runs */
+#if !MOH_VU0
+#include "ee_ctx.h"
+/* VU1 registers as seen in VU0's address space at qword 0x400 (32 VF, then VI, then the control
+ * registers). VI/control reads are copies: VU0 programs that write VU1's integer registers this
+ * way are not supported. */
+Vu1Reg *vu1_reg_window(uint32_t idx) {
+    static Vu1Reg tmp;
+    idx &= 0x3Fu;
+    if (idx < 32u) return &g_vu1.vf[idx];
+    memset(&tmp, 0, sizeof(tmp));
+    if (idx < 48u) tmp.u[0] = g_vu1.vi[idx - 32u];
+    else if (idx == 48u) tmp.u[0] = g_vu1.status_flags;
+    else if (idx == 49u) tmp.u[0] = g_vu1.mac_flags;
+    else if (idx == 50u) tmp.u[0] = g_vu1.clip_flags;
+    else if (idx == 52u) tmp.u[0] = g_vu1.r_reg;
+    else if (idx == 53u) tmp.f[0] = g_vu1.i_reg;
+    else if (idx == 54u) tmp.f[0] = g_vu1.q;
+    else if (idx == 55u) tmp.f[0] = g_vu1.p;
+    else if (idx == 58u) tmp.u[0] = g_vu1.pc;
+    return &tmp;
+}
+/* ctc2 $31 (CMSAR1) starts a VU1 program from VU0 macro mode */
+void ee_vu1_callms(EEContext *ctx, uint32_t start) { (void)ctx; vu1_run(start, 0); }
+#endif
+
 static uint64_t g_st_up[64 + 128];
 static uint64_t g_st_lo[0x180];
 enum { EV_STALL_CYC, EV_STALLS, EV_VIBAK, EV_VIBAK_DIFF, EV_DSLOT_BR, EV_EBIT_BR, EV_XG_WRAP, EV_DTBIT,
@@ -54,13 +100,13 @@ static void vu1_dbg_init(void) {
 }
 
 static void vu1_print_stats(void) {
-    printf("[VUSTAT] runs=%llu cycles=%llu xgkicks=%llu\n", (unsigned long long)g_vu1.exec_count,
+    printf(VU_STAT_TAG " runs=%llu cycles=%llu xgkicks=%llu\n", (unsigned long long)g_vu1.exec_count,
            (unsigned long long)g_vu1.cycle, (unsigned long long)g_vu1.xgkick_count);
-    printf("[VUSTAT] upper:");
+    printf(VU_STAT_TAG " upper:");
     for (int i = 0; i < 64 + 128; i++) if (g_st_up[i]) printf(" %s%02X=%llu", i < 64 ? "f" : "s", i < 64 ? i : i - 64, (unsigned long long)g_st_up[i]);
-    printf("\n[VUSTAT] lower:");
+    printf("\n" VU_STAT_TAG " lower:");
     for (int i = 0; i < 0x180; i++) if (g_st_lo[i]) printf(" %s%02X=%llu", i < 0x80 ? "g2_" : i < 0x100 ? "g1_" : "sp_", i & 0x7F, (unsigned long long)g_st_lo[i]);
-    printf("\n[VUSTAT] events:");
+    printf("\n" VU_STAT_TAG " events:");
     for (int i = 0; i < EV_MAX; i++) printf(" %s=%llu", g_ev_names[i], (unsigned long long)g_st_ev[i]);
     printf("\n");
     fflush(stdout);
@@ -79,7 +125,7 @@ void vu1_init(void) {
 
 void vu1_write_code(uint32_t byte_addr, const uint8_t *src, uint32_t bytes) {
     for (uint32_t i = 0; i < bytes; i++) {
-        g_vu1.code[(byte_addr + i) & (VU1_CODE_SIZE - 1u)] = src[i];
+        g_vu1.code[(byte_addr + i) & VU_CODE_MASK] = src[i];
     }
 }
 
@@ -151,33 +197,14 @@ static void vu1_flags_patch_stat(uint32_t keep_mask, uint32_t set_bits) {
     }
 }
 
-/* MAC flag + result clamp (PS2 has no Inf/NaN: exp 255 -> +-max with O flag, denormal -> +-0
- * with U|Z). Lanes outside dest get their MAC bits cleared. Status Z/S/U/O = OR over lanes,
- * sticky bits 6..9 accumulate, D/I (4,5) and their sticky bits are preserved. */
+/* MAC flags from the unclamped result, then clamp it. Status Z/S/U/O = OR over lanes, sticky
+ * bits 6..9 accumulate, D/I (4,5) and their sticky bits are preserved. */
 static inline void vu1_mac_clamp(Vu1Reg *v, uint32_t dest) {
-    uint32_t mac = 0;
-    for (int i = 0; i < 4; i++) {
-        if (!(dest & (8u >> i))) continue;
-        uint32_t u = v->u[i];
-        uint32_t sh = 3u - (uint32_t)i;
-        uint32_t exp = (u >> 23) & 0xFFu;
-        if (u & 0x80000000u) mac |= 0x10u << sh;
-        if ((u & 0x7FFFFFFFu) == 0) {
-            mac |= 0x1u << sh;
-        } else if (exp == 0) {
-            mac |= (0x100u | 0x1u) << sh;
-            v->u[i] = u & 0x80000000u;
-        } else if (exp == 0xFFu) {
-            mac |= 0x1000u << sh;
-            v->u[i] = (u & 0x80000000u) | 0x7F7FFFFFu;
-            g_st_ev[EV_CLAMP]++;
-        }
-    }
-    uint32_t st = 0;
-    if (mac & 0x000Fu) st |= 1u;
-    if (mac & 0x00F0u) st |= 2u;
-    if (mac & 0x0F00u) st |= 4u;
-    if (mac & 0xF000u) st |= 8u;
+    __m128 r = _mm_loadu_ps(v->f);
+    uint32_t mac = vuf_mac(r, dest);
+    uint32_t st = vuf_mac_status(mac);
+    if (mac & 0xF000u) g_st_ev[EV_CLAMP]++;
+    _mm_storeu_ps(v->f, vuf_clamp(r));
     g_vu1.mac_int = mac;
     g_vu1.stat_int = (g_vu1.stat_int & 0xFF0u) | st | (st << 6);
 }
@@ -215,13 +242,6 @@ static void vu1_commit_upper(void) {
     }
     w->kind = 0;
     w->mac = 0;
-}
-
-static inline int32_t vu1_ftoi_sat(float f) {
-    if (f >= 2147483647.0f) return 0x7FFFFFFF;
-    if (f <= -2147483648.0f) return (int32_t)0x80000000u;
-    if (f != f) return 0;
-    return (int32_t)f;
 }
 
 /* ---- stall analysis ------------------------------------------------------------------------ */
@@ -381,6 +401,9 @@ static void vu1_trace_packet(const Vu1Reg *pk, uint32_t len, uint32_t addr) {
 static Vu1Reg g_xg_linear[1024];
 
 static void vu1_xgkick(uint32_t qw_addr) {
+#if MOH_VU0
+    (void)qw_addr; /* VU0 has no path to the GIF */
+#else
     /* Feed exactly one GIF packet (up to EOP) from VU1 data memory; the address wraps at 1024 qw. */
     uint32_t pos = qw_addr & 0x3FFu;
     uint32_t len = vu1_gif_packet_len(pos);
@@ -402,6 +425,7 @@ static void vu1_xgkick(uint32_t qw_addr) {
         }
     }
     gs_gif_feed_packet((const uint8_t *)src, len);
+#endif
 }
 
 /* ---- Q / P units --------------------------------------------------------------------------- */
@@ -431,13 +455,6 @@ static inline void vu1_p_issue(float v, uint32_t lat) {
     g_vu1.p_ready = g_vu1.cycle + lat;
     g_vu1.p_busy = 1;
 }
-/* PS2 float operand as seen by FDIV: denormal -> signed 0, exponent 255 -> +-max (PCSX2 vuDouble) */
-static inline float vu1_double(uint32_t u) {
-    uint32_t e = u & 0x7F800000u;
-    if (e == 0) return vu1_as_f(u & 0x80000000u);
-    if (e == 0x7F800000u) return vu1_as_f((u & 0x80000000u) | 0x7F7FFFFFu);
-    return vu1_as_f(u);
-}
 /* PS2 FDIV: x/0 gives +-max float, not inf */
 static inline float vu1_fdiv(float num, float den) {
     if (den == 0.0f) {
@@ -458,198 +475,63 @@ static void vu1_exec_upper(uint32_t up) {
     uint32_t fs   = (up >> 11) & 0x1Fu;
     uint32_t fd   = (up >> 6)  & 0x1Fu;
     uint32_t fn   = up & 0x3Fu;
+    int special2  = fn >= 0x3Cu;
+    uint32_t op   = special2 ? fd * 4u + (fn & 3u) : fn;
 
-    float res[4] = {0, 0, 0, 0};
-    int write_fd = 1;
-    int write_acc = 0;
-    int flags = 1;  /* FMAC arithmetic updates MAC/status; MAX/MINI/ABS/ITOF/FTOI do not */
+    if (g_vu_stats) g_st_up[special2 ? 64 + op : fn] += 1;
 
-    if (g_vu_stats) g_st_up[fn < 0x3C ? fn : 64 + ((up >> 6) & 0x1Fu) * 4u + (fn & 3u) - 0x00] += 1;
-    if (g_vu_stats && (fn == 0x1C || fn == 0x20 || fn == 0x21 || fn == 0x24 || fn == 0x25) && g_vu1.q_busy) g_st_ev[EV_QREAD_BUSY]++;
-
-    if (fn <= 0x03) { /* ADDbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + b;
-    } else if (fn <= 0x07) { /* SUBbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - b;
-    } else if (fn <= 0x0B) { /* MADDbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * b;
-    } else if (fn <= 0x0F) { /* MSUBbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * b;
-    } else if (fn <= 0x13) { /* MAXbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] >= b) ? g_vu1.vf[fs].f[i] : b;
-        flags = 0;
-    } else if (fn <= 0x17) { /* MINIbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] <= b) ? g_vu1.vf[fs].f[i] : b;
-        flags = 0;
-    } else if (fn <= 0x1B) { /* MULbc */
-        float b = g_vu1.vf[ft].f[fn & 3];
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * b;
-    } else if (fn == 0x1C) { /* MULq */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.q;
-    } else if (fn == 0x1D) { /* MAXi */
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] >= g_vu1.i_reg) ? g_vu1.vf[fs].f[i] : g_vu1.i_reg;
-        flags = 0;
-    } else if (fn == 0x1E) { /* MULi */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-    } else if (fn == 0x1F) { /* MINIi */
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] <= g_vu1.i_reg) ? g_vu1.vf[fs].f[i] : g_vu1.i_reg;
-        flags = 0;
-    } else if (fn == 0x20) { /* ADDq */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.q;
-    } else if (fn == 0x21) { /* MADDq */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.q;
-    } else if (fn == 0x22) { /* ADDi */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.i_reg;
-    } else if (fn == 0x23) { /* MADDi */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-    } else if (fn == 0x24) { /* SUBq */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.q;
-    } else if (fn == 0x25) { /* MSUBq */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.q;
-    } else if (fn == 0x26) { /* SUBi */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.i_reg;
-    } else if (fn == 0x27) { /* MSUBi */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-    } else if (fn == 0x28) { /* ADD */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.vf[ft].f[i];
-    } else if (fn == 0x29) { /* MADD */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-    } else if (fn == 0x2A) { /* MUL */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-    } else if (fn == 0x2B) { /* MAX */
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] >= g_vu1.vf[ft].f[i]) ? g_vu1.vf[fs].f[i] : g_vu1.vf[ft].f[i];
-        flags = 0;
-    } else if (fn == 0x2C) { /* SUB */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.vf[ft].f[i];
-    } else if (fn == 0x2D) { /* MSUB */
-        for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-    } else if (fn == 0x2E) { /* OPMSUB: xyz only */
-        res[0] = g_vu1.acc.f[0] - g_vu1.vf[fs].f[1] * g_vu1.vf[ft].f[2];
-        res[1] = g_vu1.acc.f[1] - g_vu1.vf[fs].f[2] * g_vu1.vf[ft].f[0];
-        res[2] = g_vu1.acc.f[2] - g_vu1.vf[fs].f[0] * g_vu1.vf[ft].f[1];
-        dest &= 0xEu;
-    } else if (fn == 0x2F) { /* MINI */
-        for (int i = 0; i < 4; i++) res[i] = (g_vu1.vf[fs].f[i] <= g_vu1.vf[ft].f[i]) ? g_vu1.vf[fs].f[i] : g_vu1.vf[ft].f[i];
-        flags = 0;
-    } else if (fn >= 0x3C) { /* Special2 */
-        uint32_t op2 = ((up >> 6) & 0x1Fu) * 4u + (fn & 3u);
-        write_fd = 0;
-        if (op2 <= 0x03) { /* ADDA.bc */
-            float b = g_vu1.vf[ft].f[op2 & 3];
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + b;
-            write_acc = 1;
-        } else if (op2 <= 0x07) { /* SUBA.bc */
-            float b = g_vu1.vf[ft].f[op2 & 3];
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - b;
-            write_acc = 1;
-        } else if (op2 <= 0x0B) { /* MADDA.bc */
-            float b = g_vu1.vf[ft].f[op2 & 3];
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * b;
-            write_acc = 1;
-        } else if (op2 <= 0x0F) { /* MSUBA.bc */
-            float b = g_vu1.vf[ft].f[op2 & 3];
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * b;
-            write_acc = 1;
-        } else if (op2 >= 0x10 && op2 <= 0x13) { /* ITOF0/4/12/15 */
-            static const float sc[4] = { 1.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 32768.0f };
+    __m128 a = _mm_loadu_ps(g_vu1.vf[fs].f);
+    if (special2) {
+        if (op >= 0x10u && op <= 0x17u) { /* ITOF0/4/12/15, FTOI0/4/12/15 */
             g_up_wb.kind = 3; g_up_wb.idx = ft; g_up_wb.dest = dest;
-            for (int i = 0; i < 4; i++) g_up_wb.val.f[i] = (float)g_vu1.vf[fs].s[i] * sc[op2 & 3];
-            return;
-        } else if (op2 >= 0x14 && op2 <= 0x17) { /* FTOI0/4/12/15 */
-            static const float sc[4] = { 1.0f, 16.0f, 4096.0f, 32768.0f };
-            g_up_wb.kind = 3; g_up_wb.idx = ft; g_up_wb.dest = dest;
-            for (int i = 0; i < 4; i++) g_up_wb.val.s[i] = vu1_ftoi_sat(g_vu1.vf[fs].f[i] * sc[op2 & 3]);
-            return;
-        } else if (op2 >= 0x18 && op2 <= 0x1B) { /* MULA.bc */
-            float b = g_vu1.vf[ft].f[op2 & 3];
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * b;
-            write_acc = 1;
-        } else if (op2 == 0x1C) { /* MULAq */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.q;
-            write_acc = 1;
-        } else if (op2 == 0x1D) { /* ABS */
-            g_up_wb.kind = 3; g_up_wb.idx = ft; g_up_wb.dest = dest;
-            for (int i = 0; i < 4; i++) g_up_wb.val.u[i] = g_vu1.vf[fs].u[i] & 0x7FFFFFFFu;
-            return;
-        } else if (op2 == 0x1E) { /* MULAi */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-            write_acc = 1;
-        } else if (op2 == 0x1F) { /* CLIP: judge xyz against |w| (sign-magnitude integer compare, PCSX2) */
-            int32_t w = (int32_t)g_vu1.vf[ft].u[3];
-            w = (w & 0x7F800000) ? (w & 0x7FFFFFFF) : 0x007FFFFF; /* denormal |w|: only normals compare higher */
-            uint32_t c = 0;
-            for (int k = 0; k < 3; k++) {
-                uint32_t x = g_vu1.vf[fs].u[k];
-                if ((int32_t)x > w) c |= 1u << (k * 2);                       /* +k */
-                if ((int32_t)(x ^ 0x80000000u) > w) c |= 2u << (k * 2);       /* -k */
-            }
-            g_up_wb.kind = 4;
-            g_up_wb.clip = ((g_vu1.clip_int << 6) | c) & 0xFFFFFFu;
-            return;
-        } else if (op2 == 0x20) { /* ADDAq */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.q;
-            write_acc = 1;
-        } else if (op2 == 0x21) { /* MADDAq */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.q;
-            write_acc = 1;
-        } else if (op2 == 0x22) { /* ADDAi */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.i_reg;
-            write_acc = 1;
-        } else if (op2 == 0x23) { /* MADDAi */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-            write_acc = 1;
-        } else if (op2 == 0x24) { /* SUBAq */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.q;
-            write_acc = 1;
-        } else if (op2 == 0x25) { /* MSUBAq */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.q;
-            write_acc = 1;
-        } else if (op2 == 0x26) { /* SUBAi */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.i_reg;
-            write_acc = 1;
-        } else if (op2 == 0x27) { /* MSUBAi */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.i_reg;
-            write_acc = 1;
-        } else if (op2 == 0x28) { /* ADDA */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] + g_vu1.vf[ft].f[i];
-            write_acc = 1;
-        } else if (op2 == 0x29) { /* MADDA */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] + g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-            write_acc = 1;
-        } else if (op2 == 0x2A) { /* MULA */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-            write_acc = 1;
-        } else if (op2 == 0x2C) { /* SUBA */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.vf[fs].f[i] - g_vu1.vf[ft].f[i];
-            write_acc = 1;
-        } else if (op2 == 0x2D) { /* MSUBA */
-            for (int i = 0; i < 4; i++) res[i] = g_vu1.acc.f[i] - g_vu1.vf[fs].f[i] * g_vu1.vf[ft].f[i];
-            write_acc = 1;
-        } else if (op2 == 0x2E) { /* OPMULA: xyz only */
-            res[0] = g_vu1.vf[fs].f[1] * g_vu1.vf[ft].f[2];
-            res[1] = g_vu1.vf[fs].f[2] * g_vu1.vf[ft].f[0];
-            res[2] = g_vu1.vf[fs].f[0] * g_vu1.vf[ft].f[1];
-            dest &= 0xEu;
-            write_acc = 1;
-        } else { /* NOP (0x2F) / undefined */
+            _mm_storeu_ps(g_up_wb.val.f, op < 0x14u ? vuf_itof(a, op) : vuf_ftoi(a, op));
             return;
         }
-    } else {
-        write_fd = 0; /* 0x30..0x3B undefined */
+        if (op == 0x1Du) { /* ABS */
+            g_up_wb.kind = 3; g_up_wb.idx = ft; g_up_wb.dest = dest;
+            _mm_storeu_ps(g_up_wb.val.f, _mm_and_ps(a, vuf_bits(0x7FFFFFFFu)));
+            return;
+        }
+        if (op == 0x1Fu) { /* CLIP */
+            g_up_wb.kind = 4;
+            g_up_wb.clip = ((g_vu1.clip_int << 6) | vuf_clip(g_vu1.vf[fs].u, g_vu1.vf[ft].u[3])) & 0xFFFFFFu;
+            return;
+        }
+        if (op == 0x2Bu || op >= 0x2Fu) return; /* NOP / undefined */
+    } else if (fn >= 0x30u) {
+        return; /* undefined */
     }
 
-    if (write_fd) {
-        g_up_wb.kind = 1; g_up_wb.idx = fd; g_up_wb.dest = dest; g_up_wb.mac = flags;
-        for (int i = 0; i < 4; i++) g_up_wb.val.f[i] = res[i];
-    } else if (write_acc) {
-        g_up_wb.kind = 2; g_up_wb.dest = dest; g_up_wb.mac = 1;
-        for (int i = 0; i < 4; i++) g_up_wb.val.f[i] = res[i];
+    int kind = vuf_kind(op);
+    __m128 b;
+    switch (vuf_src(op)) {
+        case VUF_SRC_BC: b = vuf_bits(g_vu1.vf[ft].u[op & 3u]); break;
+        case VUF_SRC_Q:
+            if (g_vu_stats && g_vu1.q_busy) g_st_ev[EV_QREAD_BUSY]++;
+            b = _mm_set1_ps(g_vu1.q);
+            break;
+        case VUF_SRC_I:  b = _mm_set1_ps(g_vu1.i_reg); break;
+        default:         b = _mm_loadu_ps(g_vu1.vf[ft].f); break;
+    }
+    __m128 r;
+    __m128 acc = _mm_loadu_ps(g_vu1.acc.f);
+    switch (kind) { /* one constant kind per call, so each case is a single operation */
+        case VUF_ADD:  r = vuf_arith(VUF_ADD, a, b, acc, 0); break;
+        case VUF_SUB:  r = vuf_arith(VUF_SUB, a, b, acc, 0); break;
+        case VUF_MADD: r = vuf_arith(VUF_MADD, a, b, acc, 0); break;
+        case VUF_MSUB: r = vuf_arith(VUF_MSUB, a, b, acc, 0); break;
+        case VUF_MAX:  r = vuf_max(a, b); break;
+        case VUF_MINI: r = vuf_mini(a, b); break;
+        case VUF_MUL:  r = vuf_arith(VUF_MUL, a, b, acc, 0); break;
+        default:       r = vuf_arith(VUF_OPM, a, b, acc, special2); dest &= 0xEu; break; /* OPMULA / OPMSUB: xyz only */
+    }
+    _mm_storeu_ps(g_up_wb.val.f, r);
+    g_up_wb.dest = dest;
+    if (special2) {
+        g_up_wb.kind = 2; g_up_wb.mac = 1;
+    } else {
+        g_up_wb.kind = 1; g_up_wb.idx = fd;
+        g_up_wb.mac = kind != VUF_MAX && kind != VUF_MINI; /* MAX/MINI do not touch the flags */
     }
 }
 
@@ -754,15 +636,15 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         }
                         break;
                     case 0x34: { /* LQI */
-                        uint32_t addr = g_vu1.vi[fs & 15] & 0x3FFu;
-                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = g_vu1.mem[addr].u[i]; vu1_vf_written(ft, dest); }
+                        uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
+                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
                         vu1_backup_vi(fs);
                         g_vu1.vi[fs & 15]++;
                         break;
                     }
                     case 0x35: { /* SQI */
-                        uint32_t addr = g_vu1.vi[ft & 15] & 0x3FFu;
-                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.mem[addr].u[i] = g_vu1.vf[fs].u[i];
+                        uint32_t addr = g_vu1.vi[ft & 15] & VU_QW_MASK;
+                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
                         vu1_backup_vi(ft);
                         g_vu1.vi[ft & 15]++;
                         break;
@@ -771,42 +653,31 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         vu1_backup_vi(fs);
                         g_vu1.vi[fs & 15]--;
                         if ((fs & 15) == 0) g_vu1.vi[0] = 0;
-                        uint32_t addr = g_vu1.vi[fs & 15] & 0x3FFu;
-                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = g_vu1.mem[addr].u[i]; vu1_vf_written(ft, dest); }
+                        uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
+                        if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
                         break;
                     }
                     case 0x37: { /* SQD */
                         vu1_backup_vi(ft);
                         g_vu1.vi[ft & 15]--;
                         if ((ft & 15) == 0) g_vu1.vi[0] = 0;
-                        uint32_t addr = g_vu1.vi[ft & 15] & 0x3FFu;
-                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.mem[addr].u[i] = g_vu1.vf[fs].u[i];
+                        uint32_t addr = g_vu1.vi[ft & 15] & VU_QW_MASK;
+                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
                         break;
                     }
                     case 0x38: { /* DIV */
-                        float num = vu1_double(g_vu1.vf[fs].u[fsf]);
-                        float den = vu1_double(g_vu1.vf[ft].u[ftf]);
-                        uint32_t st = 0;
-                        if (den == 0.0f) st = (num == 0.0f) ? 0x10u : 0x20u;
-                        vu1_q_issue(vu1_fdiv(num, den), 7, st);
+                        uint32_t st, q = vuf_div(g_vu1.vf[fs].u[fsf], g_vu1.vf[ft].u[ftf], &st);
+                        vu1_q_issue(vu1_as_f(q), 7, st);
                         break;
                     }
                     case 0x39: { /* SQRT: I flag for any negative operand, -0 included (PCSX2) */
-                        float v = vu1_double(g_vu1.vf[ft].u[ftf]);
-                        uint32_t st = (g_vu1.vf[ft].u[ftf] & 0x80000000u) ? 0x10u : 0u;
-                        vu1_q_issue(sqrtf(fabsf(v)), 7, st);
+                        uint32_t st, q = vuf_sqrt(g_vu1.vf[ft].u[ftf], &st);
+                        vu1_q_issue(vu1_as_f(q), 7, st);
                         break;
                     }
                     case 0x3A: { /* RSQRT: x/0 -> sign(x)*max; I for negative, D for x!=0 over 0 */
-                        float num = vu1_double(g_vu1.vf[fs].u[fsf]);
-                        float d = vu1_double(g_vu1.vf[ft].u[ftf]);
-                        uint32_t st = (g_vu1.vf[ft].u[ftf] & 0x80000000u) ? 0x10u : 0u;
-                        if (d == 0.0f) {
-                            st |= (num != 0.0f) ? 0x20u : 0x10u;
-                            vu1_q_issue(vu1_as_f((vu1_as_u(num) & 0x80000000u) | 0x7F7FFFFFu), 13, st);
-                        } else {
-                            vu1_q_issue(vu1_fdiv(num, sqrtf(fabsf(d))), 13, st);
-                        }
+                        uint32_t st, q = vuf_rsqrt(g_vu1.vf[fs].u[fsf], g_vu1.vf[ft].u[ftf], &st);
+                        vu1_q_issue(vu1_as_f(q), 13, st);
                         break;
                     }
                     case 0x3B: /* WAITQ (stall analysis already waited) */
@@ -824,15 +695,15 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
                         }
                         break;
                     case 0x3E: { /* ILWR: last enabled lane (w > z > y > x) wins */
-                        uint32_t addr = g_vu1.vi[fs & 15] & 0x3FFu;
+                        uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
                         int lane = (dest & 1) ? 3 : (dest & 2) ? 2 : (dest & 4) ? 1 : 0;
-                        if (dest) g_vu1.vi[ft & 15] = (uint16_t)(g_vu1.mem[addr].u[lane] & 0xFFFFu);
+                        if (dest) g_vu1.vi[ft & 15] = (uint16_t)(VU_MEM(addr).u[lane] & 0xFFFFu);
                         g_vu1.vi_ready[ft & 15] = g_vu1.cycle + 4u;
                         break;
                     }
                     case 0x3F: { /* ISWR */
-                        uint32_t addr = g_vu1.vi[fs & 15] & 0x3FFu;
-                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.mem[addr].u[i] = g_vu1.vi[ft & 15];
+                        uint32_t addr = g_vu1.vi[fs & 15] & VU_QW_MASK;
+                        for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vi[ft & 15];
                         break;
                     }
                     case 0x40: { /* RNEXT */
@@ -923,25 +794,25 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
     /* Group 2 (bit 31 = 0) */
     switch (op) {
         case 0x00: { /* LQ */
-            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & 0x3FFu;
-            if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = g_vu1.mem[addr].u[i]; vu1_vf_written(ft, dest); }
+            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & VU_QW_MASK;
+            if (ft != 0) { for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.vf[ft].u[i] = VU_MEM(addr).u[i]; vu1_vf_written(ft, dest); }
             break;
         }
         case 0x01: { /* SQ */
-            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[ft & 15] + sext11(lo)) & 0x3FFu;
-            for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.mem[addr].u[i] = g_vu1.vf[fs].u[i];
+            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[ft & 15] + sext11(lo)) & VU_QW_MASK;
+            for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vf[fs].u[i];
             break;
         }
         case 0x04: { /* ILW: last enabled lane (w > z > y > x) wins */
-            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & 0x3FFu;
+            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & VU_QW_MASK;
             int lane = (dest & 1) ? 3 : (dest & 2) ? 2 : (dest & 4) ? 1 : 0;
-            if (dest) g_vu1.vi[ft & 15] = (uint16_t)(g_vu1.mem[addr].u[lane] & 0xFFFFu);
+            if (dest) g_vu1.vi[ft & 15] = (uint16_t)(VU_MEM(addr).u[lane] & 0xFFFFu);
             g_vu1.vi_ready[ft & 15] = g_vu1.cycle + 4u;
             break;
         }
         case 0x05: { /* ISW */
-            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & 0x3FFu;
-            for (int i = 0; i < 4; i++) if (dest & (8u >> i)) g_vu1.mem[addr].u[i] = g_vu1.vi[ft & 15];
+            uint32_t addr = (uint32_t)((int32_t)g_vu1.vi[fs & 15] + sext11(lo)) & VU_QW_MASK;
+            for (int i = 0; i < 4; i++) if (dest & (8u >> i)) VU_MEM(addr).u[i] = g_vu1.vi[ft & 15];
             break;
         }
         case 0x08: { /* IADDIU: imm15 = bits 21..24 : 0..10 */
@@ -1007,52 +878,52 @@ static int vu1_exec_lower(uint32_t lo, uint32_t cur_pc, uint32_t link, uint32_t 
             g_vu1.vi[ft & 15] = (uint16_t)(g_vu1.clip_flags & 0xFFFu);
             break;
         case 0x20: /* B */
-            *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+            *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
             return 1;
         case 0x21: /* BAL */
-            g_vu1.vi[ft & 15] = (uint16_t)(link & 0x7FFu);
-            *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+            g_vu1.vi[ft & 15] = (uint16_t)(link & VU_PC_MASK);
+            *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
             return 1;
         case 0x24: /* JR */
-            *branch_pc = g_vu1.vi[fs & 15] & 0x7FFu;
+            *branch_pc = g_vu1.vi[fs & 15] & VU_PC_MASK;
             return 1;
         case 0x25: /* JALR */
-            *branch_pc = g_vu1.vi[fs & 15] & 0x7FFu;
-            g_vu1.vi[ft & 15] = (uint16_t)(link & 0x7FFu);
+            *branch_pc = g_vu1.vi[fs & 15] & VU_PC_MASK;
+            g_vu1.vi[ft & 15] = (uint16_t)(link & VU_PC_MASK);
             return 1;
         case 0x28: /* IBEQ */
             if (vu1_branch_vi(fs) == vu1_branch_vi(ft)) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
         case 0x29: /* IBNE */
             if (vu1_branch_vi(fs) != vu1_branch_vi(ft)) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
         case 0x2C: /* IBLTZ */
             if ((int16_t)vu1_branch_vi(fs) < 0) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
         case 0x2D: /* IBGTZ */
             if ((int16_t)vu1_branch_vi(fs) > 0) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
         case 0x2E: /* IBLEZ */
             if ((int16_t)vu1_branch_vi(fs) <= 0) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
         case 0x2F: /* IBGEZ */
             if ((int16_t)vu1_branch_vi(fs) >= 0) {
-                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & 0x7FFu;
+                *branch_pc = (uint32_t)((int32_t)(cur_pc + 1) + sext11(lo)) & VU_PC_MASK;
                 return 1;
             }
             break;
@@ -1076,12 +947,12 @@ void vu1_run(uint32_t start_pc, int is_continue) {
     if (!g_vu_dbg_init) { /* vu1_init() is not called by the runtime: set power-on values once */
         vu1_dbg_init();
         g_vu1.vf[0].f[3] = 1.0f;
-        g_vu1.r_reg = 0x3F800000u;
+        if (!MOH_VU0) g_vu1.r_reg = 0x3F800000u; /* VU0: R was just loaded from g_vu0_ctl */
     }
-    if (!is_continue) g_vu1.pc = start_pc & 0x7FFu;
+    if (!is_continue) g_vu1.pc = start_pc & VU_PC_MASK;
     g_vu1.exec_count++;
     g_vu_run_start = is_continue ? 0xFFFFu : (start_pc & 0x7FFu);
-    if (g_vu_trace_mem && g_vu_trace_n && g_vu1_trace_armed && g_vu_trace_done < g_vu_trace_n &&
+    if (!MOH_VU0 && g_vu_trace_mem && g_vu_trace_n && g_vu1_trace_armed && g_vu_trace_done < g_vu_trace_n &&
         g_vu_trace_pc >= 0 && (uint32_t)g_vu_trace_pc == g_vu_run_start) {
         printf("[VUTRM] run=%llu pc=%u top=%u tops=%u itop=%u vi:", (unsigned long long)g_vu1.exec_count, g_vu_run_start, g_vu1.top, g_vu1.tops, g_vu1.itop);
         for (int k = 0; k < 16; k++) printf(" %u", g_vu1.vi[k]);
@@ -1103,11 +974,11 @@ void vu1_run(uint32_t start_pc, int is_continue) {
 
     for (uint32_t steps = 0; ; steps++) {
         if (steps >= (1u << 20)) { g_st_ev[EV_GUARD]++; break; }
-        uint32_t pc = g_vu1.pc & 0x7FFu;
+        uint32_t pc = g_vu1.pc & VU_PC_MASK;
         uint32_t lo, up;
         memcpy(&lo, g_vu1.code + pc * 8u, 4);
         memcpy(&up, g_vu1.code + pc * 8u + 4u, 4);
-        g_vu1.pc = (pc + 1u) & 0x7FFu; /* TPC */
+        g_vu1.pc = (pc + 1u) & VU_PC_MASK; /* TPC */
 
         int i_bit = (int)((up >> 31) & 1u);
         if (up & 0x40000000u) ebit = 2;

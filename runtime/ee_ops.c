@@ -89,18 +89,11 @@ int ee_cop0_cond(EEContext *ctx) {
 
 int ee_cop2_cond(EEContext *ctx) {
     (void)ctx;
-    return 0;
+    return 0; /* CPCOND2 = VU1 busy: VU1 runs synchronously */
 }
 
-/* VU0 control registers 16..31 that EEContext does not hold: 16 status, 17 MAC, 18 clip,
- * 20 R, 21 I, 22 Q (mirrors ctx->vq). ee_exec_cop2 is in ee_cop2.h. */
-EEU128 g_vu0_mem[256]; /* VU0 data memory */
+/* See ee_cop2.h */
 uint32_t g_vu0_ctl[32] = { [20] = 0x3F800000u };
-
-void ee_cop2_warn_callms(uint32_t pc) {
-    static int callms_warn = 0;
-    if (callms_warn++ < 4) fprintf(stderr, "[VU0] vcallms @ 0x%08X ignored\n", pc);
-}
 
 void ee_cop2_warn_unimpl(uint32_t pc, uint32_t word) {
     static int vu_warn = 0;

@@ -1,13 +1,11 @@
-#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "ee_mem.h"
 #include "gs.h"
-#include "vif0.h"
 #include "vif1.h"
-#include "vu1.h"
+#include "vu0.h"
 #include "ipu.h"
 
 /* Guest EE RAM (32 MB) and scratchpad (16 KB); main() points ctx->ram / ctx->spr here. */
@@ -20,16 +18,6 @@ typedef struct {
 } DmaChan;
 
 static DmaChan g_dma_vif0, g_dma_vif1, g_dma_gif;
-
-/* VU local memories in the EE map: VU0 code/data, VU1 code/data */
-static uint8_t *vu_mem_ptr(uint32_t phys) {
-    uint32_t o = phys & 0xFFFFu;
-    if (o < 0x1000u) return g_vu0_code + (o & ~3u);
-    if (o >= 0x4000u && o < 0x5000u) return (uint8_t *)g_vu0_mem + ((o - 0x4000u) & ~3u);
-    if (o >= 0x8000u && o < 0xC000u) return g_vu1.code + ((o - 0x8000u) & ~3u);
-    if (o >= 0xC000u) return (uint8_t *)g_vu1.mem + ((o - 0xC000u) & ~3u);
-    return NULL;
-}
 uint32_t g_dmac_stat = 0;
 
 /* DMAC channels 8 (fromSPR, 0x1000D000) and 9 (toSPR, 0x1000D400), run synchronously when
@@ -122,48 +110,17 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
     moh_fire_dmac(ctx, 8u + (uint32_t)ch);
 }
 
-#ifdef MOH_DBG_WATCH
-uint32_t g_dbg_watch_val = 0;
-static int g_dbg_watch_n = 0;
-__attribute__((constructor)) static void ee_dbg_watch_init(void) {
-    const char *e = getenv("MOH_WATCH_VAL");
-    if (e && *e) g_dbg_watch_val = (uint32_t)strtoul(e, NULL, 16);
-}
-void ee_dbg_watch_hit(EEContext *ctx, uint32_t addr, const void *p, int kind) {
-    if (g_dbg_watch_n++ >= 40) return;
-    const uint32_t *w = (const uint32_t *)p;
-    fprintf(stderr, "[WATCH] kind=%d addr=0x%08X ra=0x%08X val=%08X %08X %08X %08X\n", kind, addr, ctx->r[31].u32[0], w[0], w[1], w[2], w[3]);
-    fprintf(stderr, "[WATCH]  sp=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X bt:", ctx->r[29].u32[0], ctx->r[4].u32[0], ctx->r[5].u32[0], ctx->r[6].u32[0]);
-    for (uint32_t o = 0; o < 0x600; o += 4) {
-        uint32_t v = ee_rd32(ctx, ctx->r[29].u32[0] + o);
-        if (v >= 0x00100000u && v < 0x004B0000u && (v & 3u) == 0) {
-            uint32_t prev = ee_rd32(ctx, v - 8u); /* jal/jalr before the delay slot? */
-            if ((prev >> 26) == 3u || ((prev >> 26) == 0 && (prev & 0x3Fu) == 9u)) fprintf(stderr, " +%X:%08X", o, v);
-        }
-    }
-    fprintf(stderr, "\n");
-    for (int m = 4; m <= 5; m++) {
-        uint32_t a = ctx->r[m].u32[0];
-        if (!ee_ptr(ctx, a)) continue;
-        fprintf(stderr, "[WATCH]  m%d:", m);
-        for (int k = 0; k < 16; k++) { uint32_t u = ee_rd32(ctx, a + 4u * k); float f; memcpy(&f, &u, 4); fprintf(stderr, " %g(%08X)", f, u); }
-        fprintf(stderr, "\n");
-    }
-    {
-        const char *e = getenv("MOH_WATCH_DUMPREG");
-        if (e) {
-            int r = atoi(e);
-            uint32_t a = ctx->r[r].u32[0];
-            if (ee_ptr(ctx, a)) for (int k = 0; k < 0x200; k += 16) {
-                fprintf(stderr, "[WATCH]  r%d+%03X:", r, k);
-                for (int j = 0; j < 4; j++) { uint32_t u = ee_rd32(ctx, a + k + 4u * j); float f; memcpy(&f, &u, 4); fprintf(stderr, " %g(%08X)", f, u); }
-                fprintf(stderr, "\n");
-            }
-        }
+/* VU memories in the EE address space (0x11000000..0x1100FFFF) */
+static uint32_t *vu_mapped_word(uint32_t phys) {
+    uint32_t off = phys & 0x3FFCu;
+    switch ((phys >> 14) & 3u) {
+        case 0:  return (uint32_t *)(void *)(g_vu0.code + (off & 0xFFCu));
+        case 1:  return (uint32_t *)(void *)((uint8_t *)g_vu0.mem + (off & 0xFFCu));
+        case 2:  return (uint32_t *)(void *)(g_vu1.code + off);
+        default: return (uint32_t *)(void *)((uint8_t *)g_vu1.mem + off);
     }
 }
-
-#endif /* MOH_DBG_WATCH */
+#define IS_VU_MAPPED(phys) (((phys) & 0xFFFF0000u) == 0x11000000u)
 
 /* PS2 EE Hardware Timers T0..T3 (0x10000000, 0x10000800, 0x10001000, 0x10001800) */
 typedef struct {
@@ -231,9 +188,21 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
         if (reg == 0x30u) return g_timers[idx].hold;
     }
 
-    /* VIF1 registers (0x10003C00..0x10003D00) */
-    if ((phys & 0xFFFFFF00u) == 0x10003C00u) {
-        return vif1_rd32(phys);
+    if (IS_VU_MAPPED(phys)) return *vu_mapped_word(phys);
+
+    /* VIF0 (0x10003800) and VIF1 (0x10003C00) registers */
+    if ((phys & 0xFFFFFF00u) == 0x10003800u) return vif0_rd32(phys);
+    if ((phys & 0xFFFFFF00u) == 0x10003C00u) return vif1_rd32(phys);
+
+    /* DMAC Channel 0: VIF0 */
+    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
+        switch (phys & 0xFFu) {
+            case 0x00: return g_dma_vif0.chcr;
+            case 0x10: return g_dma_vif0.madr;
+            case 0x20: return g_dma_vif0.qwc;
+            case 0x30: return g_dma_vif0.tadr;
+            default: return 0;
+        }
     }
 
     /* DMAC Channel 1: VIF1 (0x10009000..0x10009050) */
@@ -272,24 +241,6 @@ uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) {
             case 0x80: return c->sadr;
             default: return 0;
         }
-    }
-
-    /* VIF0 registers and DMAC channel 0 */
-    if ((phys & 0xFFFFFE00u) == 0x10003800u) return vif0_rd32(phys);
-    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
-        switch (phys & 0xFFu) {
-            case 0x00: return g_dma_vif0.chcr;
-            case 0x10: return g_dma_vif0.madr;
-            case 0x20: return g_dma_vif0.qwc;
-            case 0x30: return g_dma_vif0.tadr;
-            default: return 0;
-        }
-    }
-    if ((phys & 0xFFFF0000u) == 0x11000000u) {
-        const uint8_t *p = vu_mem_ptr(phys);
-        uint32_t v = 0;
-        if (p) memcpy(&v, p, 4);
-        return v;
     }
 
     /* DMAC / INTC / VIF / GIF stub reads */
@@ -346,10 +297,30 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
         if (reg == 0x30u) { g_timers[idx].hold = val & 0xFFFFu; return; }
     }
 
-    /* VIF1 registers (0x10003C00..0x10003D00) */
-    if ((phys & 0xFFFFFF00u) == 0x10003C00u) {
-        vif1_wr32(phys, val);
-        return;
+    if (IS_VU_MAPPED(phys)) { *vu_mapped_word(phys) = val; return; }
+
+    /* VIF0 (0x10003800) and VIF1 (0x10003C00) registers */
+    if ((phys & 0xFFFFFF00u) == 0x10003800u) { vif0_wr32(phys, val); return; }
+    if ((phys & 0xFFFFFF00u) == 0x10003C00u) { vif1_wr32(phys, val); return; }
+
+    /* DMAC Channel 0: VIF0 (0x10008000..0x10008050) */
+    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
+        switch (phys & 0xFFu) {
+            case 0x00:
+                g_dma_vif0.chcr = val;
+                if (val & 0x100u) {
+                    g_dma_vif0.chcr = vif0_dma_kick(ctx, val, g_dma_vif0.madr, g_dma_vif0.qwc, &g_dma_vif0.tadr);
+                    g_dma_vif0.madr += (g_dma_vif0.qwc & 0xFFFFu) * 16u;
+                    g_dma_vif0.qwc = 0;
+                    g_dmac_stat |= 1u; /* CIS0 */
+                    moh_fire_dmac(ctx, 0);
+                }
+                return;
+            case 0x10: g_dma_vif0.madr = val; return;
+            case 0x20: g_dma_vif0.qwc  = val & 0xFFFFu; return;
+            case 0x30: g_dma_vif0.tadr = val; return;
+            default: return;
+        }
     }
 
     /* DMAC Channel 1: VIF1 (0x10009000..0x10009050) */
@@ -412,31 +383,7 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
             default: return;
         }
     }
-    /* DMAC Channel 0: VIF0 (0x10008000) & D_STAT (0x1000E010) */
-    if (phys == 0x10008000u) {
-        extern uint32_t g_dmac_stat;
-        if (val & 0x100u) {
-            vif0_dma_kick(ctx, val, &g_dma_vif0.madr, &g_dma_vif0.qwc, &g_dma_vif0.tadr);
-            g_dmac_stat |= 1u; /* CIS0 = Ch0 DMA completed */
-            moh_fire_dmac(ctx, 0);
-        }
-        g_dma_vif0.chcr = val & ~0x100u;
-        return;
-    }
-    if ((phys & 0xFFFFFF00u) == 0x10008000u) {
-        switch (phys & 0xFFu) {
-            case 0x10: g_dma_vif0.madr = val; return;
-            case 0x20: g_dma_vif0.qwc  = val & 0xFFFFu; return;
-            case 0x30: g_dma_vif0.tadr = val; return;
-            default: return;
-        }
-    }
-    if ((phys & 0xFFFFFE00u) == 0x10003800u) { vif0_wr32(phys, val); return; }
-    if ((phys & 0xFFFF0000u) == 0x11000000u) {
-        uint8_t *p = vu_mem_ptr(phys);
-        if (p) memcpy(p, &val, 4);
-        return;
-    }
+    /* D_STAT */
     if (phys == 0x1000E010u) {
         extern uint32_t g_dmac_stat;
         g_dmac_stat &= ~(val & 0xFFFFu);          /* low 16 bits: clear on write 1 */
@@ -463,6 +410,7 @@ void ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
         gs_priv_wr64(phys, val);
         return;
     }
+    if (IS_VU_MAPPED(phys)) { memcpy(vu_mapped_word(phys & ~7u), &val, 8); return; }
     static int warn_cnt = 0;
     if (warn_cnt++ < 16) {
         fprintf(stderr, "[MMIO] wr64 0x%08X <- 0x%016llX\n", addr, (unsigned long long)val);
@@ -475,8 +423,27 @@ void ee_lq_mmio(EEContext *ctx, int rt, uint32_t addr) {
 }
 
 void ee_sq_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    uint32_t phys = addr & 0x1FFFF000u;
+    if (phys == 0x10004000u) { vif0_fifo_write(ctx, ctx->r[rt].u32); return; }
+    if (phys == 0x10005000u) { vif1_fifo_write(ctx, ctx->r[rt].u32); return; }
     ee_mmio_wr64(ctx, addr, ctx->r[rt].u64[0]);
     ee_mmio_wr64(ctx, addr + 8u, ctx->r[rt].u64[1]);
+}
+
+/* LQC2/SQC2 outside RAM and scratchpad */
+void ee_lqc2_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    ctx->vf[rt].u64[0] = ee_mmio_rd64(ctx, addr);
+    ctx->vf[rt].u64[1] = ee_mmio_rd64(ctx, addr + 8u);
+}
+
+void ee_sqc2_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    EEU128 v;
+    _mm_storeu_ps(v.f32, vu0_ld(ctx, (uint32_t)rt));
+    uint32_t phys = addr & 0x1FFFF000u;
+    if (phys == 0x10004000u) { vif0_fifo_write(ctx, v.u32); return; }
+    if (phys == 0x10005000u) { vif1_fifo_write(ctx, v.u32); return; }
+    ee_mmio_wr64(ctx, addr, v.u64[0]);
+    ee_mmio_wr64(ctx, addr + 8u, v.u64[1]);
 }
 
 /* MIPS little-endian unaligned load/store helpers */

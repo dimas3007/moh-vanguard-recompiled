@@ -6,7 +6,23 @@
 #include "gs.h"
 #include "ee_mem.h"
 
-/* PS2 VIF1 state (0x10003C00..0x10003D00) wired to VU1 Microcode Interpreter */
+/* VIF1 (0x10003C00) feeding VU1. gs/vif0.c includes this file with MOH_VIF0=1 to build VIF0
+ * (0x10003800) feeding VU0: no double buffering, no GIF path. */
+#ifndef MOH_VIF0
+#define MOH_VIF0 0
+#endif
+#if MOH_VIF0
+#define VIF_INTC 4u
+#define VIF_QW_MASK 0xFFu
+#define VIF_NAME "VIF0"
+#define VIF_RUN_VU(start, cont) vu0_run_ctx(g_vif1_ctx, 0, start, cont)
+#else
+#define VIF_INTC 5u
+#define VIF_QW_MASK 0x3FFu
+#define VIF_NAME "VIF1"
+#define VIF_RUN_VU(start, cont) vu1_run(start, cont)
+#endif
+
 static uint32_t g_vif1_stat = 0;
 static uint32_t g_vif1_mark = 0;
 static uint32_t g_vif1_code = 0;
@@ -53,7 +69,7 @@ static void vif1_raise_irq(void) {
     g_vif1_stalled = 1;
     g_vif1_stat |= 0x800u; /* INT */
     ctx->in_intc = 0;
-    moh_fire_intc(ctx, 5u);
+    moh_fire_intc(ctx, VIF_INTC);
     for (int guard = 0; ctx->dmac_pending && guard < 16; guard++) {
         uint32_t p = ctx->dmac_pending, ch = 0;
         while (!(p & (1u << ch))) ch++;
@@ -64,7 +80,7 @@ static void vif1_raise_irq(void) {
     ctx->in_intc = saved;
     if (g_vif1_stalled) { /* HLE cannot suspend the stream here: keep going */
         static int s_n = 0;
-        if (s_n < 4) { s_n++; printf("[VIF1] i-bit stall not released by handler (code=0x%08X)\n", g_vif1_code); }
+        if (s_n < 4) { s_n++; printf("[" VIF_NAME "] i-bit stall not released by handler (code=0x%08X)\n", g_vif1_code); }
         g_vif1_stalled = 0;
     }
 }
@@ -86,28 +102,28 @@ void vif1_init(void) {
 }
 
 uint32_t vif1_rd32(uint32_t phys) {
-    switch (phys) {
-        case 0x10003C00u: /* STAT: VPS=0 (idle, VU1 runs synchronously), MRK bit 6, DBF bit 7, FQC=0 */
+    switch (phys & 0xFFu) {
+        case 0x00u: /* STAT: VPS=0 (idle, VU1 runs synchronously), MRK bit 6, DBF bit 7, FQC=0 */
             return (g_vif1_stat & ~0x80u) | (g_vif1_dbf ? 0x80u : 0u);
-        case 0x10003C30u: return g_vif1_mark;
-        case 0x10003C40u: return g_vif1_cycle;
-        case 0x10003C50u: return g_vif1_mode;
-        case 0x10003C60u: return g_vif1_num;
-        case 0x10003C70u: return g_vif1_mask;
-        case 0x10003C80u: return g_vif1_code;
-        case 0x10003C90u: return g_vif1_itop; /* ITOPS */
-        case 0x10003CA0u: return g_vif1_base;
-        case 0x10003CB0u: return g_vif1_ofst;
-        case 0x10003CC0u: return g_vif1_tops;
-        case 0x10003CD0u: return g_vu1.itop;  /* ITOP latched at MSCAL */
-        case 0x10003CE0u: return g_vif1_top;
+        case 0x30u: return g_vif1_mark;
+        case 0x40u: return g_vif1_cycle;
+        case 0x50u: return g_vif1_mode;
+        case 0x60u: return g_vif1_num;
+        case 0x70u: return g_vif1_mask;
+        case 0x80u: return g_vif1_code;
+        case 0x90u: return g_vif1_itop; /* ITOPS */
+        case 0xA0u: return g_vif1_base;
+        case 0xB0u: return g_vif1_ofst;
+        case 0xC0u: return g_vif1_tops;
+        case 0xD0u: return g_vu1.itop;  /* ITOP latched at MSCAL */
+        case 0xE0u: return g_vif1_top;
         default: return 0;
     }
 }
 
 void vif1_wr32(uint32_t phys, uint32_t val) {
-    switch (phys) {
-        case 0x10003C10u: /* VIF1_FBRST */
+    switch (phys & 0xFFu) {
+        case 0x10u: /* VIF1_FBRST */
             if (val & 1u) {
                 /* RST resets the VIF1 command state only: CYCLE/MASK/ROW/COL/BASE/OFST/TOPS and
                  * VU1 code/data memory are kept (PCSX2 vif1FBRST) */
@@ -118,9 +134,9 @@ void vif1_wr32(uint32_t phys, uint32_t val) {
             }
             if (val & 8u) { g_vif1_stalled = 0; g_vif1_stat &= ~0xF00u; } /* STC: clear stall / interrupt status */
             break;
-        case 0x10003C20u: /* VIF1_ERR */
+        case 0x20u: /* VIF1_ERR */
             break;
-        case 0x10003C30u: /* VIF1_MARK */
+        case 0x30u: /* VIF1_MARK */
             g_vif1_mark = val & 0xFFFFu;
             g_vif1_stat &= ~0x40u;
             break;
@@ -174,7 +190,7 @@ static void vif1_do_unpack(uint32_t cmd, uint32_t num_field, uint32_t imm, const
     int      m   = (int)((cmd >> 4) & 1u);
     int      usn = (int)((imm >> 14) & 1u);
     int      flg = (int)((imm >> 15) & 1u);
-    uint32_t addr = (imm & 0x3FFu) + (flg ? g_vif1_tops : 0u);
+    uint32_t addr = (imm & VIF_QW_MASK) + (flg ? g_vif1_tops : 0u);
     uint32_t num  = (num_field == 0) ? 256u : num_field;
     uint32_t cl, wl;
     vif1_cycle_cl_wl(&cl, &wl);
@@ -214,7 +230,7 @@ static void vif1_do_unpack(uint32_t cmd, uint32_t num_field, uint32_t imm, const
                 for (uint32_t c = 0; c < 4; c++) q[c] = vif1_read_comp(src, byte_pos + c * cs, max_bytes, vl, usn);
             }
         }
-        uint32_t dst_idx = addr & 0x3FFu;
+        uint32_t dst_idx = addr & VIF_QW_MASK;
         uint32_t wrow = cyc > 3u ? 3u : cyc; /* mask / COL row = position inside the write cycle */
         uint32_t mrow = m ? (g_vif1_mask >> (wrow * 8u)) & 0xFFu : 0u;
         for (int c = 0; c < 4; c++) {
@@ -286,12 +302,15 @@ static uint32_t vif1_parse_words(const uint32_t *words, uint32_t count) {
 
         if (g_vif_stats > 0 && ((cmd > 0x07 && cmd < 0x10) || cmd == 0x12 || cmd == 0x16 || (cmd > 0x17 && cmd < 0x20) || (cmd > 0x20 && cmd < 0x30) || (cmd > 0x31 && cmd < 0x4A) || (cmd > 0x4A && cmd < 0x50) || (cmd > 0x51 && cmd < 0x60))) {
             static int bad_shown = 0;
-            if (bad_shown++ < 20) printf("[VIFSTAT] invalid VIF code %08X at word %u/%u (prev code %08X)\n", w, i - 1u, count, i >= 2 ? words[i - 2] : 0);
+            if (bad_shown++ < 20) printf("[" VIF_NAME "STAT] invalid VIF code %08X at word %u/%u (prev code %08X)\n", w, i - 1u, count, i >= 2 ? words[i - 2] : 0);
         }
         if (cmd == 0x00) { /* NOP */
             continue;
         } else if (cmd == 0x01) { /* STCYCL */
             g_vif1_cycle = imm;
+        } else if (MOH_VIF0 && (cmd == 0x02 || cmd == 0x03 || cmd == 0x06 || cmd == 0x50 || cmd == 0x51)) {
+            /* VIF1-only commands (cmd_words already counts DIRECT data) */
+            i += need - 1u;
         } else if (cmd == 0x02) { /* OFFSET */
             g_vif1_ofst = imm & 0x3FFu;
             g_vif1_dbf = 0;
@@ -327,12 +346,12 @@ static uint32_t vif1_parse_words(const uint32_t *words, uint32_t count) {
                 }
             }
             g_vif1_top = g_vif1_tops;
-            g_vif1_dbf ^= 1u;
+            if (!MOH_VIF0) g_vif1_dbf ^= 1u;
             g_vif1_tops = (g_vif1_base + (g_vif1_dbf ? g_vif1_ofst : 0u)) & 0x3FFu;
             g_vu1.top  = g_vif1_top;
             g_vu1.tops = g_vif1_tops;
             g_vu1.itop = g_vif1_itop;
-            vu1_run(imm, cmd == 0x17);
+            VIF_RUN_VU(imm, cmd == 0x17);
         } else if (cmd == 0x20) { /* STMASK */
             g_vif1_mask = words[i++];
         } else if (cmd == 0x30) { /* STROW */
@@ -377,10 +396,10 @@ static void vif1_stream_push(uint32_t *len_io, const void *src, uint32_t num_wor
 }
 
 static void vif1_print_stats(void) {
-    printf("[VIFSTAT] kicks=%llu mscal=%llu direct_qwc=%llu cmds:", (unsigned long long)g_vif1_kicks,
+    printf("[" VIF_NAME "STAT] kicks=%llu mscal=%llu direct_qwc=%llu cmds:", (unsigned long long)g_vif1_kicks,
            (unsigned long long)g_vif1_mscal_cnt, (unsigned long long)g_vif1_direct_qwc);
     for (int c = 0; c < 0x60; c++) if (g_vst_cmd[c]) printf(" %02X=%llu", c, (unsigned long long)g_vst_cmd[c]);
-    printf("\n[VIFSTAT] unpack:");
+    printf("\n[" VIF_NAME "STAT] unpack:");
     static const char *fmt[16] = { "S32","S16","S8","?3","V2_32","V2_16","V2_8","?7","V3_32","V3_16","V3_8","?B","V4_32","V4_16","V4_8","V4_5" };
     for (int c = 0; c < 32; c++) if (g_vst_upk[c]) printf(" %s%s=%llu", fmt[c & 15], (c & 16) ? "m" : "", (unsigned long long)g_vst_upk[c]);
     printf(" fill=%llu skip=%llu mode=%llu/%llu/%llu/%llu ibit=%llu carry=%llu bad=%llu fbrst_rst=%llu\n",
@@ -388,6 +407,52 @@ static void vif1_print_stats(void) {
            (unsigned long long)g_vst_mode[0], (unsigned long long)g_vst_mode[1], (unsigned long long)g_vst_mode[2], (unsigned long long)g_vst_mode[3],
            (unsigned long long)g_vst_ibit, (unsigned long long)g_vst_carry, (unsigned long long)g_vst_badupk, (unsigned long long)g_vst_fbrst);
     fflush(stdout);
+}
+
+/* Run the commands in g_vif1_stream; an incomplete last command waits for the next transfer. */
+static void vif1_run_stream(uint32_t stream_len) {
+    if (stream_len > 0) {
+        uint32_t used = vif1_parse_words(g_vif1_stream, stream_len);
+        if (used < stream_len) {
+            uint32_t rest = stream_len - used;
+            if (rest > g_vif1_carry_cap) {
+                uint32_t *nb = (uint32_t *)realloc(g_vif1_carry, (size_t)rest * 4u);
+                if (nb) { g_vif1_carry = nb; g_vif1_carry_cap = rest; }
+            }
+            if (rest <= g_vif1_carry_cap) {
+                memcpy(g_vif1_carry, g_vif1_stream + used, (size_t)rest * 4u);
+                g_vif1_carry_len = rest;
+            }
+            if (g_vif_stats > 0) {
+                g_vst_carry++;
+                printf("[" VIF_NAME "STAT] carry: code %08X needs %u words, %u available (kick %llu)\n", g_vif1_stream[used],
+                       vif1_cmd_words(g_vif1_stream[used]), rest, (unsigned long long)g_vif1_kicks);
+            }
+        }
+    }
+}
+
+static uint32_t vif1_stream_begin(void) { /* unfinished command from the previous transfer goes first */
+    uint32_t stream_len = 0;
+    if (g_vif1_carry_len) {
+        vif1_stream_push(&stream_len, g_vif1_carry, g_vif1_carry_len);
+        g_vif1_carry_len = 0;
+    }
+    return stream_len;
+}
+
+/* One quadword written by the EE to the VIF FIFO */
+void vif1_fifo_write(EEContext *ctx, const uint32_t qw[4]) {
+    g_vif1_ctx = ctx;
+    uint32_t len = vif1_stream_begin();
+    vif1_stream_push(&len, qw, 4);
+    vif1_run_stream(len);
+}
+
+/* DMA address: bit 31 selects the scratchpad */
+static uint8_t *vif1_dma_ptr(EEContext *ctx, uint32_t addr) {
+    if (addr & 0x80000000u) return ctx->spr + (addr & (EE_SPR_SIZE - 16u));
+    return ee_ptr(ctx, addr);
 }
 
 uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io) {
@@ -398,6 +463,7 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
         const char *s = getenv("MOH_VIF_STATS");
         g_vif_stats = (s && *s && *s != '0') ? 1 : 0;
     }
+#if !MOH_VIF0
     {
         static int trace_ui = -2;
         if (trace_ui == -2) {
@@ -411,6 +477,7 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
             printf("[VUTR] armed at VIF1 kick %llu\n", (unsigned long long)g_vif1_kicks);
         }
     }
+#endif
 
     uint32_t mode = (chcr >> 2) & 3u;
     int tte = (int)((chcr >> 6) & 1u);
@@ -418,15 +485,10 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
     uint32_t last_tag_hi = 0x70000000u; /* default END tag */
     uint32_t ret;
 
-    /* Unfinished command from the previous transfer goes first */
-    uint32_t stream_len = 0;
-    if (g_vif1_carry_len) {
-        vif1_stream_push(&stream_len, g_vif1_carry, g_vif1_carry_len);
-        g_vif1_carry_len = 0;
-    }
+    uint32_t stream_len = vif1_stream_begin();
 
     if (mode == 0) { /* Normal mode */
-        uint8_t *p = ee_ptr(ctx, madr);
+        uint8_t *p = vif1_dma_ptr(ctx, madr);
         if (p && qwc > 0) vif1_stream_push(&stream_len, p, qwc * 4u);
         ret = (chcr & 0x0000FEFFu) | 0x70000000u;
     } else {
@@ -437,14 +499,14 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
         int call_sp = 0;
         int guard = 0;
         while (guard++ < 8192) {
-            uint8_t *tp = ee_ptr(ctx, cur_tadr);
+            uint8_t *tp = vif1_dma_ptr(ctx, cur_tadr);
             if (!tp) break;
             uint64_t tag;
             memcpy(&tag, tp, 8);
             uint32_t t_qwc  = (uint32_t)(tag & 0xFFFFu);
             uint32_t t_id   = (uint32_t)((tag >> 28) & 7u);
             uint32_t t_irq  = (uint32_t)((tag >> 31) & 1u);
-            uint32_t t_addr = (uint32_t)((tag >> 32) & 0x7FFFFFF0u);
+            uint32_t t_addr = (uint32_t)((tag >> 32) & 0xFFFFFFF0u);
             last_tag_hi = (uint32_t)(tag & 0xFFFF0000u);
 
             if (tte) {
@@ -453,7 +515,7 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
 
             int ended = 0;
             if (t_id == 0) { /* REFE */
-                uint8_t *dp = ee_ptr(ctx, t_addr);
+                uint8_t *dp = vif1_dma_ptr(ctx, t_addr);
                 if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
                 cur_tadr += 16u;
                 ended = 1;
@@ -464,7 +526,7 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
                 if (t_qwc) vif1_stream_push(&stream_len, tp + 16, t_qwc * 4u);
                 cur_tadr = t_addr;
             } else if (t_id == 3 || t_id == 4) { /* REF / REFS */
-                uint8_t *dp = ee_ptr(ctx, t_addr);
+                uint8_t *dp = vif1_dma_ptr(ctx, t_addr);
                 if (dp && t_qwc) vif1_stream_push(&stream_len, dp, t_qwc * 4u);
                 cur_tadr += 16u;
             } else if (t_id == 5) { /* CALL */
@@ -491,28 +553,10 @@ uint32_t vif1_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qw
         ret = (chcr & 0x0000FEFFu) | last_tag_hi;
     }
 
-    if (stream_len > 0) {
-        uint32_t used = vif1_parse_words(g_vif1_stream, stream_len);
-        if (used < stream_len) {
-            uint32_t rest = stream_len - used;
-            if (rest > g_vif1_carry_cap) {
-                uint32_t *nb = (uint32_t *)realloc(g_vif1_carry, (size_t)rest * 4u);
-                if (nb) { g_vif1_carry = nb; g_vif1_carry_cap = rest; }
-            }
-            if (rest <= g_vif1_carry_cap) {
-                memcpy(g_vif1_carry, g_vif1_stream + used, (size_t)rest * 4u);
-                g_vif1_carry_len = rest;
-            }
-            if (g_vif_stats > 0) {
-                g_vst_carry++;
-                printf("[VIFSTAT] carry: code %08X needs %u words, %u available (kick %llu)\n", g_vif1_stream[used],
-                       vif1_cmd_words(g_vif1_stream[used]), rest, (unsigned long long)g_vif1_kicks);
-            }
-        }
-    }
+    vif1_run_stream(stream_len);
 
     if (g_vif1_irq_pending) { /* only set if an i-bit was seen without a context */
-        moh_fire_intc(ctx, 5u);
+        moh_fire_intc(ctx, VIF_INTC);
     }
 
     if (g_vif_stats > 0 && (g_vif1_kicks % 2000u) == 0) vif1_print_stats();
