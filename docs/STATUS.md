@@ -1,4 +1,4 @@
-# Status (2026-12-19, after merging the ten area branches and the follow-up fixes)
+# Status (2026-12-24: level 1_1 renders and is controllable)
 
 ## What runs
 
@@ -56,17 +56,14 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    COP2 code ignored VU0 memory, so every such matrix held stale registers and all geometry was
    far off screen. See "VU0" below. The same fix removes the stale captions and overlapping story
    paragraphs, because the world now overwrites the back buffer.
-2. The pause menu opens with START but neither START nor CROSS closes it in scripted runs.
-   In-level prompts lose their button glyph ("Press    to Flare Chute", "Pressssss to Change
-   Weapons"), and the loading-screen story paragraphs overlap (as on the gs branch).
-3. Speed: about 5-8 frames per second in the level; GS rasterization (`gs/gs.c`) is ~70% of a
-   frame. The main menu runs at 18-20 GIF kicks/s (3 VBLANKs per frame at 59.94 Hz): guest
-   work is ~32 ms per frame, just over the limiter's 2-VBLANK budget (33.4 ms), so the frame
-   limiter (`0x0012ED38`, waits for `0x4EDB10` - last >= `0x4EDB34`) rounds up to 3. Measure
-   with the `perf` and `peek 4EDB10` script commands and `MOH_SYSCALL_STATS=1` (KSTAT `ticks=`
-   must be ~6400 per 10 s: the interrupt flag uses a high-resolution waitable timer because
-   Windows 11 can ignore `timeBeginPeriod(1)` for a windowless process, which made `Sleep(1)`
-   last 15.6 ms).
+2. (Fixed) Pause menu overlay staying on screen, missing prompt glyphs, overlapping loading
+   paragraphs: all were the uncleared back buffer of blocker 1.
+3. Speed: about 8 kicks/s on the ground in level 1_1 and 10-14 in the plane (idle host, headless);
+   menus 27. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses
+   bands. The game thread mostly waits for them; the VU1 interpreter is the slowest stage.
+   Measure with the `perf` script command.
+   Movies (on by default, `MOH_FMV=0` skips them) show coloured speckle: I pictures match ffmpeg
+   exactly, but P and B pictures get their residual added twice. Cause unknown.
 4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
    (no input) the music stream stops after about 335 s of audio time, only sparse key-on
    sounds follow, and from about 495 s the output is digital silence. The IOP side stays alive

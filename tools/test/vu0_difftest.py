@@ -383,6 +383,7 @@ void ee_lq_mmio(EEContext *ctx, int rt, uint32_t a) {}
 void ee_sq_mmio(EEContext *ctx, int rt, uint32_t a) {}
 void ee_lqc2_mmio(EEContext *ctx, int rt, uint32_t a) {}
 void ee_sqc2_mmio(EEContext *ctx, int rt, uint32_t a) {}
+void vu1_async_sync(void) {}
 void gs_gif_feed(const uint8_t *p, uint32_t n) {}
 void gs_gif_feed_packet(const uint8_t *p, uint32_t n) {}
 uint64_t gs_get_kick_count(void) { return 0; }
