@@ -113,6 +113,7 @@ static void spr_dma_kick(EEContext *ctx, int ch) {
 /* VU memories in the EE address space (0x11000000..0x1100FFFF) */
 static uint32_t *vu_mapped_word(uint32_t phys) {
     uint32_t off = phys & 0x3FFCu;
+    if (phys & 0x8000u) vu1_async_sync(); /* VU1 code/data: wait for the VU1 thread */
     switch ((phys >> 14) & 3u) {
         case 0:  return (uint32_t *)(void *)(g_vu0.code + (off & 0xFFCu));
         case 1:  return (uint32_t *)(void *)((uint8_t *)g_vu0.mem + (off & 0xFFCu));

@@ -293,12 +293,13 @@ static DWORD WINAPI script_driver(LPVOID param) {
             g_moh_fps_input.lx = lx; g_moh_fps_input.ly = ly;
             g_moh_fps_input.rx = rx; g_moh_fps_input.ry = ry;
         } else if (strcmp(cmd, "dump") == 0) {
+            gs_async_sync();
             gs_dump_ppm(arg);
         } else if (strcmp(cmd, "dumpfb") == 0) { /* dumpfb <fbp hex> <path> [fbw]: raw PSMCT32 buffer, 640x448 */
             char path[512] = {0};
             unsigned fbp = 0;
             unsigned fbw = 10;
-            if (sscanf(line, "%*s %x %511s %u", &fbp, path, &fbw) >= 2) gs_dump_fbp_ppm(path, fbp, fbw);
+            if (sscanf(line, "%*s %x %511s %u", &fbp, path, &fbw) >= 2) { gs_async_sync(); gs_dump_fbp_ppm(path, fbp, fbw); }
         } else if (strcmp(cmd, "state") == 0) {
             printf("[SCRIPT] ra=0x%08X sp=0x%08X syscalls=%llu gif_kicks=%llu draws=%llu\n",
                    ctx->r[31].u32[0], ctx->r[29].u32[0], (unsigned long long)ctx->syscall_count,
@@ -336,8 +337,10 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "perf") == 0) {
             /* Game-thread CPU time per GIF kick since the previous "perf": a load-independent
              * cost measure when other processes compete for the host CPU. */
-            static uint64_t last_cpu = 0, last_kicks = 0;
+            static uint64_t last_cpu = 0, last_kicks = 0, last_gs_wait = 0, last_gs_waits = 0;
             static DWORD last_wall = 0;
+            uint64_t gs_wait = 0, gs_waits = 0;
+            gs_async_wait_stats(&gs_wait, &gs_waits);
             FILETIME ct, et, kt, ut;
             uint64_t cpu = 0;
             if (g_prof_target && GetThreadTimes(g_prof_target, &ct, &et, &kt, &ut)) {
@@ -353,8 +356,10 @@ static DWORD WINAPI script_driver(LPVOID param) {
                        (unsigned long long)(cpu - last_cpu),
                        dk * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
                        dk ? (double)(cpu - last_cpu) / (double)dk : 0.0);
+                printf("[PERF] game thread blocked on the GS worker: %llu ms in %llu waits\n",
+                       (unsigned long long)((gs_wait - last_gs_wait) / 1000u), (unsigned long long)(gs_waits - last_gs_waits));
             }
-            last_cpu = cpu; last_kicks = kicks; last_wall = wall;
+            last_cpu = cpu; last_kicks = kicks; last_wall = wall; last_gs_wait = gs_wait; last_gs_waits = gs_waits;
         } else if (strcmp(cmd, "peek") == 0) {
             /* peek <hex addr>: print one guest word (e.g. 4EDB10 = VBLANK count the frame
              * limiter at 0x0012ED38 waits on, 4EDB34 = VBLANKs per frame). */

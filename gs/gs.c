@@ -18,6 +18,7 @@
  */
 static uint8_t  g_vram[GS_VRAM_SIZE];
 static uint32_t g_present_fb[640 * 448];
+static SRWLOCK  g_present_lock = SRWLOCK_INIT;
 static int      g_present_valid = 0;
 static uint64_t g_gif_kicks = 0;
 static uint64_t g_draw_prims = 0;
@@ -79,6 +80,9 @@ static uint32_t g_ssax = 0, g_ssay = 0;
 static uint32_t g_rrw = 0, g_rrh = 0;
 static uint32_t g_trx_x = 0, g_trx_y = 0;
 static int      g_trx_active = 0;
+static int      g_trx_out = 0;         /* local->host transfer in progress */
+static uint64_t g_out_acc = 0;         /* pixel bits read from VRAM but not transferred yet */
+static uint32_t g_out_n = 0;
 static uint8_t  g_trx24_buf[3];
 static int      g_trx24_len = 0;
 
@@ -431,7 +435,7 @@ static void gs_stat_flush(uint64_t dispfb) {
     g_stat_raster_cyc = 0;
 }
 
-void gs_priv_wr64(uint32_t phys, uint64_t val) {
+void gs_priv_wr64_sync(uint32_t phys, uint64_t val) {
     gs_rec_priv(phys, val);
     switch (phys) {
         case 0x12000000u: g_pmode = val; break;
@@ -447,7 +451,9 @@ void gs_priv_wr64(uint32_t phys, uint64_t val) {
                 uint32_t fbw = (uint32_t)((val >> 9) & 0x3Fu);
                 uint32_t psm = (uint32_t)((val >> 15) & 0x1Fu);
                 if (fbw == 0) fbw = 10;
+                AcquireSRWLockExclusive(&g_present_lock);
                 gs_display_readout(fbp, fbw, psm);
+                ReleaseSRWLockExclusive(&g_present_lock);
                 g_present_valid = 1;
             } else if (g_gpu_cmd_back_cnt > 0) {
                 gs_gpu_publish_frame();
@@ -462,14 +468,11 @@ void gs_priv_wr64(uint32_t phys, uint64_t val) {
     }
 }
 
-uint64_t gs_priv_rd64(uint32_t phys) {
-    static uint32_t csr_cnt = 0;
-    if (phys == 0x12001000u) {
-        csr_cnt++;
-        return 0x00000008ull | ((uint64_t)(csr_cnt & 1u) << 13);
-    }
-    return 0;
-}
+/* GS-side event state: SIGNAL (bit 0) and FINISH (bit 1) as they appear in CSR, and SIGLBLID.
+ * Set here in GIF stream order, read and cleared by the EE (gs_priv_rd64 / gs_priv_wr64 in
+ * gs/gs_async.c). */
+volatile LONG   g_gs_events = 0;
+volatile LONG64 g_gs_siglblid = 0;
 
 /* Exact PS2 GS VRAM Page/Block/Column Swizzle Bit-Permutations (PCSX2 / Sony GS Manual)
  * Required because EAGL uploads PSMT4/PSMT8 textures via PSMCT32 DMA swizzling!
@@ -664,6 +667,38 @@ static void gs_hwreg_write64(uint64_t val) {
             if (++g_trx_x >= g_rrw) { g_trx_x = 0; if (++g_trx_y >= g_rrh) { g_trx_active = 0; break; } }
         }
     }
+}
+
+/* Local->host transfer (TRXDIR = 1): the EE reads VRAM back through the VIF1 FIFO (BUSDIR = 1,
+ * channel 1 DMA with DIR = 0). Fills qwc qwords; past the end of the rectangle they are zero.
+ * Runs on the EE thread after the GS has drained (gs_local_to_host in gs/gs_async.c). */
+void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc) {
+    static const struct { uint8_t psm, bits; } fmt[] = {
+        {0x00,32},{0x30,32},{0x01,24},{0x31,24},{0x02,16},{0x0A,16},{0x32,16},{0x3A,16},
+        {0x13,8},{0x1B,8},{0x14,4},{0x24,4},{0x2C,4} };
+    uint32_t bits = 0, len = qwc * 16u, pos = 0;
+    uint64_t acc = g_out_acc; /* bits left over from the previous DMA of this transfer */
+    uint32_t acc_n = g_out_n;
+    gs_barrier();
+    memset(dst, 0, len);
+    for (uint32_t i = 0; i < sizeof fmt / sizeof fmt[0]; i++) if (fmt[i].psm == g_spsm) bits = fmt[i].bits;
+    if ((!g_trx_out && !acc_n) || !bits) return;
+    while (pos < len) {
+        while (acc_n < 8u && g_trx_out) {
+            acc |= (uint64_t)gs_px_read(g_spsm, g_sbp, g_sbw, g_ssax + g_trx_x, g_ssay + g_trx_y) << acc_n;
+            acc_n += bits;
+            if (++g_trx_x >= g_rrw) { g_trx_x = 0; if (++g_trx_y >= g_rrh) g_trx_out = 0; }
+        }
+        if (!acc_n) break;
+        while (acc_n && pos < len) {
+            dst[pos++] = (uint8_t)acc;
+            acc >>= 8;
+            acc_n = acc_n > 8u ? acc_n - 8u : 0u;
+            if (acc_n < 8u && g_trx_out) break;
+        }
+    }
+    g_out_acc = acc;
+    g_out_n = acc_n;
 }
 
 /* ---- CLUT buffer ----------------------------------------------------------------------------
@@ -2753,14 +2788,34 @@ static void gs_write_reg(uint8_t reg, uint64_t val) {
                 g_trx24_len = 0;
                 gs_upload_begin();
                 g_trx_active = 1;
+                g_trx_out = 0;
                 g_vram_gen++;
             } else if ((val & 3u) == 2u) {
                 gs_local_copy();
                 g_trx_active = 0;
             } else {
                 g_trx_active = 0;
+                if ((val & 3u) == 1u) { /* local->host: read out by gs_local_to_host_sync */
+                    g_trx_x = 0; g_trx_y = 0; g_out_acc = 0; g_out_n = 0;
+                    g_trx_out = g_rrw && g_rrh;
+                }
             }
             break;
+        case 0x60: { /* SIGNAL: SIGLBLID.SIGID (masked), CSR.SIGNAL */
+            uint32_t m = (uint32_t)(val >> 32), o = (uint32_t)g_gs_siglblid;
+            InterlockedExchange64(&g_gs_siglblid, (LONG64)(((uint64_t)g_gs_siglblid & 0xFFFFFFFF00000000ull) | ((o & ~m) | ((uint32_t)val & m))));
+            InterlockedOr(&g_gs_events, 1);
+            break;
+        }
+        case 0x61: /* FINISH: all drawing issued before it is complete */
+            gs_barrier();
+            InterlockedOr(&g_gs_events, 2);
+            break;
+        case 0x62: { /* LABEL: SIGLBLID.LBLID (masked) */
+            uint32_t m = (uint32_t)(val >> 32), o = (uint32_t)((uint64_t)g_gs_siglblid >> 32);
+            InterlockedExchange64(&g_gs_siglblid, (LONG64)(((uint64_t)((o & ~m) | ((uint32_t)val & m)) << 32) | ((uint64_t)g_gs_siglblid & 0xFFFFFFFFull)));
+            break;
+        }
         case 0x54: /* HWREG */
             gs_hwreg_write64(val);
             break;
@@ -2787,14 +2842,17 @@ static uint32_t gs_gif_feed_timed(const uint8_t *data, uint32_t qwc, int stop_at
 }
 
 /* PATH2/PATH3 stream: may hold several packets back to back. */
-void gs_gif_feed(const uint8_t *data, uint32_t qwc) {
+/* gs_gif_feed / gs_gif_feed_packet / gs_priv_wr64 (gs/gs_async.c) queue to the GS thread or call
+ * these directly (MOH_GS_ASYNC=0). GS_HAS_SYNC_NAMES tells tools/gsreplay.c about the names. */
+#define GS_HAS_SYNC_NAMES 1
+void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc) {
     if (g_rec_f || !g_rec_init) gs_rec_feed('F', data, qwc);
     gs_gif_feed_timed(data, qwc, 0);
 }
 
 /* PATH1 (VU1 XGKICK): exactly one packet, ending at the first tag with EOP=1. Whatever follows
  * in VU memory is unrelated data and must not be parsed. Returns qwords consumed. */
-uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t max_qwc) {
+uint32_t gs_gif_feed_packet_sync(const uint8_t *data, uint32_t max_qwc) {
     uint32_t n = gs_gif_feed_timed(data, max_qwc, 1);
     if (g_rec_f || !g_rec_init) gs_rec_feed('K', data, n < max_qwc ? n : max_qwc);
     return n;
@@ -3006,7 +3064,9 @@ void gs_get_framebuffer(uint32_t *out_rgba, int *out_w, int *out_h) {
     if (!out_rgba) return;
 
     if (g_present_valid) {
+        AcquireSRWLockShared(&g_present_lock); /* the GS thread may be taking the next snapshot */
         memcpy(out_rgba, g_present_fb, (size_t)w * (size_t)h * 4u);
+        ReleaseSRWLockShared(&g_present_lock);
         return;
     }
     uint32_t fbp = g_dispfb2 ? (uint32_t)(g_dispfb2 & 0x1FFu) : g_ctxs[0].fbp;
