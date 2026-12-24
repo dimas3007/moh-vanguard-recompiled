@@ -353,6 +353,7 @@ static int scoped(EEContext *ctx) {
  * and letting go of fire throws. With grenade_quick one key does it all: take, pull, throw when the key
  * is let go, back to the weapon. */
 static int g_quick, g_quick_wait;
+static double g_game_time; /* seconds of player updates, for tests */
 static void grenade_key(EEContext *ctx) {
     int press, down = level(A_GRENADE, 0, &press);
     uint32_t cur = guest_u32(ctx, g_player + 0x218u), grenade = guest_u32(ctx, g_player + 0x224u);
@@ -518,6 +519,7 @@ void hle_player_input_tick(EEContext *ctx) {
     g_look_yaw = -dx * speed;
     g_look_pitch = (g_invert ? dy : -dy) * speed;
     if (g_look_idle < 1000) g_look_idle++;
+    g_game_time += guest_f32(ctx, g_player + 0x210u) / 60.0f;
 }
 
 /* Entry hooks of the yaw (0x001DBB58) and pitch (0x001DBEB0) integrators: angle += $f12 * frame
@@ -768,12 +770,12 @@ int moh_input_script(EEContext *ctx, const char *line) {
     else if (strcmp(cmd, "focuslost") == 0) moh_host_release_all();
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;
-        printf("[PLAYER] p=%08X play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u\n",
+        printf("[PLAYER] p=%08X play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u time=%.4f\n",
                p, moh_input_in_gameplay(), (double)guest_f32(ctx, p + 0x12Cu), (double)guest_f32(ctx, p + 0x110u),
                (double)guest_f32(ctx, p + 0x90u), (double)guest_f32(ctx, p + 0x94u), (double)guest_f32(ctx, p + 0x98u),
                guest_u32(ctx, p + P_STANCE), guest_u32(ctx, p + P_FLAGS), (double)guest_f32(ctx, p + 0x170u),
                (double)guest_f32(ctx, p + 0x210u) / 60.0, guest_u32(ctx, p + 0x218u), guest_u32(ctx, p + 0x21Cu),
-               guest_u32(ctx, p + 0x220u), g_updates);
+               guest_u32(ctx, p + 0x220u), g_updates, g_game_time);
     } else return 0;
     return 1;
 }

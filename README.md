@@ -60,9 +60,41 @@ python tools\build.py
 .\build\moh_vanguard.exe --headless
 ```
 
-## Controls (Mouse & Keyboard)
-- **W / A / S / D**: Move (Left Analog Stick)
-- **Mouse Motion**: Look / Aim (Right Analog Stick + raw delta accumulator)
-- **Left Click / Right Click**: Fire (`R1`) / Aim Down Sights (`L1`)
-- **Space / R / E / C**: Jump (`Cross`) / Reload (`Square`) / Use (`Triangle`) / Crouch (`Circle`)
-- **Enter / Esc**: `Start` / `Select`
+## Controls
+
+Keys are bound to the actions of the game itself, not to pad buttons (`hle/input.c`), so reload and use, which share one button on the PS2, have a key each.
+
+| Action | Key | Setting |
+|---|---|---|
+| Move | W A S D | `bind_forward`, `bind_back`, `bind_left`, `bind_right` |
+| Look | Mouse (raw, no acceleration or smoothing), arrow keys | `sensitivity`, `aim_sensitivity`, `invert_y`, `bind_look_*` |
+| Fire | Left button | `bind_fire` |
+| Aim | Right button, hold | `bind_aim`, `aim_toggle` |
+| Sprint | Shift | `bind_sprint`, `sprint_toggle` |
+| Jump, stand up | Space | `bind_jump` |
+| Crouch | C or Ctrl, press to change | `bind_crouch`, `crouch_toggle` |
+| Prone | Z | `bind_prone` |
+| Reload / use | R / E | `bind_reload`, `bind_use` |
+| Melee | F, V, mouse 4 | `bind_melee` |
+| Grenade | G or mouse 5: hold to aim the throw, let go to throw | `bind_grenade`, `grenade_quick` |
+| Change weapon | Q, wheel, 1, 2 | `bind_weapon_next`, `bind_weapon_1`, `bind_weapon_2` |
+| Scope zoom | Wheel while looking through a scope | `bind_zoom_in`, `bind_zoom_out` |
+| Lean | X with W A S D while aiming | `bind_lean`, `aim_move` |
+| Objectives, pause | Tab, Escape | `bind_objectives`, `bind_pause` |
+| Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
+| Give the pointer back | F1 or middle button; click to return | `bind_free_mouse` |
+
+Menus: arrows, W A S D or the wheel to choose, Enter, Space or left click to accept, Escape or right click to go back. The pointer does not choose menu entries. Escape in the pause menu does nothing in the original game either; choose Resume.
+
+On-screen texts name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
+
+### Settings: `moh.ini`
+
+The window build writes `moh.ini` next to the exe on its first start, with every setting and its default as a comment. Take the `#` away to change one. A key list looks like `bind_melee = f, v, mouse4`. The environment variable `MOH_<NAME>` (for example `MOH_SENSITIVITY`) wins over the file.
+
+At `sensitivity = 1` one mouse count turns 0.0012 radian (0.069 degrees) in both directions, whatever the frame rate, times the look speed option of the game and, when aiming, times the zoom.
+
+### Input tests
+
+`--script <file>` accepts `key <name> down|up|<ms>`, `wheel <n>`, `motion <dx> <dy>`, `focuslost` and `player` (prints position, view angles, stance, weapon). They use the entry points the window uses. Add `--window` to keep the window; `MOH_WINDOW_BACKGROUND=1` opens it without taking the focus or the pointer.
+
