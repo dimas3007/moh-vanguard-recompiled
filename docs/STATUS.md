@@ -86,8 +86,9 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
   `MOH_GS_THREADS=0` finds the first primitive the two rasterizers draw differently, `-noraster` times the
   serial part alone, `-prof <file>` samples the replay thread.
 - Ground scene of level 1_1 (about 27,000 triangles, 3.3 M pixels, 4 MB of texture uploads per frame),
-  i3-10105F, 4 workers, busy host, best of 7: 106 ms per frame before, about 26 after; total CPU
-  time per frame about 390 ms before, 108 after. The rest is spread over texturing, depth test and span
+  i3-10105F, 4 workers, replay, host fully loaded by other jobs, best of 7: total CPU time per frame
+  about 390 ms before, 107 after; wall time 3 to 4 times shorter in interleaved runs (best seen: 106 ms
+  before, 26 after, not in the same run). Not measured on an idle host. The rest is spread over texturing, depth test and span
   setup; the serial part (parsing, uploads, CLUTs, vertices) is about 10 ms.
 - Other settings: `MOH_GS_THREADS` (workers), `MOH_GS_SPIN` (idle spins before a worker sleeps),
   `MOH_GS_MAX_FLIPS` (frames the game may run ahead, default 1).
