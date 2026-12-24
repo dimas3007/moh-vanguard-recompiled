@@ -34,7 +34,7 @@
 #include "vu_fmac.h"
 
 #define PCM         0x7FFu
-#define CODE_BYTES  (48u << 20)
+#define CODE_BYTES  (32u << 20)
 #define CODE_MARGIN (64u << 10)   /* one block never needs more */
 #define MAX_INS     48
 #define MAX_PUSH    (2 * MAX_INS + 12)

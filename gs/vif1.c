@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <emmintrin.h>
 #include "vif1.h"
 #include "vu1.h"
 #include "gs.h"
@@ -210,8 +211,30 @@ static void vif1_do_unpack(VifRegs *r, uint32_t cmd, uint32_t num_field, uint32_
     uint32_t max_bytes = data_words * 4u;
     uint32_t byte_pos = 0;
     uint32_t cyc = 0; /* position inside the CL/WL write cycle */
+    uint32_t e = 0;
 
-    for (uint32_t e = 0; e < num; e++) {
+    /* No mask, offset or fill: expand whole vectors. An element that a 16-byte load could read past
+     * the end of the data (the last ones) goes through the general loop below. */
+    if (!m && mode == 0 && !fill && vl != 3) {
+        const __m128i zero = _mm_setzero_si128();
+        for (; e < num && byte_pos + 16u <= max_bytes; e++) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(src + byte_pos));
+            if (vl == 2) {
+                v = usn ? _mm_unpacklo_epi8(v, zero) : _mm_srai_epi16(_mm_unpacklo_epi8(v, v), 8);
+                v = usn ? _mm_unpacklo_epi16(v, zero) : _mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16);
+            } else if (vl == 1) {
+                v = usn ? _mm_unpacklo_epi16(v, zero) : _mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16);
+            }
+            if (vn == 0) v = _mm_shuffle_epi32(v, 0x00);      /* S: replicated */
+            else if (vn == 1) v = _mm_shuffle_epi32(v, 0x44); /* V2: x y x y */
+            _mm_storeu_si128((__m128i *)g_vu1.mem[addr & VIF_QW_MASK].u, v);
+            addr++;
+            byte_pos += eb;
+            if (++cyc >= wl) { addr += cl - wl; cyc = 0; }
+        }
+    }
+
+    for (; e < num; e++) {
         uint32_t q[4];
         if (vl == 3) { /* V4-5: 16-bit RGBA5551 */
             uint32_t p = vif1_read_comp(src, byte_pos, max_bytes, 1, 1);

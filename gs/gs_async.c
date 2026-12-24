@@ -32,13 +32,14 @@
  * frame's DMA before it flips); the FIFO size is a second limit.
  *
  * MOH_GS_ASYNC=0 runs everything on the game thread, MOH_VU1_ASYNC=0 only VIF1/VU1.
- * MOH_GS_ASYNC_LOG=1 prints the busy time of both threads for every flip. */
+ * MOH_GS_ASYNC_LOG=1 prints the busy and CPU time of both threads for every flip. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdatomic.h>
+#include <x86intrin.h>
 #include "gs.h"
 
 void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc);                      /* gs/gs.c */
@@ -158,7 +159,8 @@ static DWORD WINAPI fifo_thread(LPVOID param) {
     int vu = (q == &g_vuq);
     void (*consume)(const GqHdr *) = vu ? vu_consume : gs_consume;
     uint64_t rd = 0;
-    LONGLONG busy = 0, idle = 0, t0 = qpc();
+    LONGLONG busy = 0, idle = 0, t0 = qpc(), start = t0;
+    ULONG64 cyc0 = 0, tsc0 = __rdtsc();
     t_vu_thread = vu;
     ee_fpu_set_host_mode();
     for (;;) {
@@ -184,8 +186,12 @@ static DWORD WINAPI fifo_thread(LPVOID param) {
                     t0 = qpc();
                     busy += t0 - t1;
                     t1 = t0;
-                    printf("[GSQ] %s flip: busy %.1f ms idle %.1f ms t=%.1f\n", vu ? "VU" : "GS", (double)busy * 1000.0 / (double)g_qpf,
-                           (double)idle * 1000.0 / (double)g_qpf, (double)t0 * 1000.0 / (double)g_qpf);
+                    ULONG64 cyc = 0; /* time on a CPU: not inflated by other processes */
+                    QueryThreadCycleTime(GetCurrentThread(), &cyc);
+                    double per_ms = (double)(__rdtsc() - tsc0) * (double)g_qpf / ((double)(t0 - start + 1) * 1000.0);
+                    printf("[GSQ] %s flip: busy %.1f ms idle %.1f ms cpu %.1f ms t=%.1f\n", vu ? "VU" : "GS", (double)busy * 1000.0 / (double)g_qpf,
+                           (double)idle * 1000.0 / (double)g_qpf, (double)(cyc - cyc0) / per_ms, (double)t0 * 1000.0 / (double)g_qpf);
+                    cyc0 = cyc;
                     busy = idle = 0;
                 }
             }
