@@ -111,18 +111,22 @@ static inline void ee_sq(EEContext *ctx, int rt, uint32_t addr) {
     ee_sq_mmio(ctx, rt, addr);
 }
 
-/* LQC2/SQC2 (VU0 vf registers): unmapped addresses are ignored. */
+/* LQC2/SQC2 (VU0 vf registers). vf0 always stores (0,0,0,1). */
+void ee_lqc2_mmio(EEContext *ctx, int rt, uint32_t addr);
+void ee_sqc2_mmio(EEContext *ctx, int rt, uint32_t addr);
 static inline void ee_lqc2(EEContext *ctx, int rt, uint32_t addr) {
     if (rt == 0) return;
     addr &= ~15u;
     if (EE_LIKELY(EE_IS_RAM(addr))) memcpy(&ctx->vf[rt], EE_RAM_PTR(addr), 16);
     else if (EE_IS_SPR(addr)) memcpy(&ctx->vf[rt], EE_SPR_PTR(addr), 16);
+    else ee_lqc2_mmio(ctx, rt, addr);
 }
 
 static inline void ee_sqc2(EEContext *ctx, int rt, uint32_t addr) {
     addr &= ~15u;
-    if (EE_LIKELY(EE_IS_RAM(addr))) memcpy(EE_RAM_PTR(addr), &ctx->vf[rt], 16);
-    else if (EE_IS_SPR(addr)) memcpy(EE_SPR_PTR(addr), &ctx->vf[rt], 16);
+    if (EE_LIKELY(EE_IS_RAM(addr))) _mm_storeu_ps((float *)EE_RAM_PTR(addr), vu0_ld(ctx, (uint32_t)rt));
+    else if (EE_IS_SPR(addr)) _mm_storeu_ps((float *)EE_SPR_PTR(addr), vu0_ld(ctx, (uint32_t)rt));
+    else ee_sqc2_mmio(ctx, rt, addr);
 }
 void ee_lwl(EEContext *ctx, int rt, uint32_t addr);
 void ee_lwr(EEContext *ctx, int rt, uint32_t addr);

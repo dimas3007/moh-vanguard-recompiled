@@ -478,22 +478,15 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ret = -1;
                 if (sp) {
                     const char *fname = (const char *)(sp + 20);
-                    /* Movies (.mpc) are skipped by default: the open fails and the game moves on.
-                     * MOH_FMV=1 plays them through the IPU emulation (hle/ipu.c), except
-                     * titleVid.mpc: with the title menu background clip playing, the 48 kHz
-                     * mixer thread calls through a null voice table (0x366EC0, probably the clip's
-                     * audio stream, while audio is stubbed). MOH_FMV=2 plays all movies.
-                     * MOH_FMV=<text> (not a number) plays only the movies whose name contains it,
-                     * e.g. MOH_FMV=husIntro. */
+                    /* Movies (.mpc) play through the IPU emulation (hle/ipu.c). MOH_FMV=0 skips
+                     * them (the open fails and the game moves on); MOH_FMV=<text> (not a number)
+                     * plays only the movies whose name contains it, e.g. MOH_FMV=husIntro. */
                     const char *fmv_env = getenv("MOH_FMV");
                     char *fmv_end = NULL;
-                    long fmv_num = (fmv_env && *fmv_env) ? strtol(fmv_env, &fmv_end, 10) : 0;
+                    long fmv_num = (fmv_env && *fmv_env) ? strtol(fmv_env, &fmv_end, 10) : 1;
                     int fmv_named = fmv_env && *fmv_env && *fmv_end != '\0';
-                    int fmv_mode = fmv_named ? 2 : (int)fmv_num;
                     int is_mpc = strstr(fname, ".mpc") || strstr(fname, ".MPC");
-                    int is_title = strstr(fname, "titleVid") || strstr(fname, "TITLEVID");
-                    if (is_mpc && (fmv_mode <= 0 || (fmv_mode == 1 && is_title) ||
-                                   (fmv_named && !strstr(fname, fmv_env)))) {
+                    if (is_mpc && (fmv_named ? !strstr(fname, fmv_env) : fmv_num <= 0)) {
                         ret = -1;
                         printf("      [FILEIO] skip FMV '%s' -> fd=-1\n", fname);
                     } else {
@@ -519,6 +512,15 @@ void hle_sceSifCallRpc(EEContext *ctx) {
             } else {
                 (void)w6;
                 ret = 0;
+            }
+            {   /* MOH_FILEIO_LOG=1: one line per FILEIO call (time since boot, fd, args, result);
+                 * tools/assets.py log maps them to files, archive members and short reads. */
+                static int fio_log = -1;
+                static ULONGLONG fio_t0;
+                if (fio_log < 0) { fio_log = getenv("MOH_FILEIO_LOG") ? 1 : 0; fio_t0 = GetTickCount64(); }
+                if (fio_log && rpc_num <= 4u)
+                    printf("[FIO] t=%.2f fn=%u fd=%d a=0x%X b=0x%X mode=%u -> %d\n",
+                           (double)(GetTickCount64() - fio_t0) / 1000.0, rpc_num, (int)w3, w4, w5, mode, ret);
             }
             if (write_ret) {
                 if (recv_ptr) ee_wr32(ctx, recv_ptr, (uint32_t)ret);

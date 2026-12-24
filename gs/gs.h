@@ -32,6 +32,7 @@ typedef struct {
 
 void gs_init(void);
 void gs_reset(void);
+void gs_shutdown(void); /* drain the rasterizer queue and join its threads (GS thread only) */
 void gs_set_gpu_mode(int enabled);
 
 /* Privileged GS register writes (0x12000000..0x12001080) */
@@ -62,6 +63,7 @@ const uint32_t *gs_gpu_get_tex_pixels(uint32_t snap_id, uint32_t *out_w, uint32_
 
 /* Stats & headless verification dump */
 uint64_t gs_get_kick_count(void);
+void     gs_set_raster(int on);
 uint64_t gs_get_draw_count(void);
 int      gs_dump_ppm(const char *path);
 int      gs_dump_fbp_ppm(const char *path, uint32_t fbp, uint32_t fbw);
