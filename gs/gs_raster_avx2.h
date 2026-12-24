@@ -499,3 +499,101 @@ static int gs_have_avx2(void) { /* MOH_GS_SIMD=0: scalar loops only */
     }
     return s;
 }
+
+/* ---- Uploads -----------------------------------------------------------------------------------
+ * A column is 64 consecutive bytes of VRAM holding a small rectangle: 8x2 PSMCT32, 16x2 PSMCT16,
+ * 16x4 PSMT8 or 32x4 PSMT4 pixels. Its bytes are a fixed permutation of the transferred pixels; the
+ * shuffle masks are derived from the reference address functions. */
+typedef struct {
+    uint8_t shuf[2][8][64]; /* [bit 2 of y][16-byte source][output byte]: pshufb index or 0x80 */
+    int cw, ch;             /* column size in pixels */
+    int rb;                 /* bytes per column row */
+} GsColShuf;
+
+static void gs8_col_init(GsColShuf *t, int l) {
+    memset(t->shuf, 0x80, sizeof t->shuf);
+    int bits = (l == LAY_4) ? 4 : (l == LAY_8) ? 8 : (l == LAY_32 || l == LAY_32Z) ? 32 : 16;
+    t->rb = bits >= 16 ? 32 : 16;
+    t->cw = t->rb * 8 / bits;
+    t->ch = 64 / t->rb;
+    for (int par = 0; par < 2; par++)
+        for (int y = 0; y < t->ch; y++)
+            for (int x = 0; x < t->cw; x++) {
+                uint32_t a = gs_lay_ref(l, (uint32_t)x, (uint32_t)(y + par * 4));
+                if (bits == 4) { /* sources: low and high nibbles of each row */
+                    t->shuf[par][y * 2 + (x & 1)][(a >> 1) & 63u] = (uint8_t)(x >> 1);
+                    continue;
+                }
+                for (int b = 0; b < bits / 8; b++) {
+                    int src = y * t->rb + x * (bits / 8) + b;
+                    t->shuf[par][src >> 4][(a & 63u) + (uint32_t)b] = (uint8_t)(src & 15);
+                }
+            }
+}
+
+/* Transfer as many whole column rows as possible; returns the qwords used (0: use gs_hwreg_write64). */
+GS_AVX static uint32_t gs8_upload(const uint8_t *data, uint32_t qwc) {
+    static GsColShuf s_cs[LAY_N];
+    static uint8_t s_init[LAY_N];
+    int l;
+    switch (g_dpsm) {
+        case 0x00: l = LAY_32; break;   case 0x30: l = LAY_32Z; break;
+        case 0x02: l = LAY_16; break;   case 0x32: l = LAY_16Z; break;
+        case 0x0A: l = LAY_16S; break;  case 0x3A: l = LAY_16SZ; break;
+        case 0x13: l = LAY_8; break;    case 0x14: l = LAY_4; break;
+        default: return 0;
+    }
+    gs_lay_init();
+    GsColShuf *t = &s_cs[l];
+    if (!s_init[l]) { gs8_col_init(t, l); s_init[l] = 1; }
+    const uint32_t cw = (uint32_t)t->cw, ch = (uint32_t)t->ch, w = g_rrw;
+    if (g_trx_x || w % cw || g_dsax % cw || (g_dsay + g_trx_y) % ch) return 0;
+    const uint32_t stride = w / cw * (uint32_t)t->rb;
+    uint32_t avail = qwc * 16u / stride, left = g_rrh - g_trx_y;
+    uint32_t rows = (avail < left ? avail : left) / ch * ch;
+    if (!rows) return 0;
+    const GsLayout *L = &g_lay[l];
+    const uint32_t bwe0 = L->half_bw ? (g_dbw + 1u) >> 1 : g_dbw, bwe = bwe0 ? bwe0 : 1u;
+    const uint32_t base = g_dbp * (l == LAY_4 ? 512u : 256u);
+    const __m256i nib = _mm256_set1_epi8(15);
+    for (uint32_t r = 0; r < rows; r += ch) {
+        const uint8_t *src = data + (size_t)r * stride;
+        uint32_t y = g_dsay + g_trx_y + r;
+        const uint8_t (*sh)[64] = t->shuf[(y >> 2) & 1u & L->sel];
+        for (uint32_t x = 0; x < w; x += cw, src += t->rb) {
+            uint32_t a = gs_lay_addr(L, base, bwe, g_dsax + x, y);
+            if (l == LAY_4) a >>= 1;
+            uint8_t *dst = g_vram + (a & ~63u);
+            __m256i o0 = _mm256_setzero_si256(), o1 = o0;
+            if (l == LAY_4) {
+                __m256i h0 = o0, h1 = o0;
+                for (int i = 0; i < 4; i++) {
+                    __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(src + (size_t)i * stride)));
+                    __m256i e = _mm256_and_si256(v, nib), o = _mm256_and_si256(_mm256_srli_epi16(v, 4), nib);
+                    const uint8_t *me = sh[i * 2], *mo = sh[i * 2 + 1];
+                    __m256i p0 = _mm256_or_si256(_mm256_shuffle_epi8(e, _mm256_loadu_si256((const __m256i *)me)),
+                                                 _mm256_shuffle_epi8(o, _mm256_loadu_si256((const __m256i *)mo)));
+                    __m256i p1 = _mm256_or_si256(_mm256_shuffle_epi8(e, _mm256_loadu_si256((const __m256i *)(me + 32))),
+                                                 _mm256_shuffle_epi8(o, _mm256_loadu_si256((const __m256i *)(mo + 32))));
+                    if (i < 2) { o0 = _mm256_or_si256(o0, p0); o1 = _mm256_or_si256(o1, p1); } /* rows 0, 1: low nibbles */
+                    else       { h0 = _mm256_or_si256(h0, p0); h1 = _mm256_or_si256(h1, p1); }
+                }
+                o0 = _mm256_or_si256(o0, _mm256_slli_epi16(h0, 4));
+                o1 = _mm256_or_si256(o1, _mm256_slli_epi16(h1, 4));
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    const uint8_t *q = t->rb == 32 ? src + (size_t)(i >> 1) * stride + (i & 1) * 16 : src + (size_t)i * stride;
+                    __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)q));
+                    o0 = _mm256_or_si256(o0, _mm256_shuffle_epi8(v, _mm256_loadu_si256((const __m256i *)sh[i])));
+                    o1 = _mm256_or_si256(o1, _mm256_shuffle_epi8(v, _mm256_loadu_si256((const __m256i *)(sh[i] + 32))));
+                }
+            }
+            _mm256_store_si256((__m256i *)dst, o0);
+            _mm256_store_si256((__m256i *)(dst + 32), o1);
+        }
+    }
+    g_hwreg_bytes += (uint64_t)rows * stride;
+    g_trx_y += rows;
+    if (g_trx_y >= g_rrh) g_trx_active = 0;
+    return rows * stride / 16u;
+}

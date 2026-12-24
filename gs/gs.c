@@ -86,6 +86,10 @@ static uint32_t g_out_n = 0;
 static uint8_t  g_trx24_buf[3];
 static int      g_trx24_len = 0;
 
+/* The derived draw state (g_d, see gs_setup_draw) still describes the current registers: cleared by
+ * every register write that is not per-vertex data, so the primitives of a strip share one setup. */
+static int      g_d_valid = 0;
+
 /* Current primitive & vertex queue */
 static uint32_t g_prim = 0;
 static uint32_t g_prmode = 0;
@@ -369,6 +373,7 @@ static int gs_state_io(FILE *f, int load) {
         if ((load ? fread(st[i].p, 1, st[i].n, f) : fwrite(st[i].p, 1, st[i].n, f)) != st[i].n) return 0;
     if (load) {
         g_cx = &g_ctxs[ctx & 1u];
+        g_d_valid = 0;
         g_clut_gen++;
         g_vq_len = 0;
         g_trx_active = 0;
@@ -409,6 +414,7 @@ void gs_init(void) {
     gs_ctx_defaults(&g_ctxs[0]);
     gs_ctx_defaults(&g_ctxs[1]);
     g_cx = &g_ctxs[0];
+    g_d_valid = 0;
     g_clut_cbp0 = g_clut_cbp1 = 0xFFFFFFFFu;
     g_gif_kicks = 0;
     g_draw_prims = 0;
@@ -1004,6 +1010,8 @@ typedef struct {
     int      simd;                      /* state handled by gs/gs_raster_avx2.h */
 } GsDraw;
 static GsDraw g_d;
+static uint32_t g_d_ep;               /* effective PRIM g_d was made for */
+static uint32_t g_d_ver = 0;          /* counts rebuilds of g_d */
 
 /* Per-thread counters (bilinear stats), merged at the displayed-frame flush. */
 #define GS_MAX_WORKERS 16
@@ -1096,9 +1104,13 @@ static const uint32_t *gs_palette(int is8) {
 
 static int gs_have_avx2(void);
 static void gs_setup_draw(uint32_t ep) {
+    static int s_debug = -1; /* per-draw debug output wanted: never skip */
+    if (g_d_valid && ep == g_d_ep && g_d.csr == (_mm_getcsr() & 0xFFC0u) && g_stats_on <= 0 && !s_debug) return;
     gs_lay_init();
+    if (s_debug < 0) s_debug = gs_watch_page() != 0xFFFFFFFFu || getenv("MOH_GS_TEXDUMP") != NULL;
     const GsCtx *c = g_cx;
     GsDraw *d = &g_d;
+    g_d_valid = 1; g_d_ep = ep; g_d_ver++;
     memset(d, 0, sizeof *d); /* GsDraw snapshots are compared with memcmp */
     g_stat_setup++;
     gs_watch_draw(c, ep);
@@ -1990,7 +2002,12 @@ typedef struct {
 #define GS_ARENA_CAP (2u << 20)
 #endif
 static GsCmd   *g_q;
-static uint32_t g_qn;                  /* commands in the current batch (all published) */
+static uint16_t *g_q_mask;             /* bit k: the command has rows of worker k */
+static uint32_t g_qn;                  /* commands in the current batch ... */
+static uint32_t g_qn_pub;              /* ... and how many of them the workers have been told about */
+#define GS_PUBLISH_CMDS 32u            /* publish in groups: waking and signalling per primitive is slow */
+static uint32_t g_q_last_ver;          /* g_d_ver of g_q_last_d */
+static int      g_q_last_full;         /* its whole texture is marked in g_pg_rd */
 static uint8_t *g_arena;
 static uint32_t g_arena_used;
 static const GsDraw *g_q_last_d;       /* newest snapshot in the arena ... */
@@ -2072,6 +2089,7 @@ static DWORD WINAPI gs_worker_main(LPVOID param) {
         if (ce != e) { e = ce; i = 0; }
         if (i < n) {
             for (; i < n; i++) {
+                if (!(g_q_mask[i] >> k & 1u)) continue;
                 const GsCmd *c = &g_q[i];
                 if (c->d->csr != csr) { csr = c->d->csr; _mm_setcsr(csr); }
                 gs_raster_cmd(c, k, g_nworkers, &g_wstat[k]);
@@ -2114,7 +2132,8 @@ static void gs_threads_init(void) {
     if (n <= 1) { g_nworkers = 0; return; }
     g_q = (GsCmd *)malloc(sizeof(GsCmd) * GS_QCAP);
     g_arena = (uint8_t *)malloc(GS_ARENA_CAP);
-    if (!g_q || !g_arena) { g_nworkers = 0; return; }
+    g_q_mask = (uint16_t *)malloc(sizeof(uint16_t) * GS_QCAP);
+    if (!g_q || !g_arena || !g_q_mask) { g_nworkers = 0; return; }
 #ifdef GS_TEST_HOOKS
     if (g_q_sim) { g_nworkers = n; return; }
 #endif
@@ -2145,9 +2164,17 @@ void gs_shutdown(void) {
         }
         InterlockedExchange(&g_q_quit, 0);
     }
-    free(g_q); free(g_arena);
+    free(g_q); free(g_arena); free(g_q_mask);
+    g_q_mask = NULL;
     g_q = NULL; g_arena = NULL;
     g_nworkers = -1;
+}
+
+static void gs_publish(void) {
+    if (g_qn_pub == g_qn) return;
+    g_qn_pub = g_qn;
+    InterlockedExchange(&g_q_pub, (LONG)g_qn);
+    gs_wake_workers();
 }
 
 /* Wait until the workers have drawn every queued primitive, then start a new batch. */
@@ -2159,6 +2186,7 @@ static void gs_barrier(void) {
         for (int i = 0; i < g_nworkers; i++) {
             int k = (g_q_sim == 2) ? g_nworkers - 1 - i : i;
             for (uint32_t j = 0; j < g_qn; j++) {
+                if (!(g_q_mask[j] >> k & 1u)) continue;
                 _mm_setcsr(g_q[j].d->csr);
                 gs_raster_cmd(&g_q[j], k, g_nworkers, &g_wstat[k]);
             }
@@ -2167,6 +2195,7 @@ static void gs_barrier(void) {
         goto drained;
     }
 #endif
+    gs_publish();
     LONG64 want = ((LONG64)g_q_epoch << 32) | (LONG64)g_qn;
     InterlockedExchange(&g_q_prod_wait, 1);
     for (int spin = 0;; spin++) {
@@ -2186,7 +2215,7 @@ drained:
 #endif
     InterlockedExchange(&g_q_pub, 0);
     InterlockedIncrement(&g_q_epoch);
-    g_qn = 0;
+    g_qn = g_qn_pub = 0;
     g_arena_used = 0;
     g_q_last_d = NULL;
     g_pal_fresh = 1;
@@ -2317,6 +2346,15 @@ static void gs_txc_draw(const GsDraw *d, int32_t u0, int32_t v0, int32_t u1, int
 static volatile int g_gs_raster = 1;
 void gs_set_raster(int on) { g_gs_raster = on; }
 
+static void gs_enqueue(const GsCmd *cmd, int32_t bx0, int32_t by0, int32_t bx1, int32_t by1) {
+    uint32_t b0 = (uint32_t)by0 >> 3, nb = ((uint32_t)by1 >> 3) - b0 + 1u, n = (uint32_t)g_nworkers, m = 0;
+    if (nb >= n) m = 0xFFFFu;
+    else for (uint32_t i = 0; i < nb; i++) m |= 1u << ((b0 + i) % n); /* gs_band_row */
+    g_q_mask[g_qn] = (uint16_t)m;
+    g_q[g_qn++] = *cmd;
+    if (g_qn - g_qn_pub >= GS_PUBLISH_CMDS || (int64_t)(bx1 - bx0) * (by1 - by0) > 2048) gs_publish();
+}
+
 static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, uint32_t flat,
                       int32_t bx0, int32_t by0, int32_t bx1, int32_t by1) {
     if (!g_gs_raster) return;
@@ -2324,7 +2362,7 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     GsCmd cmd;
     cmd.kind = (uint32_t)kind; cmd.flat = flat;
     cmd.v[0] = *a; if (b) cmd.v[1] = *b; if (c) cmd.v[2] = *c;
-    if (g_nworkers <= 0 && !gs_txc_enabled()) {
+    if (g_nworkers <= 0 && !g_d.simd && !gs_txc_enabled()) {
         cmd.d = &g_d;
 #ifdef GS_TEST_HOOKS
         if (g_q_cmp && g_d.simd) { gs_raster_cmp(&cmd, &g_wstat[GS_MAX_WORKERS]); return; }
@@ -2336,12 +2374,33 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     static uint16_t fp[GS_PG_MAX], zp[GS_PG_MAX], tp[GS_PG_MAX];
     static uint32_t fsig[GS_PG_MAX], zsig[GS_PG_MAX];
     int nf = 0, nz = 0, nt = 0, serial = 0;
+    /* Same state as the previous queued primitive (strips): its texture pages are marked already and
+     * no queued primitive writes them, so only the frame and Z pages need checking. */
+    int same = g_nworkers > 0 && g_q_last_d && g_q_last_full && g_q_last_ver == g_d_ver && !g_pal_fresh &&
+               !g_trx_active && g_qn < GS_QCAP && !gs_txc_enabled();
     if ((!d->fb_off || d->date) && d->fbw != 0) {
         int32_t fx1 = bx1 < (int32_t)d->fb_wpx - 1 ? bx1 : (int32_t)d->fb_wpx - 1;
         if (fx1 >= bx0) nf = gs_pages_rect(d->fb_bp, d->flay, d->fbwe, bx0, by0, fx1, by1, fp, fsig);
     }
     if (d->zte && (d->ztst >= 2u || d->zwrite))
         nz = gs_pages_rect(d->z_bp, d->zlay, d->fbwe, bx0, by0, bx1, by1, zp, zsig);
+    if (same && nf >= 0 && nz >= 0 && nf * nz <= 64) {
+        int ok = 1;
+        for (int i = 0; i < nf; i++) if ((g_pg_wsig[fp[i]] && g_pg_wsig[fp[i]] != fsig[i]) || g_pg_rd[fp[i]]) ok = 0;
+        for (int i = 0; i < nz; i++) if ((g_pg_wsig[zp[i]] && g_pg_wsig[zp[i]] != zsig[i]) || g_pg_rd[zp[i]]) ok = 0;
+        for (int i = 0; i < nf && ok; i++) {
+            for (int j = 0; j < nz; j++) if (fp[i] == zp[j] && fsig[i] != zsig[j]) ok = 0;
+            for (int j = 0; j < i; j++)  if (fp[i] == fp[j] && fsig[i] != fsig[j]) ok = 0;
+        }
+        for (int i = 1; i < nz && ok; i++) for (int j = 0; j < i; j++) if (zp[i] == zp[j] && zsig[i] != zsig[j]) ok = 0;
+        if (ok) {
+            for (int i = 0; i < nf; i++) g_pg_wsig[fp[i]] = fsig[i];
+            for (int i = 0; i < nz; i++) g_pg_wsig[zp[i]] = zsig[i];
+            cmd.d = g_q_last_d;
+            gs_enqueue(&cmd, bx0, by0, bx1, by1);
+            return;
+        }
+    }
     if (d->textured && d->tlay_id >= 0) {
         int32_t u0 = 0, u1 = gs_tex_full_hi(d->wms, d->tw, d->minu, d->maxu);
         int32_t v0 = 0, v1 = gs_tex_full_hi(d->wmt, d->th, d->minv, d->maxv);
@@ -2356,7 +2415,6 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
         nt = gs_pages_rect(d->tbp, d->tlay_id, d->tbwe, u0, v0, u1, v1, tp, NULL);
         if (gs_txc_enabled()) gs_txc_draw(d, u0, v0, u1, v1, fp, nf > 0 ? nf : 0);
     } else if (gs_txc_enabled()) gs_txc_draw(d, 0, 0, 0, 0, fp, nf > 0 ? nf : 0);
-    if (g_nworkers <= 0) serial = 1;
     if (nf < 0 || nz < 0 || nt < 0) serial = 1;
     int need = 0;
     if (!serial) {
@@ -2379,9 +2437,13 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
             for (int i = 0; i < nt && !serial; i++) if (g_upl_all || g_pg_upl[tp[i]]) serial = 1;
         }
     }
-    if (serial) {
+    if (serial || g_nworkers <= 0) {
         gs_barrier();
-        g_q_stat_serial++;
+        if (serial) {
+            g_q_stat_serial++;
+            g_d.simd = 0; /* it may read its own output: keep the pixel order */
+            g_d_valid = 0;
+        }
         cmd.d = &g_d;
 #ifdef GS_TEST_HOOKS
         if (g_q_cmp && g_d.simd) { gs_raster_cmp(&cmd, &g_wstat[GS_MAX_WORKERS]); return; }
@@ -2407,12 +2469,13 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
             nd->pal = pal;
         }
         g_q_last_d = nd;
+        g_q_last_full = 0;
         g_pal_fresh = 0;
     }
+    g_q_last_ver = g_d_ver;
+    if (kind != CMD_SPRITE) g_q_last_full = 1;
     cmd.d = g_q_last_d;
-    g_q[g_qn++] = cmd;
-    InterlockedExchange(&g_q_pub, (LONG)g_qn);
-    gs_wake_workers();
+    gs_enqueue(&cmd, bx0, by0, bx1, by1);
 }
 
 /* HWREG upload starting (TRXDIR=0): drain the queue if a queued primitive touches the destination. */
@@ -2727,6 +2790,7 @@ static void gs_local_copy(void) {
 }
 
 static void gs_write_reg(uint8_t reg, uint64_t val) {
+    if (reg >= 0x06 && reg != 0x0A && reg != 0x0C && reg != 0x0D && reg < 0x50) g_d_valid = 0;
     switch (reg) {
         case 0x00: /* PRIM */
             g_prim = (uint32_t)(val & 0x7FFu);
@@ -3071,11 +3135,17 @@ static uint32_t gs_gif_feed_inner(const uint8_t *data, uint32_t qwc, int stop_at
             }
             pos += q_needed;
         } else { /* IMAGE (flg == 2 or 3) */
-            for (uint32_t l = 0; l < nloop && pos < qwc; l++) {
+            uint32_t n = nloop < qwc - pos ? nloop : qwc - pos;
+            if (!g_trx_active || g_rrw == 0 || g_rrh == 0) { pos += n; n = 0; } /* ignored data */
+            for (uint32_t l = 0; l < n; ) {
+                if (g_trx_active && gs_have_avx2()) {
+                    uint32_t used = gs8_upload(data + pos * 16u, n - l);
+                    if (used) { pos += used; l += used; continue; }
+                }
                 uint64_t qlo, qhi;
                 memcpy(&qlo, data + pos * 16u, 8);
                 memcpy(&qhi, data + pos * 16u + 8, 8);
-                pos++;
+                pos++; l++;
                 gs_hwreg_write64(qlo);
                 gs_hwreg_write64(qhi);
             }

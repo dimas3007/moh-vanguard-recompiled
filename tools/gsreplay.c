@@ -16,6 +16,7 @@
  *     -restart N  join and restart the rasterizer threads every N flips
  *     -cmp    (with MOH_GS_THREADS=0) draw every primitive with the AVX2 and the scalar rasterizer and
  *             report the first one that differs; very slow, use -stop
+ *     -noraster  drop the draws: times parsing, uploads and vertex setup only
  *     -dump   write <dir>/f<flip>.ppm for the listed flips (presented frame)
  *     -vram   write <dir>/v<flip>.bin (raw 4 MB VRAM) for the listed flips
  * PATH2/PATH3 records run with the EE thread's MXCSR (round toward zero), PATH1 records with VU1's
@@ -99,6 +100,7 @@ int main(int argc, char **argv) {
 #ifdef GS_AVX
         else if (!strcmp(argv[i], "-cmp")) g_q_cmp = 1;
 #endif
+        else if (!strcmp(argv[i], "-noraster")) gs_set_raster(0);
         else if (!strcmp(argv[i], "-restart") && i + 1 < argc) restart = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-dump") && i + 2 < argc) { dump_dir = argv[i + 1]; dump_list = argv[i + 2]; i += 2; }
         else if (!strcmp(argv[i], "-vram") && i + 2 < argc) { vram_dir = argv[i + 1]; vram_list = argv[i + 2]; i += 2; }
