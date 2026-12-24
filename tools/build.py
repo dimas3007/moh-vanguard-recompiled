@@ -44,6 +44,7 @@ def main():
         os.path.join(ROOT, "runtime", "ee_mem.c"),
         os.path.join(ROOT, "runtime", "ee_ops.c"),
         os.path.join(ROOT, "runtime", "ee_mmi.c"),
+        os.path.join(ROOT, "runtime", "moh_config.c"),
         os.path.join(ROOT, "hle", "kernel.c"),
         os.path.join(ROOT, "hle", "iso9660.c"),
         os.path.join(ROOT, "hle", "sif.c"),
