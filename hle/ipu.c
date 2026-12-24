@@ -26,6 +26,7 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <emmintrin.h>
 #include "ee_mem.h"
 #include "ipu.h"
 #include "ipu_vlc.h"
@@ -312,7 +313,10 @@ static void read_bytes(uint8_t *dst, unsigned n) {
         unsigned c = n < 16u ? n : 16u;
         need_bits(c * 8u);
         if (s_abort) { memset(dst, 0, n); return; }
-        if ((s_bp & 7u) == 0) {
+        if (s_bp == 0 && c == 16u) {
+            memcpy(dst, s_in[s_in_head], 16);
+            dumpbits(128);
+        } else if ((s_bp & 7u) == 0) {
             unsigned off = s_bp >> 3;
             for (unsigned k = 0; k < c; k++) dst[k] = in_byte(off + k);
             dumpbits(c * 8u);
@@ -325,6 +329,13 @@ static void read_bytes(uint8_t *dst, unsigned n) {
 }
 
 static void out_qword(const void *q) {
+    if (s_out_cnt == 0 && (s_d3.chcr & 0x100u) && s_d3.qwc && !s_abort) { /* ch3 is waiting: no FIFO */
+        uint8_t *p = gptr(s_d3.madr);
+        if (p) memcpy(p, q, 16);
+        s_d3.madr += 16u;
+        if (--s_d3.qwc == 0) d3_finish();
+        return;
+    }
     for (;;) {
         d3_drain();
         if (s_out_cnt < OUTQ_CAP || s_abort) break;
@@ -674,6 +685,43 @@ static void cmd_bdec(uint32_t c) {
 /* RGB from one RAW8 macroblock (Y 16x16, Cb 8x8, Cr 8x8); BT.601 studio range as the IPU. */
 static void csc_mb(const uint8_t *in, uint8_t rgba[16][16][4]) {
     const uint8_t *Y = in, *Cb = in + 256, *Cr = in + 320;
+    if (!s_th0 && !s_th1) { /* no alpha thresholds: the loop below in SSE2, same integers */
+        const __m128i zero = _mm_setzero_si128(), rnd = _mm_set1_epi32(0x40), alpha = _mm_set1_epi8((char)0x80);
+        const __m128i kr = _mm_set1_epi32(0x95 | (0xCC << 16)), kb = _mm_set1_epi32(0x95 | (0x102 << 16));
+        const __m128i ky = _mm_set1_epi32(0x95), kg = _mm_set1_epi32((-0x68 & 0xFFFF) | (int)((uint32_t)-0x32 << 16));
+        for (int y = 0; y < 16; y++) {
+            __m128i lum = _mm_subs_epu8(_mm_loadu_si128((const __m128i *)(Y + y * 16)), _mm_set1_epi8(16));
+            __m128i cb8 = _mm_loadl_epi64((const __m128i *)(Cb + (y >> 1) * 8));
+            __m128i cr8 = _mm_loadl_epi64((const __m128i *)(Cr + (y >> 1) * 8));
+            cb8 = _mm_unpacklo_epi8(cb8, cb8);
+            cr8 = _mm_unpacklo_epi8(cr8, cr8);
+            __m128i r[2], g[2], b[2];
+            for (int h = 0; h < 2; h++) {
+                __m128i l = h ? _mm_unpackhi_epi8(lum, zero) : _mm_unpacklo_epi8(lum, zero);
+                __m128i u = h ? _mm_unpackhi_epi8(cb8, zero) : _mm_unpacklo_epi8(cb8, zero);
+                __m128i v = h ? _mm_unpackhi_epi8(cr8, zero) : _mm_unpacklo_epi8(cr8, zero);
+                u = _mm_sub_epi16(u, _mm_set1_epi16(128));
+                v = _mm_sub_epi16(v, _mm_set1_epi16(128));
+#define CSC_MADD(a, b_, k) _mm_madd_epi16(_mm_unpack##a##_epi16 b_, k)
+#define CSC_PACK(lo, hi) _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, rnd), 7), _mm_srai_epi32(_mm_add_epi32(hi, rnd), 7))
+                r[h] = CSC_PACK(CSC_MADD(lo, (l, v), kr), CSC_MADD(hi, (l, v), kr));
+                b[h] = CSC_PACK(CSC_MADD(lo, (l, u), kb), CSC_MADD(hi, (l, u), kb));
+                g[h] = CSC_PACK(_mm_add_epi32(CSC_MADD(lo, (l, zero), ky), CSC_MADD(lo, (v, u), kg)),
+                                _mm_add_epi32(CSC_MADD(hi, (l, zero), ky), CSC_MADD(hi, (v, u), kg)));
+#undef CSC_MADD
+#undef CSC_PACK
+            }
+            __m128i R = _mm_packus_epi16(r[0], r[1]), G = _mm_packus_epi16(g[0], g[1]), B = _mm_packus_epi16(b[0], b[1]);
+            __m128i rg0 = _mm_unpacklo_epi8(R, G), rg1 = _mm_unpackhi_epi8(R, G);
+            __m128i ba0 = _mm_unpacklo_epi8(B, alpha), ba1 = _mm_unpackhi_epi8(B, alpha);
+            __m128i *o = (__m128i *)rgba[y];
+            _mm_storeu_si128(o + 0, _mm_unpacklo_epi16(rg0, ba0));
+            _mm_storeu_si128(o + 1, _mm_unpackhi_epi16(rg0, ba0));
+            _mm_storeu_si128(o + 2, _mm_unpacklo_epi16(rg1, ba1));
+            _mm_storeu_si128(o + 3, _mm_unpackhi_epi16(rg1, ba1));
+        }
+        return;
+    }
     for (int y = 0; y < 16; y++) {
         for (int x = 0; x < 16; x++) {
             int y16 = Y[y * 16 + x] - 16;
