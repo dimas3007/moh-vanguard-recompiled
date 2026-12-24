@@ -790,16 +790,38 @@ static void gs_clut_load(uint32_t psm, uint32_t cbp, uint32_t cpsm, uint32_t csm
     g_stat_clut++;
     int ct16 = (cpsm == 2u || cpsm == 10u);
     uint32_t bw = csm ? (g_clut_cbw ? g_clut_cbw : 1u) : 1u;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t x, y;
-        if (csm) {
-            x = g_clut_cou * 16u + i; y = g_clut_cov;
-        } else if (is8) {
+    /* CSM1: byte offsets of the entries from CBP, [CT32, CT16, CT16S][8-bit index] */
+    static uint16_t s_off[3][2][256];
+    static int s_off_ready = 0;
+    if (!s_off_ready) {
+        for (uint32_t i = 0; i < 256u; i++) {
             uint32_t ci = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
-            x = ci & 15u; y = ci >> 4;
-        } else {
-            x = i & 7u; y = i >> 3;
+            for (int k = 0; k < 2; k++) {
+                uint32_t x = k ? ci & 15u : i & 7u, y = k ? ci >> 4 : (i >> 3) & 1u;
+                s_off[0][k][i] = (uint16_t)gs_addr_psmct32(0, 1, x, y);
+                s_off[1][k][i] = (uint16_t)gs_addr_psmct16(0, 1, x, y, 0);
+                s_off[2][k][i] = (uint16_t)gs_addr_psmct16(0, 1, x, y, 1);
+            }
         }
+        s_off_ready = 1;
+    }
+    if (!csm) {
+        const uint16_t *off = s_off[ct16 ? (cpsm == 10u ? 2 : 1) : 0][is8];
+        const uint32_t base = cbp * 256u, vm = GS_VRAM_SIZE - 1u;
+        if (ct16) {
+            for (uint32_t i = 0; i < n; i++) g_clut[(csa * 16u + i) & 511u] = vram_get16((base + off[i]) & vm);
+        } else {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t p = vram_get32((base + off[i]) & vm), e = ((csa & 15u) * 16u + i) & 255u;
+                g_clut[e] = (uint16_t)p;
+                g_clut[e + 256u] = (uint16_t)(p >> 16);
+            }
+        }
+        g_clut_gen++;
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t x = g_clut_cou * 16u + i, y = g_clut_cov;
         if (ct16) {
             uint16_t p = vram_get16(gs_addr_psmct16(cbp, bw, x, y, cpsm == 10u));
             g_clut[(csa * 16u + i) & 511u] = p;
@@ -1095,7 +1117,10 @@ static const uint32_t *gs_palette(int is8) {
     uint32_t key[7] = { g_clut_gen, g_cx->cpsm, g_cx->csa, g_ta0, g_ta1, g_aem, (uint32_t)is8 };
     if (memcmp(key, g_pal_key, sizeof key) != 0) {
         uint32_t n = is8 ? 256u : 16u;
-        for (uint32_t i = 0; i < n; i++) g_pal_cur[i] = gs_clut_read(i, is8);
+        if (is8 && g_cx->cpsm != 2u && g_cx->cpsm != 10u && (g_cx->csa & 15u) == 0u)
+            for (uint32_t i = 0; i < 256u; i++) g_pal_cur[i] = (uint32_t)g_clut[i] | ((uint32_t)g_clut[i + 256u] << 16);
+        else
+            for (uint32_t i = 0; i < n; i++) g_pal_cur[i] = gs_clut_read(i, is8);
         memcpy(g_pal_key, key, sizeof key);
         g_pal_fresh = 1;
     }
@@ -2078,6 +2103,8 @@ static void gs_raster_cmp(const GsCmd *c, GsWStat *ws) {
 
 static DWORD WINAPI gs_worker_main(LPVOID param) {
     int k = (int)(intptr_t)param;
+    const char *sp = getenv("MOH_GS_SPIN"); /* idle spins before a worker sleeps */
+    const int s_spin = sp && *sp ? atoi(sp) : 1000;
     uint32_t csr = _mm_getcsr() & 0xFFC0u;
     LONG e = -1;
     LONG i = 0;
@@ -2103,7 +2130,7 @@ static DWORD WINAPI gs_worker_main(LPVOID param) {
             WakeAllConditionVariable(&g_q_done_cv);
         }
         if (GS_ACQ(g_q_quit)) return 0;
-        for (int spin = 0; spin < 4000 && g_q_sig == s; spin++) YieldProcessor();
+        for (int spin = 0; spin < s_spin && g_q_sig == s; spin++) YieldProcessor();
         if (g_q_sig != s) continue;
         InterlockedIncrement(&g_q_sleepers);
         AcquireSRWLockExclusive(&g_q_lock);
