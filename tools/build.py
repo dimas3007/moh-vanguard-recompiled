@@ -17,6 +17,16 @@ OBJ_DIR = os.path.join(BUILD, "obj")
 GEN_DIR = os.path.join(BUILD, "generated")
 OUT_EXE = os.path.join(BUILD, "moh_vanguard.exe")
 
+# System libraries of the Rust renderer (render/)
+RENDER_LIBS = [
+    "-luser32", "-lgdi32", "-lkernel32", "-lole32", "-loleaut32",
+    "-lshell32", "-ladvapi32", "-lws2_32", "-lbcrypt", "-luserenv",
+    "-lntdll", "-lpropsys", "-ldwmapi", "-luxtheme", "-limm32",
+    "-lshcore", "-lcfgmgr32", "-lcomctl32", "-lwinmm", "-lruntimeobject",
+    "-lncrypt", "-lcrypt32", "-lsecur32", "-lsynchronization", "-ldbghelp",
+    "-lopengl32", "-ld3dcompiler", "-ldxgi", "-ld3d12",
+]
+
 
 def find_clang():
     c = shutil.which("clang")
@@ -150,15 +160,7 @@ def main():
     link_cmd = [clang, "-o", OUT_EXE, "-static-libgcc"] + objs
     if has_render:
         print(f"  + Native Rust wgpu (DX12/Vulkan) renderer: {render_lib}")
-        link_cmd += [
-            render_lib,
-            "-luser32", "-lgdi32", "-lkernel32", "-lole32", "-loleaut32",
-            "-lshell32", "-ladvapi32", "-lws2_32", "-lbcrypt", "-luserenv",
-            "-lntdll", "-lpropsys", "-ldwmapi", "-luxtheme", "-limm32",
-            "-lshcore", "-lcfgmgr32", "-lcomctl32", "-lwinmm", "-lruntimeobject",
-            "-lncrypt", "-lcrypt32", "-lsecur32", "-lsynchronization", "-ldbghelp",
-            "-lopengl32", "-ld3dcompiler", "-ldxgi", "-ld3d12",
-        ]
+        link_cmd += [render_lib] + RENDER_LIBS
     link_cmd += ["-lwinmm", "-lm"]
     res = subprocess.run(link_cmd, capture_output=True, text=True)
     if res.returncode != 0:

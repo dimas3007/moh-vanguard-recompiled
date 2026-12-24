@@ -6,6 +6,10 @@
 #include <windows.h>
 #include <xmmintrin.h>
 #include "gs.h"
+#include "gs_hw.h"
+#if defined(MOH_HAS_WGPU_RENDER) && !defined(GS_HAVE_HW)
+#define GS_HAVE_HW 1
+#endif
 #include "ee_mem.h"
 
 /* PS2 Graphics Synthesizer (GS) HLE:
@@ -14,7 +18,8 @@
  * - Two drawing contexts (PRIM.CTXT): FRAME, ZBUF, TEST, ALPHA, TEX0/1, CLAMP, XYOFFSET, SCISSOR, FBA
  * - Textures: PSMCT32/24/16/16S, PSMT8/4/8H/4HL/4HH (CLUT buffer with CLD/CSM/CSA), PSMZ*; TEXA
  * - Rasterizer: POINT, LINE, LINESTRIP, TRI, TRISTRIP, TRIFAN, SPRITE; fog, alpha/depth/dest-alpha test
- * Feeds the native Rust wgpu (DX12 / Vulkan) GPU presenter.
+ * Two back ends: the software rasterizer in this file (the reference) and the hardware renderer in
+ * render/src/gs_hw.rs, fed by gs/gs_hw_front.h.
  */
 static uint8_t  g_vram[GS_VRAM_SIZE + 64] __attribute__((aligned(64))); /* padding: 4-byte reads of the last bytes */
 static uint32_t g_present_fb[640 * 448];
@@ -112,6 +117,7 @@ typedef struct {
     float    u, v;
     float    s, t, q;
     uint32_t f;
+    uint32_t hwser, hwidx; /* index in the open hardware batch (gs/gs_hw_front.h) */
 } GsVtx;
 
 static GsVtx g_vq[4];
@@ -119,6 +125,24 @@ static void gs_barrier(void);
 static void gs_flip_sync(void);
 static void gs_upload_begin(void);
 static void gs_display_readout(uint32_t fbp, uint32_t fbw, uint32_t psm);
+/* Does the displayed frame contain 3D geometry (perspective, depth-tested triangles)? The window shows
+ * such frames in the aspect setting; movies, loading art and flat menus keep their 4:3 shape. */
+static uint32_t      g_persp_tris = 0;
+static volatile LONG g_is_3d = 0;
+static void gs_frame_kind(void) {
+    static int s_hold = 0;
+    if (g_persp_tris >= 32u) s_hold = 3; else if (s_hold > 0) s_hold--;
+    g_persp_tris = 0;
+    InterlockedExchange(&g_is_3d, s_hold > 0);
+}
+int gs_frame_is_3d(void) { return (int)g_is_3d; }
+
+static void hw_flip(uint32_t fbp, uint32_t fbw, uint32_t psm);
+static void hw_switch(void);
+static void hw_before_write(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+static void hw_before_read(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+static int  g_hw_on;
+static void hw_clut_sync(uint32_t cbp, uint32_t cpsm, uint32_t csm);
 static int  gs_clut_hazard(uint32_t cbp, uint32_t csm);
 static int   g_vq_len = 0;
 
@@ -135,175 +159,6 @@ static void gs_ctx_defaults(GsCtx *c) {
 static inline int gs_psm_is_indexed(uint32_t psm) {
     return psm == 0x13u || psm == 0x14u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu;
 }
-
-/* Native Hardware GPU Draw-List (double-buffered between EE thread & wgpu render thread) */
-#define GS_GPU_MAX_VTX 262144u
-#define GS_GPU_MAX_CMD 16384u
-static CRITICAL_SECTION g_gpu_lock;
-static int              g_gpu_lock_init = 0;
-static int              g_gpu_mode = 0;
-static uint32_t         g_vram_gen = 1;
-static int              g_gpu_seen_8c = 0;
-
-static GsGpuVertex g_gpu_vtx_back[GS_GPU_MAX_VTX];
-static uint32_t    g_gpu_vtx_back_cnt = 0;
-static GsGpuCmd    g_gpu_cmd_back[GS_GPU_MAX_CMD];
-static uint32_t    g_gpu_cmd_back_cnt = 0;
-
-static GsGpuVertex g_gpu_vtx_front[GS_GPU_MAX_VTX];
-static uint32_t    g_gpu_vtx_front_cnt = 0;
-static GsGpuCmd    g_gpu_cmd_front[GS_GPU_MAX_CMD];
-static uint32_t    g_gpu_cmd_front_cnt = 0;
-
-#define GS_GPU_TEX_SLOTS 128u
-typedef struct {
-    uint32_t  tbp, tbw, psm, tw, th, cbp, cpsm, csa;
-    uint32_t  vram_gen;
-    uint32_t  clut_gen;
-    uint32_t  snap_id;
-    uint32_t *pixels;
-    uint32_t  cap_px;
-} GsTexSnap;
-
-static GsTexSnap g_tex_snaps[GS_GPU_TEX_SLOTS];
-static uint32_t  g_tex_snap_cursor = 0;
-static uint32_t  g_tex_snap_next_id = 1;
-
-static uint32_t gs_gpu_capture_tex(uint32_t tbp, uint32_t tbw, uint32_t psm,
-                                   uint32_t tw, uint32_t th, uint32_t cbp) {
-    if (tw == 0) tw = 1; if (tw > 1024) tw = 1024;
-    if (th == 0) th = 1; if (th > 1024) th = 1024;
-    uint32_t clut_gen = gs_psm_is_indexed(psm) ? g_clut_gen : 0u;
-    for (uint32_t i = 0; i < GS_GPU_TEX_SLOTS; i++) {
-        GsTexSnap *s = &g_tex_snaps[i];
-        if (s->snap_id != 0 && s->vram_gen == g_vram_gen && s->clut_gen == clut_gen &&
-            s->tbp == tbp && s->tbw == tbw && s->psm == psm &&
-            s->tw == tw && s->th == th && s->cbp == cbp &&
-            s->cpsm == g_cx->cpsm && s->csa == g_cx->csa) {
-            return s->snap_id;
-        }
-    }
-    if (g_gpu_lock_init) EnterCriticalSection(&g_gpu_lock);
-    GsTexSnap *s = &g_tex_snaps[g_tex_snap_cursor % GS_GPU_TEX_SLOTS];
-    g_tex_snap_cursor++;
-    uint32_t need_px = tw * th;
-    if (s->cap_px < need_px) {
-        uint32_t *nb = (uint32_t *)realloc(s->pixels, (size_t)need_px * 4u);
-        if (nb) { s->pixels = nb; s->cap_px = need_px; }
-    }
-    uint32_t id = 0;
-    if (s->pixels && s->cap_px >= need_px) {
-        gs_decode_texture_rgba(tbp, tbw, psm, tw, th, cbp, s->pixels);
-        s->tbp = tbp; s->tbw = tbw; s->psm = psm;
-        s->tw = tw; s->th = th; s->cbp = cbp;
-        s->cpsm = g_cx->cpsm; s->csa = g_cx->csa;
-        s->vram_gen = g_vram_gen;
-        s->clut_gen = clut_gen;
-        id = g_tex_snap_next_id++;
-        if (g_tex_snap_next_id == 0) g_tex_snap_next_id = 1;
-        s->snap_id = id;
-    }
-    if (g_gpu_lock_init) LeaveCriticalSection(&g_gpu_lock);
-    return id;
-}
-
-const uint32_t *gs_gpu_get_tex_pixels(uint32_t snap_id, uint32_t *out_w, uint32_t *out_h) {
-    if (snap_id == 0) return NULL;
-    for (uint32_t i = 0; i < GS_GPU_TEX_SLOTS; i++) {
-        GsTexSnap *s = &g_tex_snaps[i];
-        if (s->snap_id == snap_id && s->pixels) {
-            if (out_w) *out_w = s->tw;
-            if (out_h) *out_h = s->th;
-            return s->pixels;
-        }
-    }
-    return NULL;
-}
-
-static void gs_gpu_publish_frame(void) {
-    if (!g_gpu_lock_init) return;
-    EnterCriticalSection(&g_gpu_lock);
-    if (g_gpu_cmd_back_cnt > 0 && g_gpu_vtx_back_cnt > 0) {
-        memcpy(g_gpu_vtx_front, g_gpu_vtx_back, (size_t)g_gpu_vtx_back_cnt * sizeof(GsGpuVertex));
-        memcpy(g_gpu_cmd_front, g_gpu_cmd_back, (size_t)g_gpu_cmd_back_cnt * sizeof(GsGpuCmd));
-        g_gpu_vtx_front_cnt = g_gpu_vtx_back_cnt;
-        g_gpu_cmd_front_cnt = g_gpu_cmd_back_cnt;
-    }
-    g_gpu_vtx_back_cnt = 0;
-    g_gpu_cmd_back_cnt = 0;
-    LeaveCriticalSection(&g_gpu_lock);
-}
-
-static void gs_gpu_push_verts(const GsGpuVertex *verts, uint32_t vcnt, uint32_t ep, int is_3d_tri) {
-    if (g_gpu_vtx_back_cnt + vcnt > GS_GPU_MAX_VTX) return;
-    const GsCtx *c = g_cx;
-    uint32_t textured = (ep >> 4) & 1u;
-    uint32_t abe      = (ep >> 6) & 1u;
-    uint32_t ate      = (uint32_t)(c->test & 1u);
-    uint32_t zte      = (uint32_t)((c->test >> 16) & 1u);
-    uint32_t flags    = (textured ? 1u : 0u) | (abe ? 2u : 0u) | (is_3d_tri ? 4u : 0u)
-                      | (ate ? 8u : 0u) | (zte ? 16u : 0u) | (c->zmsk ? 32u : 0u);
-    uint32_t alpha_lo  = (uint32_t)(c->alpha & 0xFFFFFFFFu);
-    uint32_t alpha_fix = (uint32_t)((c->alpha >> 32) & 0xFFu);
-    uint32_t test_lo   = (uint32_t)(c->test & 0xFFFFFFFFu);
-
-    uint32_t first_v = g_gpu_vtx_back_cnt;
-    memcpy(&g_gpu_vtx_back[first_v], verts, (size_t)vcnt * sizeof(GsGpuVertex));
-    g_gpu_vtx_back_cnt += vcnt;
-
-    uint32_t snap_id = textured
-        ? gs_gpu_capture_tex(c->tbp, c->tbw, c->tpsm,
-                             c->tw ? c->tw : 1u, c->th ? c->th : 1u, c->cbp)
-        : 0u;
-
-    /* Batch with previous command if state matches identically */
-    if (g_gpu_cmd_back_cnt > 0) {
-        GsGpuCmd *prev = &g_gpu_cmd_back[g_gpu_cmd_back_cnt - 1];
-        if (prev->flags == flags &&
-            prev->alpha_lo == alpha_lo && prev->alpha_fix == alpha_fix &&
-            prev->test_lo == test_lo &&
-            prev->sc_x0 == c->sc_x0 && prev->sc_y0 == c->sc_y0 &&
-            prev->sc_x1 == c->sc_x1 && prev->sc_y1 == c->sc_y1 &&
-            (!textured || (prev->tbp == c->tbp && prev->tbw == c->tbw &&
-                           prev->psm == c->tpsm && prev->tw == c->tw &&
-                           prev->th == c->th && prev->cbp == c->cbp &&
-                           prev->tcc == c->tcc && prev->tfx == c->tfx &&
-                           prev->vram_gen == snap_id))) {
-            prev->vertex_count += vcnt;
-            return;
-        }
-    }
-    if (g_gpu_cmd_back_cnt >= GS_GPU_MAX_CMD) return;
-    GsGpuCmd *cm = &g_gpu_cmd_back[g_gpu_cmd_back_cnt++];
-    cm->first_vertex = first_v;
-    cm->vertex_count = vcnt;
-    cm->tbp = c->tbp; cm->tbw = c->tbw; cm->psm = c->tpsm;
-    cm->tw = c->tw ? c->tw : 1u; cm->th = c->th ? c->th : 1u;
-    cm->cbp = c->cbp; cm->tcc = c->tcc; cm->tfx = c->tfx;
-    cm->flags = flags;
-    cm->alpha_lo = alpha_lo; cm->alpha_fix = alpha_fix;
-    cm->test_lo = test_lo;
-    cm->sc_x0 = c->sc_x0; cm->sc_y0 = c->sc_y0; cm->sc_x1 = c->sc_x1; cm->sc_y1 = c->sc_y1;
-    cm->vram_gen = snap_id;
-}
-
-void gs_set_gpu_mode(int enabled) {
-    g_gpu_mode = enabled ? 1 : 0;
-}
-
-void gs_gpu_acquire_frame(const GsGpuVertex **out_vtx, uint32_t *out_vtx_cnt,
-                          const GsGpuCmd **out_cmd, uint32_t *out_cmd_cnt) {
-    if (g_gpu_lock_init) EnterCriticalSection(&g_gpu_lock);
-    if (out_vtx)     *out_vtx     = g_gpu_vtx_front;
-    if (out_vtx_cnt) *out_vtx_cnt = g_gpu_vtx_front_cnt;
-    if (out_cmd)     *out_cmd     = g_gpu_cmd_front;
-    if (out_cmd_cnt) *out_cmd_cnt = g_gpu_cmd_front_cnt;
-}
-
-void gs_gpu_release_frame(void) {
-    if (g_gpu_lock_init) LeaveCriticalSection(&g_gpu_lock);
-}
-
 
 /* MOH_GS_RECORD=<file>: log every GIF stream fed to the GS and every privileged register write,
  * for tools/gsreplay.c (deterministic replay; bit-exactness test and benchmark of rasterizer
@@ -366,6 +221,7 @@ static int gs_state_io(FILE *f, int load) {
         gs_barrier();
         if (fread(&want, 4, 1, f) != 1 || want != total) return 0;
     } else {
+        if (g_hw_on) hw_before_read(0, 1, 0, 0, 0, 64, 512u * 32u);
         fputc('S', f);
         fwrite(&total, 4, 1, f);
     }
@@ -377,6 +233,7 @@ static int gs_state_io(FILE *f, int load) {
         g_clut_gen++;
         g_vq_len = 0;
         g_trx_active = 0;
+        if (g_hw_on) hw_before_write(0, 1, 0, 0, 0, 64, 512u * 32u);
     }
     return 1;
 }
@@ -404,10 +261,6 @@ static void gs_rec_flip(void) {          /* after every flip */
 
 void gs_init(void) {
     gs_barrier();
-    if (!g_gpu_lock_init) {
-        InitializeCriticalSection(&g_gpu_lock);
-        g_gpu_lock_init = 1;
-    }
     memset(g_vram, 0, sizeof(g_vram));
     memset(g_clut, 0, sizeof(g_clut));
     g_dthe = 0; memset(g_dimx, 0, sizeof(g_dimx));
@@ -422,12 +275,6 @@ void gs_init(void) {
     g_trx_active = 0;
     g_vq_len = 0;
     g_st_q = 1.0f;
-    g_vram_gen = 1;
-    g_gpu_seen_8c = 0;
-    g_gpu_vtx_back_cnt = 0;
-    g_gpu_cmd_back_cnt = 0;
-    g_gpu_vtx_front_cnt = 0;
-    g_gpu_cmd_front_cnt = 0;
     if (gs_rec()) { fputc('I', g_rec_f); g_rec_bytes++; }
 }
 
@@ -512,19 +359,23 @@ void gs_priv_wr64_sync(uint32_t phys, uint64_t val) {
             g_flip_count++;
             gs_flip_sync();
             gs_stat_flush(val);
-            if (!g_gpu_mode) {
+            {
                 uint32_t fbp = (uint32_t)(val & 0x1FFu);
                 uint32_t fbw = (uint32_t)((val >> 9) & 0x3Fu);
                 uint32_t psm = (uint32_t)((val >> 15) & 0x1Fu);
                 if (fbw == 0) fbw = 10;
-                AcquireSRWLockExclusive(&g_present_lock);
-                gs_display_readout(fbp, fbw, psm);
-                ReleaseSRWLockExclusive(&g_present_lock);
-                g_present_valid = 1;
-            } else if (g_gpu_cmd_back_cnt > 0) {
-                gs_gpu_publish_frame();
+                if (g_hw_on) {
+                    hw_flip(fbp, fbw, psm);
+                } else {
+                    AcquireSRWLockExclusive(&g_present_lock);
+                    gs_display_readout(fbp, fbw, psm);
+                    ReleaseSRWLockExclusive(&g_present_lock);
+                    g_present_valid = 1;
+                }
             }
+            gs_frame_kind();
             gs_rec_flip();
+            hw_switch();
             break;
         }
         case 0x120000A0u: g_display2 = val; break;
@@ -750,6 +601,7 @@ void gs_local_to_host_sync(uint8_t *dst, uint32_t qwc) {
     memset(dst, 0, len);
     for (uint32_t i = 0; i < sizeof fmt / sizeof fmt[0]; i++) if (fmt[i].psm == g_spsm) bits = fmt[i].bits;
     if ((!g_trx_out && !acc_n) || !bits) return;
+    if (g_hw_on && g_trx_out && g_trx_x == 0 && g_trx_y == 0) hw_before_read(g_sbp, g_sbw, g_spsm, g_ssax, g_ssay, g_rrw, g_rrh);
     while (pos < len) {
         while (acc_n < 8u && g_trx_out) {
             acc |= (uint64_t)gs_px_read(g_spsm, g_sbp, g_sbw, g_ssax + g_trx_x, g_ssay + g_trx_y) << acc_n;
@@ -785,6 +637,7 @@ static void gs_clut_load(uint32_t psm, uint32_t cbp, uint32_t cpsm, uint32_t csm
         default: return;
     }
     if (gs_clut_hazard(cbp, csm)) gs_barrier();
+    if (g_hw_on) hw_clut_sync(cbp, cpsm, csm);
     int is8 = (psm == 0x13u || psm == 0x1Bu);
     uint32_t n = is8 ? 256u : 16u;
     g_stat_clut++;
@@ -892,7 +745,7 @@ static inline uint32_t gs_sample_tex_params(uint32_t tbp, uint32_t tbw, uint32_t
     return 0x80808080u;
 }
 
-void gs_decode_texture_rgba(uint32_t tbp, uint32_t tbw, uint32_t psm,
+static void gs_decode_texture_rgba(uint32_t tbp, uint32_t tbw, uint32_t psm,
                             uint32_t tw, uint32_t th, uint32_t cbp, uint32_t *out_rgba) {
     if (!out_rgba || tw == 0 || th == 0) return;
     if (tw > 1024) tw = 1024;
@@ -2551,49 +2404,8 @@ static void gs_draw_sprite(GsVtx v0, GsVtx v1) {
     int cy0 = y0 < c->sc_y0 ? c->sc_y0 : y0;
     int cy1 = y1 > c->sc_y1 + 1 ? c->sc_y1 + 1 : y1;
 
-    uint32_t ep  = gs_eff_prim();
-    int textured = (int)((ep >> 4) & 1u);
-    int use_uv   = (int)((ep >> 8) & 1u);
-    gs_stat_prim(textured);
-
-    /* Native Hardware GPU Draw-List Emission (1920x1080 wgpu DX12/Vulkan) */
-    if (g_gpu_mode) {
-        if (c->fbp == 0x8Cu) g_gpu_seen_8c = 1;
-        /* Skip EAGL's 20-strip back-buffer clear on fbp=0x8C (0x8C->0x0 blit publishes once per frame cleanly!) */
-        if (c->fbp == 0x8Cu && !textured && (v1.rgba & 0x00FFFFFFu) == 0u &&
-            (x1 - x0) == 32 && (y1 - y0) >= 440) {
-            g_draw_prims++;
-            return;
-        }
-        /* Skip EAGL's 20-strip 640x448 copy blit (tbp=0x1180 = 0x8C*32 -> fbp=0x0) */
-        if (c->fbp == 0u && textured && c->tbp == 0x1180u) {
-            g_draw_prims++;
-            return;
-        }
-        /* Only emit draws targeting the active main render target (0x8C, or 0x0 during early boot) */
-        if ((c->fbp == 0x8Cu || (!g_gpu_seen_8c && c->fbp == 0u)) && c->fbmsk != 0xFFFFFFFFu) {
-            float tw = (float)(c->tw ? c->tw : 1u);
-            float th = (float)(c->th ? c->th : 1u);
-            float u0 = use_uv ? (v0.u / tw) : v0.s;
-            float v0t = use_uv ? (v0.v / th) : v0.t;
-            float u1 = use_uv ? (v1.u / tw) : v1.s;
-            float v1t = use_uv ? (v1.v / th) : v1.t;
-            float zf = (float)(v1.z & 0xFFFFFFu) / 16777215.0f;
-            float fx0 = (float)v0.x * 0.0625f, fy0 = (float)v0.y * 0.0625f;
-            float fx1 = (float)v1.x * 0.0625f, fy1 = (float)v1.y * 0.0625f;
-            GsGpuVertex qv[6] = {
-                { fx0, fy0, zf, u0, v0t, v1.rgba },
-                { fx1, fy0, zf, u1, v0t, v1.rgba },
-                { fx1, fy1, zf, u1, v1t, v1.rgba },
-                { fx0, fy0, zf, u0, v0t, v1.rgba },
-                { fx1, fy1, zf, u1, v1t, v1.rgba },
-                { fx0, fy1, zf, u0, v1t, v1.rgba },
-            };
-            gs_gpu_push_verts(qv, 6, ep, 0);
-        }
-        g_draw_prims++;
-        return;
-    }
+    uint32_t ep = gs_eff_prim();
+    gs_stat_prim((int)((ep >> 4) & 1u));
 
     gs_setup_draw(ep);
     if (cx1 > cx0 && cy1 > cy0) gs_submit(CMD_SPRITE, &v0, &v1, NULL, 0, cx0, cy0, cx1 - 1, cy1 - 1);
@@ -2623,41 +2435,9 @@ static void gs_draw_tri(GsVtx v0, GsVtx v1, GsVtx v2) {
     if (miny < c->sc_y0) miny = c->sc_y0;
     if (maxy > c->sc_y1) maxy = c->sc_y1;
 
-    uint32_t ep  = gs_eff_prim();
-    int textured = (int)((ep >> 4) & 1u);
-    int use_uv   = (int)((ep >> 8) & 1u);
-    int gouraud  = (int)((ep >> 3) & 1u);
-    gs_stat_prim(textured);
+    uint32_t ep = gs_eff_prim();
+    gs_stat_prim((int)((ep >> 4) & 1u));
 
-    if (g_gpu_mode) {
-        if (c->fbp == 0x8Cu) g_gpu_seen_8c = 1;
-        if ((c->fbp == 0x8Cu || (!g_gpu_seen_8c && c->fbp == 0u)) && c->fbmsk != 0xFFFFFFFFu) {
-            float tw = (float)(c->tw ? c->tw : 1u);
-            float th = (float)(c->th ? c->th : 1u);
-            GsVtx vs[3] = { v0, v1, v2 };
-            GsGpuVertex tv[3];
-            for (int k = 0; k < 3; k++) {
-                float u, v;
-                if (use_uv) {
-                    u = vs[k].u / tw;
-                    v = vs[k].v / th;
-                } else {
-                    float inv_q = (vs[k].q != 0.0f) ? (1.0f / vs[k].q) : 1.0f;
-                    u = vs[k].s * inv_q;
-                    v = vs[k].t * inv_q;
-                }
-                tv[k].x = (float)vs[k].x * 0.0625f;
-                tv[k].y = (float)vs[k].y * 0.0625f;
-                tv[k].z = (float)(vs[k].z & 0xFFFFFFu) / 16777215.0f;
-                tv[k].u = u;
-                tv[k].v = v;
-                tv[k].rgba = gouraud ? vs[k].rgba : vlast.rgba;
-            }
-            gs_gpu_push_verts(tv, 3, ep, 1);
-        }
-        g_draw_prims++;
-        return;
-    }
     if (minx > maxx || miny > maxy) { g_draw_prims++; return; }
 
     gs_setup_draw(ep);
@@ -2675,7 +2455,7 @@ static void gs_draw_point(GsVtx v) {
     gs_stat_prim((int)((ep >> 4) & 1u));
     g_draw_prims++;
     int32_t px = (v.x + 8) >> 4, py = (v.y + 8) >> 4;
-    if (g_gpu_mode || !gs_in_scissor(px, py)) return;
+    if (!gs_in_scissor(px, py)) return;
     gs_setup_draw(ep);
     gs_submit(CMD_POINT, &v, NULL, NULL, 0, px, py, px, py);
 }
@@ -2684,7 +2464,6 @@ static void gs_draw_line(GsVtx v0, GsVtx v1) {
     uint32_t ep = gs_eff_prim();
     gs_stat_prim((int)((ep >> 4) & 1u));
     g_draw_prims++;
-    if (g_gpu_mode) return;
     int32_t lx0 = (v0.x + 8) >> 4, ly0 = (v0.y + 8) >> 4;
     int32_t dx = ((v1.x + 8) >> 4) - lx0, dy = ((v1.y + 8) >> 4) - ly0;
     int32_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
@@ -2738,6 +2517,12 @@ static void gs_display_readout(uint32_t fbp, uint32_t fbw, uint32_t psm) {
     }
 }
 
+#include "gs_hw_front.h"
+
+static inline void gs_note_3d(void) {
+    if (((g_cx->test >> 17) & 3u) >= 2u && (g_vq[0].q != g_vq[1].q || g_vq[1].q != g_vq[2].q)) g_persp_tris++;
+}
+
 static void gs_kick_vertex(int32_t x16, int32_t y16, uint32_t z, int draw) {
     gs_select_ctx();
     GsVtx v;
@@ -2748,31 +2533,41 @@ static void gs_kick_vertex(int32_t x16, int32_t y16, uint32_t z, int draw) {
     v.u = g_uv_u; v.v = g_uv_v;
     v.s = g_st_s; v.t = g_st_t; v.q = g_st_q;
     v.f = g_fog;
+    v.hwser = 0;
 
     uint32_t ptype = g_prim & 7u;
     if (g_vq_len < 3) g_vq[g_vq_len++] = v;
     else { g_vq[0] = g_vq[1]; g_vq[1] = g_vq[2]; g_vq[2] = v; }
 
     if (ptype == 0) { /* POINT */
-        if (draw) gs_draw_point(g_vq[0]);
+        if (draw && !(g_hw_on && hw_point(&g_vq[0]))) gs_draw_point(g_vq[0]);
         g_vq_len = 0;
     } else if (ptype == 1 && g_vq_len >= 2) { /* LINE */
-        if (draw) gs_draw_line(g_vq[0], g_vq[1]);
+        if (draw && !(g_hw_on && hw_line(&g_vq[0], &g_vq[1]))) gs_draw_line(g_vq[0], g_vq[1]);
         g_vq_len = 0;
     } else if (ptype == 2 && g_vq_len >= 2) { /* LINESTRIP */
-        if (draw) gs_draw_line(g_vq[0], g_vq[1]);
+        if (draw && !(g_hw_on && hw_line(&g_vq[0], &g_vq[1]))) gs_draw_line(g_vq[0], g_vq[1]);
         g_vq[0] = g_vq[1]; g_vq_len = 1;
     } else if (ptype == 6 && g_vq_len >= 2) { /* SPRITE */
-        if (draw) gs_draw_sprite(g_vq[0], g_vq[1]);
+        if (draw && !(g_hw_on && hw_sprite(&g_vq[0], &g_vq[1]))) gs_draw_sprite(g_vq[0], g_vq[1]);
         g_vq_len = 0;
     } else if (ptype == 3 && g_vq_len >= 3) { /* TRI */
-        if (draw) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+        if (draw) {
+                    gs_note_3d();
+                    if (!(g_hw_on && hw_tri(&g_vq[0], &g_vq[1], &g_vq[2]))) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+                }
         g_vq_len = 0;
     } else if (ptype == 4 && g_vq_len >= 3) { /* TRISTRIP */
-        if (draw) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+        if (draw) {
+                    gs_note_3d();
+                    if (!(g_hw_on && hw_tri(&g_vq[0], &g_vq[1], &g_vq[2]))) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+                }
         g_vq[0] = g_vq[1]; g_vq[1] = g_vq[2]; g_vq_len = 2;
     } else if (ptype == 5 && g_vq_len >= 3) { /* TRIFAN */
-        if (draw) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+        if (draw) {
+                    gs_note_3d();
+                    if (!(g_hw_on && hw_tri(&g_vq[0], &g_vq[1], &g_vq[2]))) gs_draw_tri(g_vq[0], g_vq[1], g_vq[2]);
+                }
         g_vq[1] = g_vq[2]; g_vq_len = 2;
     } else if (ptype == 7) { /* reserved */
         g_vq_len = 0;
@@ -2802,6 +2597,10 @@ static void gs_local_copy(void) {
     uint32_t w = g_rrw, h = g_rrh;
     if (w == 0 || h == 0) return;
     gs_barrier();
+    if (g_hw_on) {
+        hw_before_read(g_sbp, g_sbw, g_spsm, g_ssax, g_ssay, w, h);
+        hw_before_write(g_dbp, g_dbw, g_dpsm, g_dsax, g_dsay, w, h);
+    }
     uint32_t *tmp = (uint32_t *)malloc((size_t)w * h * 4u);
     if (!tmp) return;
     for (uint32_t y = 0; y < h; y++)
@@ -2811,7 +2610,6 @@ static void gs_local_copy(void) {
         for (uint32_t x = 0; x < w; x++)
             gs_px_write(g_dpsm, g_dbp, g_dbw, g_dsax + x, g_dsay + y, tmp[y * w + x]);
     free(tmp);
-    g_vram_gen++;
     { static int s_n = 0; if (s_n < 8) { s_n++; printf("[GS] local->local sbp=0x%X sbw=%u spsm=0x%X (%u,%u) -> dbp=0x%X dbw=%u dpsm=0x%X (%u,%u) %ux%u\n",
         g_sbp, g_sbw, g_spsm, g_ssax, g_ssay, g_dbp, g_dbw, g_dpsm, g_dsax, g_dsay, w, h); } }
 }
@@ -2996,11 +2794,11 @@ static void gs_write_reg(uint8_t reg, uint64_t val) {
                 }
                 g_trx_x = 0; g_trx_y = 0;
                 g_trx24_len = 0;
+                if (g_hw_on) hw_before_write(g_dbp, g_dbw, g_dpsm, g_dsax, g_dsay, g_rrw, g_rrh);
                 gs_upload_begin();
                 g_trx_active = 1;
                 g_trx_out = 0;
-                g_vram_gen++;
-            } else if ((val & 3u) == 2u) {
+                        } else if ((val & 3u) == 2u) {
                 gs_local_copy();
                 g_trx_active = 0;
             } else {
@@ -3279,6 +3077,9 @@ void gs_get_framebuffer(uint32_t *out_rgba, int *out_w, int *out_h) {
     if (out_h) *out_h = h;
     if (!out_rgba) return;
 
+#ifdef GS_HAVE_HW
+    { uint32_t cw, ch; if (g_hw_on && moh_hw_capture(out_rgba, 640u * 448u, &cw, &ch, 0)) return; }
+#endif
     if (g_present_valid) {
         AcquireSRWLockShared(&g_present_lock); /* the GS thread may be taking the next snapshot */
         memcpy(out_rgba, g_present_fb, (size_t)w * (size_t)h * 4u);
