@@ -34,6 +34,8 @@ HLE_OVERRIDES = {
     # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
     # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
     0x00472AAC: "hle_longjmp",
+    # Makes a display current; hle/widescreen.c sets the 2D scale for the picture's shape.
+    0x0012E618: "hle_ws_set_display",
 }
 
 # Host calls made on entry to a guest function, which then runs unchanged.
@@ -46,6 +48,10 @@ ENTRY_HOOKS = {
     0x001DBEB0: "hle_look_pitch",
     # Menu input poll (front end, pause menu, dialogues).
     0x002AB4E8: "hle_menu_input_tick",
+    # Widescreen (hle/widescreen.c): camera field of view.
+    0x00130880: "hle_ws_fov",
+    0x00130580: "hle_ws_perspective",
+    0x002B2F68: "hle_ws_menu_view",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest

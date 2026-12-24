@@ -49,6 +49,7 @@ def main():
         os.path.join(ROOT, "hle", "iso9660.c"),
         os.path.join(ROOT, "hle", "sif.c"),
         os.path.join(ROOT, "hle", "input.c"),
+        os.path.join(ROOT, "hle", "widescreen.c"),
         os.path.join(ROOT, "hle", "memcard.c"),
         os.path.join(ROOT, "hle", "audio.c"),
         os.path.join(ROOT, "hle", "iop.c"),
