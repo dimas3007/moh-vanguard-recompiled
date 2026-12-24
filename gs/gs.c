@@ -16,7 +16,7 @@
  * - Rasterizer: POINT, LINE, LINESTRIP, TRI, TRISTRIP, TRIFAN, SPRITE; fog, alpha/depth/dest-alpha test
  * Feeds the native Rust wgpu (DX12 / Vulkan) GPU presenter.
  */
-static uint8_t  g_vram[GS_VRAM_SIZE];
+static uint8_t  g_vram[GS_VRAM_SIZE + 64] __attribute__((aligned(64))); /* padding: 4-byte reads of the last bytes */
 static uint32_t g_present_fb[640 * 448];
 static SRWLOCK  g_present_lock = SRWLOCK_INIT;
 static int      g_present_valid = 0;
@@ -346,7 +346,7 @@ static int gs_state_io(FILE *f, int load) {
     ctx = (uint32_t)(g_cx - g_ctxs);
 #define GS_ST(v) { &(v), (uint32_t)sizeof(v) }
     const struct { void *p; uint32_t n; } st[] = {
-        GS_ST(g_vram), GS_ST(g_ctxs), GS_ST(ctx), GS_ST(g_colclamp), GS_ST(g_pabe), GS_ST(g_ta0), GS_ST(g_ta1),
+        { g_vram, GS_VRAM_SIZE }, GS_ST(g_ctxs), GS_ST(ctx), GS_ST(g_colclamp), GS_ST(g_pabe), GS_ST(g_ta0), GS_ST(g_ta1),
         GS_ST(g_aem), GS_ST(g_fogcol), GS_ST(g_fog), GS_ST(g_clut_cbw), GS_ST(g_clut_cou), GS_ST(g_clut_cov),
         GS_ST(g_scanmsk), GS_ST(g_dthe), GS_ST(g_dimx), GS_ST(g_clut), GS_ST(g_clut_cbp0), GS_ST(g_clut_cbp1),
         GS_ST(g_dbp), GS_ST(g_dbw), GS_ST(g_dpsm), GS_ST(g_dsax), GS_ST(g_dsay), GS_ST(g_sbp), GS_ST(g_sbw),
@@ -890,6 +890,8 @@ typedef struct {
     uint32_t mask;        /* VRAM size - 1 in address units */
     uint32_t sel;         /* 1: x part depends on ((y >> 1) ^ (y >> 2)) & 1 */
     int      half_bw;     /* buffer width counted in 128-pixel pages */
+    uint32_t flip;        /* the x bit flipped by sel (0: none) ... */
+    uint32_t ytn[128];    /* ... and yt without it: address = ytn[y] + (xt[0][x] ^ (sel ? flip : 0)) */
 } GsLayout;
 static GsLayout g_lay[LAY_N];
 static uint32_t g_fxt[LAY_16SZ + 1][2048]; /* frame / Z layouts: page column + in-page x part */
@@ -922,7 +924,8 @@ static void gs_lay_init(void) {
         L->mask = (l == LAY_4) ? (2u * GS_VRAM_SIZE - 1u) : (GS_VRAM_SIZE - 1u);
         L->sel = (l >= LAY_8) ? 1u : 0u;
         L->half_bw = (l >= LAY_8);
-        for (uint32_t y = 0; y < ph; y++) L->yt[y] = gs_lay_ref(l, 0, y);
+        L->flip = (l == LAY_4) ? 0x40u : (l == LAY_8) ? 0x20u : 0u;
+        for (uint32_t y = 0; y < ph; y++) { L->yt[y] = gs_lay_ref(l, 0, y); L->ytn[y] = L->yt[y] & ~L->flip; }
         static const uint32_t ys[2] = { 0u, 2u }; /* sel(0) = 0, sel(2) = 1 */
         for (int s = 0; s < 2; s++)
             for (uint32_t x = 0; x < pw; x++)
@@ -930,7 +933,8 @@ static void gs_lay_init(void) {
         for (uint32_t y = 0; y < ph; y++) {
             uint32_t s = ((y >> 1) ^ (y >> 2)) & L->sel;
             for (uint32_t x = 0; x < pw; x++) {
-                if (gs_lay_ref(l, x, y) != L->yt[y] + L->xt[s][x]) {
+                if (gs_lay_ref(l, x, y) != L->yt[y] + L->xt[s][x] ||
+                    gs_lay_ref(l, x, y) != L->ytn[y] + (L->xt[0][x] ^ (s ? L->flip : 0u))) {
                     fprintf(stderr, "[GS] swizzle table check failed: layout %d (%u,%u)\n", l, x, y);
                     abort();
                 }
@@ -997,6 +1001,7 @@ typedef struct {
     const uint32_t *pal;                /* decoded CLUT (indexed textures) */
     GsStatRow *stat;
     uint32_t csr;                       /* MXCSR of the submitting thread (see gs_worker_main) */
+    int      simd;                      /* state handled by gs/gs_raster_avx2.h */
 } GsDraw;
 static GsDraw g_d;
 
@@ -1089,6 +1094,7 @@ static const uint32_t *gs_palette(int is8) {
     return g_pal_cur;
 }
 
+static int gs_have_avx2(void);
 static void gs_setup_draw(uint32_t ep) {
     gs_lay_init();
     const GsCtx *c = g_cx;
@@ -1197,6 +1203,8 @@ static void gs_setup_draw(uint32_t ep) {
             }
         }
     }
+    d->simd = gs_have_avx2() && ((d->fb_off && !d->date) || (d->fb_fmt != FB_16 && !d->dither)) &&
+              (!d->zte || d->z_fmt != FB_16) && (!d->textured || d->tlay_id >= 0);
     d->stat = g_stat_cur;
     d->csr = _mm_getcsr() & 0xFFC0u;
 }
@@ -1516,6 +1524,7 @@ static void gs_sprite_setup(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, G
 
 /* Untextured sprite whose fragments all get the same treatment (no DATE, blending, dithering or
  * depth read): the alpha test, fog and output colour are decided once. Returns 0 if not applicable. */
+static void gs8_fill_row(uint32_t row, const uint32_t *xt, int32_t x0, int32_t x1, uint32_t val, uint32_t keep);
 static int gs_sprite_fill(const GsDraw *dp, const GsSpriteSetup *s, const GsVtx *v1, int bk, int bn, uint64_t *pcnt) {
     const GsDraw *d = dp;
     if (d->textured || d->date || d->abe || d->dither || (d->zte && d->ztst >= 2u)) return 0;
@@ -1571,7 +1580,10 @@ static int gs_sprite_fill(const GsDraw *dp, const GsSpriteSetup *s, const GsVtx 
         if (nop || (d->scanmsk >= 2u && (uint32_t)(y & 1) == (d->scanmsk & 1u))) continue;
         uint32_t frow = gs_lay_row(FL, d->fbase, d->fbwe, (uint32_t)y);
         uint32_t zrow = gs_lay_row(ZL, d->zbase, d->fbwe, (uint32_t)y);
-        if (do_z && !do_fb && d->z_fmt == FB_24) {
+        if (d->simd) {
+            if (do_z && s->x1 > s->x0) gs8_fill_row(zrow, zxt, s->x0, s->x1, z, d->z_fmt == FB_24 ? 0xFF000000u : 0u);
+            if (do_fb && xf > s->x0) gs8_fill_row(frow, fxt, s->x0, xf, out, fmsk32);
+        } else if (do_z && !do_fb && d->z_fmt == FB_24) {
             for (int32_t x = s->x0; x < s->x1; x++) {
                 uint32_t o = (zrow + zxt[x]) & vm;
                 g_vram[o] = (uint8_t)z; g_vram[o + 1] = (uint8_t)(z >> 8); g_vram[o + 2] = (uint8_t)(z >> 16);
@@ -1692,24 +1704,6 @@ static int gs_draw_tk(const GsDraw *d) {
     return TK_GEN;
 }
 
-static void gs_rs_sprite(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, int bk, int bn, GsWStat *ws) {
-    GsSpriteSetup s;
-    gs_sprite_setup(d, v0, v1, &s);
-    uint64_t cnt = 0;
-    if (!gs_sprite_fill(d, &s, v1, bk, bn, &cnt)) {
-        switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
-            case TK_CT32 * 2:     gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 0); break;
-            case TK_CT32 * 2 + 1: gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 1); break;
-            case TK_T8 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 0); break;
-            case TK_T8 * 2 + 1:   gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 1); break;
-            case TK_T4 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T4, 0); break;
-            case TK_T4 * 2 + 1:   gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T4, 1); break;
-            default:              gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_GEN, 0); break;
-        }
-    }
-    if (d->stat && cnt) InterlockedAdd64((volatile LONG64 *)&d->stat->px, (LONG64)cnt);
-}
-
 static inline int64_t edge_fn(int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t px, int32_t py) {
     return (int64_t)(px - ax) * (int64_t)(by - ay) - (int64_t)(py - ay) * (int64_t)(bx - ax);
 }
@@ -1728,6 +1722,30 @@ static int64_t gs_tri_bounds(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, 
     if (*miny < d->sc_y0) *miny = d->sc_y0;
     if (*maxy > d->sc_y1) *maxy = d->sc_y1;
     return 0;
+}
+
+#include "gs_raster_avx2.h"
+
+static void gs_rs_sprite(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, int bk, int bn, GsWStat *ws) {
+    GsSpriteSetup s;
+    gs_sprite_setup(d, v0, v1, &s);
+    uint64_t cnt = 0;
+    if (gs_sprite_fill(d, &s, v1, bk, bn, &cnt)) {
+        /* done */
+    } else if (d->simd) {
+        g_gs8_spr[gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)](d, &s, v1, bk, bn, ws, &cnt);
+    } else {
+        switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
+            case TK_CT32 * 2:     gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 0); break;
+            case TK_CT32 * 2 + 1: gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_CT32, 1); break;
+            case TK_T8 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 0); break;
+            case TK_T8 * 2 + 1:   gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T8, 1); break;
+            case TK_T4 * 2:       gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T4, 0); break;
+            case TK_T4 * 2 + 1:   gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_T4, 1); break;
+            default:              gs_sprite_rows(d, &s, v1, bk, bn, ws, &cnt, TK_GEN, 0); break;
+        }
+    }
+    if (d->stat && cnt) InterlockedAdd64((volatile LONG64 *)&d->stat->px, (LONG64)cnt);
 }
 
 /* Perspective/affine texel lookup with the format (TK) and filter (BIL) known at compile time;
@@ -1880,6 +1898,7 @@ GS_FI void gs_tri_rows(const GsDraw *dp, const GsVtx *pv0, const GsVtx *pv1, con
 
 static void gs_rs_tri(const GsDraw *d, const GsVtx *v0, const GsVtx *v1, const GsVtx *v2, uint32_t flat,
                       int bk, int bn, GsWStat *ws) {
+    if (d->simd) { g_gs8_tri[gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)](d, v0, v1, v2, flat, bk, bn, ws); return; }
     switch (gs_draw_tk(d) * 2 + (d->bilinear ? 1 : 0)) {
         case TK_CT32 * 2:     gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 0); break;
         case TK_CT32 * 2 + 1: gs_tri_rows(d, v0, v1, v2, flat, bk, bn, ws, TK_CT32, 1); break;
@@ -2004,6 +2023,39 @@ static void gs_raster_cmd(const GsCmd *c, int bk, int bn, GsWStat *ws) {
         default:         gs_rs_point(c->d, &c->v[0], bk, bn, ws); break;
     }
 }
+
+#ifdef GS_TEST_HOOKS
+/* gsreplay -cmp: draw every primitive with the AVX2 and the scalar code and stop at the first
+ * difference in VRAM (GS thread only, MOH_GS_THREADS=0; slow). */
+static int g_q_cmp = 0;
+static void gs_raster_cmp(const GsCmd *c, GsWStat *ws) {
+    static uint8_t *before, *simd;
+    static uint64_t n;
+    if (!before) { before = malloc(GS_VRAM_SIZE); simd = malloc(GS_VRAM_SIZE); }
+    n++;
+    GsDraw ds = *c->d;
+    GsCmd cs = *c;
+    ds.simd = 0; cs.d = &ds;
+    memcpy(before, g_vram, GS_VRAM_SIZE);
+    gs_raster_cmd(c, 0, 1, ws);
+    memcpy(simd, g_vram, GS_VRAM_SIZE);
+    memcpy(g_vram, before, GS_VRAM_SIZE);
+    gs_raster_cmd(&cs, 0, 1, ws);
+    if (!memcmp(simd, g_vram, GS_VRAM_SIZE)) return;
+    uint32_t bad = 0, first = 0;
+    for (uint32_t i = 0; i < GS_VRAM_SIZE; i += 4) if (memcmp(simd + i, g_vram + i, 4)) { if (!bad++) first = i; }
+    const GsDraw *d = c->d;
+    printf("CMP: primitive %llu kind %u: %u words differ, first at 0x%X: before %08X simd %08X scalar %08X\n", (unsigned long long)n,
+           c->kind, bad, first, *(uint32_t *)(before + first), *(uint32_t *)(simd + first), *(uint32_t *)(g_vram + first));
+    printf("  fb %u bp=%X msk=%08X z fmt=%u bp=%X zte=%d tst=%u wr=%d tex=%d psm=%X %dx%d wrap=%u,%u bil=%d tfx=%u tcc=%u uv=%d ate=%d,%u,%u,%u date=%d,%u abe=%d %u%u%u%u fix=%u pabe=%d clamp=%d fba=%d fge=%d g=%d csr=%X\n",
+           d->fb_fmt, d->fb_bp, d->fbmsk, d->z_fmt, d->z_bp, d->zte, d->ztst, d->zwrite, d->textured, d->tpsm, d->tw, d->th, d->wms, d->wmt,
+           d->bilinear, d->tfx, d->tcc, d->use_uv, d->ate, d->atst, d->aref, d->afail, d->date, d->datm, d->abe, d->asel, d->bsel, d->csel, d->dsel,
+           d->fix, d->pabe, d->colclamp, d->fba, d->fge, d->gouraud, d->csr);
+    for (int i = 0; i < 3; i++) printf("  v%d %d,%d z=%u rgba=%08X uv=%g,%g stq=%g,%g,%g f=%u\n", i, c->v[i].x, c->v[i].y, c->v[i].z, c->v[i].rgba,
+                                       c->v[i].u, c->v[i].v, c->v[i].s, c->v[i].t, c->v[i].q, c->v[i].f);
+    exit(4);
+}
+#endif
 
 #define GS_ACQ(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
 
@@ -2274,6 +2326,9 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
     cmd.v[0] = *a; if (b) cmd.v[1] = *b; if (c) cmd.v[2] = *c;
     if (g_nworkers <= 0 && !gs_txc_enabled()) {
         cmd.d = &g_d;
+#ifdef GS_TEST_HOOKS
+        if (g_q_cmp && g_d.simd) { gs_raster_cmp(&cmd, &g_wstat[GS_MAX_WORKERS]); return; }
+#endif
         gs_raster_cmd(&cmd, 0, 1, &g_wstat[GS_MAX_WORKERS]);
         return;
     }
@@ -2328,6 +2383,9 @@ static void gs_submit(int kind, const GsVtx *a, const GsVtx *b, const GsVtx *c, 
         gs_barrier();
         g_q_stat_serial++;
         cmd.d = &g_d;
+#ifdef GS_TEST_HOOKS
+        if (g_q_cmp && g_d.simd) { gs_raster_cmp(&cmd, &g_wstat[GS_MAX_WORKERS]); return; }
+#endif
         gs_raster_cmd(&cmd, 0, 1, &g_wstat[GS_MAX_WORKERS]);
         return;
     }
