@@ -40,6 +40,13 @@ HLE_OVERRIDES = {
     0x00472AAC: "hle_longjmp",
 }
 
+# Host calls made on entry to a guest function, which then runs unchanged.
+ENTRY_HOOKS = {
+    # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
+    # The host uses it to capture the mouse and to hand over one frame of mouse motion.
+    0x001EE670: "hle_player_input_tick",
+}
+
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
 # longjmp, so every `jal setjmp` site also takes a host setjmp in that C frame and
 # registers it for the guest jmp_buf address. Lua's luaD_rawrunprotected (0x004173F8) relies on
@@ -381,6 +388,10 @@ def recompile_function(fn_info, text, text_base, known_funcs):
 
     ds_split = False
     lines = [f"void {name}(EEContext *ctx) {{", "    EEU128 *r = ctx->r;"]
+    if start in ENTRY_HOOKS:
+        hook = ENTRY_HOOKS[start]
+        lines.insert(0, f"void {hook}(EEContext *ctx);")
+        lines.append(f"    {hook}(ctx);")
     if has_indirect_jr:
         lines.append("    uint32_t _jt;")
 
