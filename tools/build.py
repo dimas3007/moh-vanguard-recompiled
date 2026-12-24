@@ -56,6 +56,7 @@ def main():
         os.path.join(ROOT, "gs", "gs_async.c"),
         os.path.join(ROOT, "gs", "vif1.c"),
         os.path.join(ROOT, "gs", "vu1.c"),
+        os.path.join(ROOT, "gs", "vu1_jit.c"),
         os.path.join(ROOT, "gs", "vif0.c"),
         os.path.join(ROOT, "gs", "vu0.c"),
         os.path.join(ROOT, "src", "main.c"),

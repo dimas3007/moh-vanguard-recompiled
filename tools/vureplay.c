@@ -2,8 +2,9 @@
  * hash of every result (registers, flags, data memory, GIF packets). Two interpreter builds are
  * equivalent on the recording when their hashes match.
  *
- *   clang -std=c11 -O2 -Iruntime -Ihle -Igs tools/vureplay.c gs/vu1.c -o build/vureplay.exe
- *   build/vureplay.exe <recording> [passes] [-v]      -v: one hash per run */
+ *   clang -std=c11 -O2 -Iruntime -Ihle -Igs tools/vureplay.c gs/vu1.c gs/vu1_jit.c -o build/vureplay.exe
+ *   build/vureplay.exe <recording> [passes] [-v]      -v: one hash per run
+ * MOH_VU_JIT=0 replays with the interpreter; the first pass of the JIT includes compiling. */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "vu1.h"
+#include "vu1_int.h"
 #include "gs.h"
 
 static uint64_t g_hash;
@@ -26,6 +28,7 @@ static void mix(const void *p, size_t n) {
 }
 uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t qwc) { if (g_hashing) mix(data, qwc * 16u); return qwc; }
 uint64_t gs_get_kick_count(void) { return 0; }
+void vu1_async_sync(void) {}
 
 int main(int argc, char **argv) {
     enum { HEAD = offsetof(Vu1State, flag_pipe), REC = 8 + HEAD + 16 };
@@ -38,12 +41,13 @@ int main(int argc, char **argv) {
     rewind(f);
     uint8_t *all = malloc(n * REC);
     if (!all || fread(all, REC, n, f) != n) return 1;
-    uint64_t t = 0, total = 14695981039346656037ull;
+    uint64_t t = 0, t1 = 0, total = 14695981039346656037ull;
     for (int p = 0; p < passes; p++) {
         for (size_t i = 0; i < n; i++) {
             uint32_t hdr[2], tail[4];
             const uint8_t *r = all + i * REC;
             memcpy(hdr, r, 8);
+            if (memcmp(g_vu1.code, r + 8, sizeof(g_vu1.code)) != 0) g_vu1_code_gen++;
             memcpy(&g_vu1, r + 8, HEAD);
             memcpy(tail, r + 8 + HEAD, 16);
             g_vu1.tops = tail[0]; g_vu1.top = tail[1]; g_vu1.itop = tail[2]; g_vu1.pc = tail[3];
@@ -54,6 +58,7 @@ int main(int argc, char **argv) {
             vu1_run(hdr[0], (int)hdr[1]);
             QueryPerformanceCounter(&b);
             t += (uint64_t)(b.QuadPart - a.QuadPart);
+            if (p == 0) t1 = t;
             if (p == 0) {
                 mix(g_vu1.mem, sizeof(g_vu1.mem));
                 mix(g_vu1.vf, sizeof(g_vu1.vf));
@@ -68,7 +73,11 @@ int main(int argc, char **argv) {
     }
     LARGE_INTEGER fr;
     QueryPerformanceFrequency(&fr);
-    printf("%zu runs, hash %016llx, %.2f us/run\n", n, (unsigned long long)total,
+    printf("%zu runs, hash %016llx, %.2f us/run", n, (unsigned long long)total,
            (double)t * 1e6 / (double)fr.QuadPart / (double)(n * (size_t)passes));
+    if (passes > 1) printf(" (first pass %.2f, later %.2f)", (double)t1 * 1e6 / (double)fr.QuadPart / (double)n,
+                           (double)(t - t1) * 1e6 / (double)fr.QuadPart / (double)(n * (size_t)(passes - 1)));
+    printf("\n");
+    if (getenv("MOH_VU_JIT_STATS")) vu1_jit_print_stats();
     return 0;
 }
