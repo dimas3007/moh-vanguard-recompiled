@@ -1,0 +1,59 @@
+/* Writes moh.ini next to the exe when there is none: every player setting with its default, commented
+ * out, so that a setting nobody touched follows the program's default. */
+#include <stdio.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static const char *const TEXT[] = {
+    "# Medal of Honor: Vanguard - settings.\n"
+    "# Take the # away from a line and change the value; the game reads this file when it starts.\n"
+    "# Each line shows the default. Delete the file to get a fresh one.\n"
+    "\n"
+    "# ---- Picture ----\n"
+    "# renderer = hw          hw = graphics card, sw = processor\n"
+    "# scale = window         internal resolution: window = as sharp as the window, or 1 to 8 times 640x448\n"
+    "# aspect = 16:9          4:3, 16:9, 16:10, 21:9\n"
+    "# fov = 1.0              field of view, times the game's own (0.6 to 1.6)\n"
+    "# anisotropy = 8         texture sharpness at flat angles: 1, 2, 4, 8, 16\n"
+    "# aa = 4                 edge smoothing (MSAA): off, 2, 4, 8\n"
+    "# fps = 60               frame rate limit\n"
+    "# vsync = 1\n"
+    "# fullscreen = 0         1 = start in full screen (F11 and Alt+Enter change it any time)\n"
+    "\n",
+    "# ---- Mouse and aiming ----\n"
+    "# sensitivity = 1.0      mouse speed; 1.0 turns 0.069 degrees per mouse count\n"
+    "# aim_sensitivity = 1.0  times this while aiming (the zoom is already taken into account)\n"
+    "# invert_y = 0\n"
+    "# aim_toggle = 0         0 = hold to aim, 1 = press to aim, press again to stop\n"
+    "# aim_move = 1           1 = walk while aiming, 0 = the movement keys lean, as on the PS2\n"
+    "# crouch_toggle = 1      1 = press to crouch, press again to stand, 0 = hold to crouch\n"
+    "# sprint_toggle = 0      1 = press once, sprint until you stop\n"
+    "# grenade_quick = 1      1 = one key takes, throws (when you let go) and returns to the weapon,\n"
+    "#                        0 = the key takes the grenade, fire throws\n"
+    "# key_prompts = 1        1 = texts name your key, 0 = pictures of the PS2 buttons\n"
+    "\n",
+    "# ---- Keys ----\n"
+    "# One or more keys per action, separated by commas; none = no key.\n"
+    "# Names: a-z 0-9 f1-f24 mouse1 (left) mouse2 (right) mouse3 (middle) mouse4 mouse5 wheelup wheeldown\n"
+    "# space enter escape tab backspace capslock shift rshift ctrl rctrl alt ralt up down left right insert\n"
+    "# delete home end pageup pagedown minus equals comma period slash semicolon quote backquote backslash\n"
+    "# lbracket rbracket kp0-kp9 kpplus kpminus kpmultiply kpdivide kpperiod\n",
+    NULL };
+
+extern int moh_input_describe(int i, char *out, size_t n); /* hle/input.c: "bind_x = keys" */
+
+void moh_write_default_ini(void) {
+    char path[MAX_PATH + 16], line[256];
+    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    char *slash = n && n < MAX_PATH ? strrchr(path, '\\') : NULL;
+    FILE *f;
+    if (!slash) return;
+    strcpy(slash + 1, "moh.ini");
+    if (GetFileAttributesA("moh.ini") != INVALID_FILE_ATTRIBUTES) return;
+    f = fopen(path, "wx"); /* fails when it exists */
+    if (!f) return;
+    for (int i = 0; TEXT[i]; i++) fputs(TEXT[i], f);
+    for (int i = 0; moh_input_describe(i, line, sizeof(line)); i++) fprintf(f, "# %s\n", line);
+    fclose(f);
+}

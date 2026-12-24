@@ -123,7 +123,7 @@ static float g_wheel;
 static int g_freed, g_kbm = 1;        /* pointer given back by the player; last used device */
 static uint32_t g_updates;            /* game input updates so far */
 static float g_sens, g_aim_sens;
-static int g_invert, g_aim_toggle, g_crouch_toggle, g_sprint_toggle, g_aim_move;
+static int g_invert, g_aim_toggle, g_crouch_toggle, g_sprint_toggle, g_aim_move, g_grenade_quick;
 static INIT_ONCE g_cfg_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK load_config(PINIT_ONCE o, PVOID p, PVOID *c) {
@@ -149,6 +149,7 @@ static BOOL CALLBACK load_config(PINIT_ONCE o, PVOID p, PVOID *c) {
     g_crouch_toggle = moh_cfg_int("crouch_toggle", 1);
     g_sprint_toggle = moh_cfg_int("sprint_toggle", 0);
     g_aim_move = moh_cfg_int("aim_move", 1);
+    g_grenade_quick = moh_cfg_int("grenade_quick", 1);
     return TRUE;
 }
 static void config(void) { InitOnceExecuteOnce(&g_cfg_once, load_config, NULL, NULL); }
@@ -210,6 +211,11 @@ int moh_host_key(int key, int down) {
     int ret = 0;
     AcquireSRWLockExclusive(&g_lock);
     g_kbm = 1;
+    if (down && key == VK_LBUTTON && g_freed) { /* a click into the picture takes the pointer again */
+        g_freed = 0;
+        ReleaseSRWLockExclusive(&g_lock);
+        return 0;
+    }
     if (down && !g_down[key]) {
         g_presses[key]++;
         for (int k = 0; k < 6; k++) {
@@ -335,10 +341,48 @@ static int hit(int id) { int h; level(id, 0, &h); return h; }
 #define P_FLAGS 0x200u
 #define F_AIMING 0x02000000u
 #define F_LEANING 0x00040000u
+#define F_THROWING 0x04000000u  /* pin pulled */
+#define F_CHANGING 0x20000000u  /* weapon change under way */
 
 static int scoped(EEContext *ctx) {
     uint32_t weapon = guest_u32(ctx, g_player + 0x218u);
     return (guest_u32(ctx, g_player + P_FLAGS) & F_AIMING) && weapon && guest_u32(ctx, weapon + 0x12A8u) == 3u;
+}
+
+/* Grenade key. The game's action takes a grenade in the hand or puts it away again; fire pulls the pin
+ * and letting go of fire throws. With grenade_quick one key does it all: take, pull, throw when the key
+ * is let go, back to the weapon. */
+static int g_quick, g_quick_wait;
+static void grenade_key(EEContext *ctx) {
+    int press, down = level(A_GRENADE, 0, &press);
+    uint32_t cur = guest_u32(ctx, g_player + 0x218u), grenade = guest_u32(ctx, g_player + 0x224u);
+    uint32_t flags = guest_u32(ctx, g_player + P_FLAGS);
+    if (!g_grenade_quick) {
+        if (press) give(ctx, G_GRENADE, 1);
+        return;
+    }
+    if (press && !g_quick) {
+        if (cur != grenade) give(ctx, G_GRENADE, 1);
+        g_quick = 1;
+        g_quick_wait = 0;
+        return;
+    }
+    if (!g_quick) return;
+    if (++g_quick_wait > 300 || g_act[A_WEAPON_NEXT].pending || g_act[A_WEAPON_1].pending || g_act[A_WEAPON_2].pending) {
+        g_quick = 0;
+        return;
+    }
+    if (g_quick == 1) { /* no grenade left, or on a ladder: the weapon does not change */
+        if (cur == grenade && !(flags & F_CHANGING)) g_quick = 2;
+        else if (cur != grenade && !(flags & F_CHANGING) && g_quick_wait > 60) g_quick = 0;
+    }
+    if (g_quick == 2) {
+        if (!(flags & F_THROWING) || down) give(ctx, G_FIRE, 1);
+        else { g_quick = 3; g_quick_wait = 0; }
+    } else if (g_quick == 3) {
+        if (cur != grenade || (flags & F_CHANGING)) g_quick = 0; /* the game changes by itself after the last one */
+        else if (!(flags & F_THROWING) && g_quick_wait % 4 == 0) give(ctx, G_GRENADE, 1);
+    }
 }
 
 static void gameplay_actions(EEContext *ctx) {
@@ -397,7 +441,7 @@ static void gameplay_actions(EEContext *ctx) {
     if (h) { give(ctx, G_USE, 1); give(ctx, G_LEAVE, 1); }
     if (use) give(ctx, G_USE_HELD, 255);
     if (hit(A_MELEE)) give(ctx, G_MELEE, 1);
-    if (hit(A_GRENADE)) give(ctx, G_GRENADE, 1);
+    grenade_key(ctx);
 
     /* The wheel zooms a scope and changes the weapon otherwise. */
     int next = hit(A_WEAPON_NEXT), in = hit(A_ZOOM_IN), out = hit(A_ZOOM_OUT);
@@ -439,7 +483,7 @@ void hle_input_update(EEContext *ctx) {
             give(ctx, G_LOOK_X, (int)(x > 127 ? 127 : x < -127 ? -127 : x));
             give(ctx, G_LOOK_Y, (int)(y > 127 ? 127 : y < -127 ? -127 : y));
         }
-    } else { g_want_stance = -1; g_aim_on = g_sprint_on = g_lean_on = g_zoom = 0; }
+    } else { g_want_stance = -1; g_aim_on = g_sprint_on = g_lean_on = g_zoom = g_quick = 0; }
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -724,12 +768,19 @@ int moh_input_script(EEContext *ctx, const char *line) {
     else if (strcmp(cmd, "focuslost") == 0) moh_host_release_all();
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;
-        printf("[PLAYER] play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u\n",
-               moh_input_in_gameplay(), (double)guest_f32(ctx, p + 0x12Cu), (double)guest_f32(ctx, p + 0x110u),
+        printf("[PLAYER] p=%08X play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u\n",
+               p, moh_input_in_gameplay(), (double)guest_f32(ctx, p + 0x12Cu), (double)guest_f32(ctx, p + 0x110u),
                (double)guest_f32(ctx, p + 0x90u), (double)guest_f32(ctx, p + 0x94u), (double)guest_f32(ctx, p + 0x98u),
                guest_u32(ctx, p + P_STANCE), guest_u32(ctx, p + P_FLAGS), (double)guest_f32(ctx, p + 0x170u),
                (double)guest_f32(ctx, p + 0x210u) / 60.0, guest_u32(ctx, p + 0x218u), guest_u32(ctx, p + 0x21Cu),
                guest_u32(ctx, p + 0x220u), g_updates);
     } else return 0;
+    return 1;
+}
+
+/* Line i of the key section of a new moh.ini (hle/first_run.c). */
+int moh_input_describe(int i, char *out, size_t n) {
+    if (i < 0 || i >= A_COUNT) return 0;
+    snprintf(out, n, "bind_%s = %s", g_act[i].name, g_act[i].def);
     return 1;
 }
