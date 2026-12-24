@@ -33,7 +33,7 @@ static inline uint8_t clamp_stick(float v) {
  * into DualShock 2 PADMAN DMA buffers (both double-buffered 128-byte slots). */
 void hle_pad_refresh(EEContext *ctx) {
     MohPadState st;
-    moh_input_merge(ee_rd32(ctx, 0x004F0654u), &st);
+    moh_input_merge(&st);
     uint16_t raw_btns = st.buttons;
     uint16_t btns = (uint16_t)(~raw_btns);
     uint8_t  lx_b = clamp_stick(st.lx);
@@ -273,15 +273,6 @@ void hle_snd_dma_enqueue(EEContext *ctx) {
 void hle_snd_dma_complete(EEContext *ctx) {
     (void)ctx;
     ctx->r[2].s64[0] = 1; /* EA Sound 9 async IOP->SPU2 transfer complete */
-}
-
-void hle_snd_fx_noop(EEContext *ctx) {
-    (void)ctx;
-    ctx->r[2].s64[0] = 0; /* EA Sound 9 DSP FX init stubbed cleanly */
-}
-
-void hle_snd_fx_unload_noop(EEContext *ctx) {
-    ctx->r[2].s64[0] = 0; /* Pairs with hle_snd_fx_noop: nothing was loaded, nothing to free */
 }
 
 /* RPC call statistics per (client data, server id, function), printed with the syscall stats

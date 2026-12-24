@@ -25,6 +25,10 @@ static EEContext *g_crash_ctx = NULL;
 static char g_crash_log_path[MAX_PATH] = "crash.log";
 
 void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va) {
+    /* MOH_CRASH_RAM=<path>: guest RAM at the time of the crash, for offline analysis. */
+    const char *ram_path = getenv("MOH_CRASH_RAM");
+    FILE *rf = ram_path && g_crash_ctx ? fopen(ram_path, "wb") : NULL;
+    if (rf) { fwrite(g_crash_ctx->ram, 1, EE_RAM_SIZE, rf); fclose(rf); }
     FILE *f = fopen(g_crash_log_path, "a");
     fprintf(stderr, "\n=== [MOH CRASH: %s] ===\n", reason);
     fprintf(stderr, "pc=0x%08X code=0x%08X rip=%p fault_va=0x%llX\n",
@@ -419,7 +423,7 @@ static DWORD WINAPI gui_test_yes_thread(LPVOID param) {
             { "1: MC -> Yes (CIRCLE)",            1u << 13, 2500 },
             { "2: Title -> Profile (CROSS)",      1u << 14, 2500 },
             { "3: Profile -> New (CROSS)",        1u << 14, 2000 },
-            { "4: Name -> OK (START)",            1u << 3,  2500 },
+            { "4: Name -> OK (CROSS)",            1u << 14, 2500 },
             { "5: Save? -> No (CIRCLE)",          1u << 13, 2500 },
             { "6: Sure? -> Yes (CIRCLE)",         1u << 13, 3000 },
             { "7: MainMenu -> Campaign (CROSS)",  1u << 14, 2500 },

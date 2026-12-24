@@ -29,6 +29,5 @@ typedef struct MohPadState { uint16_t buttons; float lx, ly, rx, ry; } MohPadSta
 
 /* 1 while the game polls a player's controls (in a level, not paused, no menu on top). */
 int  moh_input_in_gameplay(void);
-/* Port 1 state for this instant: keyboard, mouse, script and gamepad merged. ui_state is the game's
- * front-end state (0x004F0654). */
-void moh_input_merge(uint32_t ui_state, MohPadState *out);
+/* Port 1 state for this instant: keyboard, mouse, script and gamepad merged. */
+void moh_input_merge(MohPadState *out);

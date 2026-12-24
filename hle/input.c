@@ -184,20 +184,13 @@ static void input_log(const MohPadState *s, int playing) {
            (double)s->lx, (double)s->ly, (double)s->rx, (double)s->ry);
 }
 
-void moh_input_merge(uint32_t ui_state, MohPadState *out) {
+void moh_input_merge(MohPadState *out) {
     const MohFpsInput *in = &g_moh_fps_input;
     int playing = moh_input_in_gameplay();
     MohPadState gp;
     poll_gamepad(&gp);
 
-    uint16_t b = in->pad_buttons;
-    /* Keyboard Enter (START) also confirms outside gameplay: CIRCLE ("Yes") in the Yes/No dialogue
-     * (ui_state 12), CROSS ("OK") in other menus. A gamepad's own START stays START. */
-    if ((b & B_START) && !playing) {
-        if (ui_state == 12u) b = (uint16_t)((b & ~B_CROSS) | B_CIRCLE);
-        else b |= B_CROSS;
-    }
-    out->buttons = (uint16_t)(b | gp.buttons);
+    out->buttons = (uint16_t)(in->pad_buttons | gp.buttons);
     out->lx = clamp1(in->lx + gp.lx);
     out->ly = clamp1(in->ly + gp.ly);
     out->rx = clamp1(in->rx + gp.rx);
