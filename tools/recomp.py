@@ -249,7 +249,7 @@ def translate_nonbranch(word, pc):
 
     # MMI (op == 0x1C)
     if op == 0x1C:
-        return f"ee_exec_mmi(ctx, 0x{pc:08X}u, 0x{word:08X}u);"
+        return f"ee_mmi(ctx, 0x{pc:08X}u, 0x{word:08X}u);"
 
     # Loads & Stores
     addr_expr = f"(uint32_t)(r[{rs}].u32[0] + ({simm}))"
@@ -564,6 +564,7 @@ def main():
             "#include \"ee_ctx.h\"\n",
             "#include \"ee_mem.h\"\n",
             "#include \"ee_fpu.h\"\n",
+            "#include \"ee_mmi_inline.h\"\n",
             "#include \"recomp_decls.h\"\n\n",
         ]
         for fn in chunk:

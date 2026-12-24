@@ -49,6 +49,7 @@ void vif1_run_back(const uint32_t *words, uint32_t count);                     /
 void ee_fpu_set_host_mode(void);
 
 #define GQ_SIZE           (32u << 20)   /* bytes per FIFO (power of two) */
+#define GQ_WAKE_BYTES     (64u << 10)
 #define GQ_MAX_QWC        (GQ_SIZE / 64u)
 enum { GQ_WRAP, GQ_FEED, GQ_PACKET, GQ_PRIV, GQ_VIF };
 typedef struct { uint32_t type, qwc, phys, words; uint64_t val, pad; } GqHdr; /* 32 bytes */
@@ -93,9 +94,17 @@ static void fifo_notify_waiters(Fifo *q) {
     WakeAllConditionVariable(&q->cv_space);
 }
 
+static void fifo_wake_consumer(Fifo *q) {
+    if (!atomic_load(&q->consumer_sleeps)) return;
+    AcquireSRWLockExclusive(&q->lock);
+    ReleaseSRWLockExclusive(&q->lock);
+    WakeConditionVariable(&q->cv_data);
+}
+
 /* Block the calling thread until the consumer has passed position `target`. */
 static void fifo_wait_drain(Fifo *q, uint64_t target) {
     if (atomic_load(&q->rd) >= target) return;
+    fifo_wake_consumer(q);
     AcquireSRWLockExclusive(&q->lock);
     atomic_fetch_add(&q->waiters, 1);
     while (atomic_load(&q->rd) < target) SleepConditionVariableSRW(&q->cv_space, &q->lock, INFINITE, 0);
@@ -128,11 +137,10 @@ static void fifo_push(Fifo *q, uint32_t type, const void *data, uint32_t qwc, ui
     h->val = val;
     if (qwc) memcpy(h + 1, data, (size_t)qwc * 16u);
     atomic_store(&q->wr, wr + bytes); /* publishes the record */
-    if (atomic_load(&q->consumer_sleeps)) {
-        AcquireSRWLockExclusive(&q->lock);
-        ReleaseSRWLockExclusive(&q->lock);
-        WakeConditionVariable(&q->cv_data);
-    }
+    /* The VU1 thread emits thousands of small packets per frame, slower than the GS draws them. A
+     * sleeping GS thread is only woken for GQ_WAKE_BYTES of them (or a register write), otherwise
+     * it would wake, or spin, once per packet. The VU1 thread wakes it before it goes idle. */
+    if (!t_vu_thread || type == GQ_PRIV || wr + bytes - atomic_load(&q->rd) >= GQ_WAKE_BYTES) fifo_wake_consumer(q);
 }
 
 static void gs_consume(const GqHdr *h) {
@@ -163,7 +171,8 @@ static DWORD WINAPI fifo_thread(LPVOID param) {
     t_vu_thread = vu;
     ee_fpu_set_host_mode();
     for (;;) {
-        for (int spin = 0; spin < 500 && atomic_load(&q->wr) == rd; spin++) YieldProcessor();
+        if (vu && atomic_load(&q->wr) == rd) fifo_wake_consumer(&g_gsq);
+        for (int spin = 0; spin < 200 && atomic_load(&q->wr) == rd; spin++) YieldProcessor();
         if (atomic_load(&q->wr) == rd) {
             AcquireSRWLockExclusive(&q->lock);
             atomic_store(&q->consumer_sleeps, 1);
