@@ -18,6 +18,7 @@ extern void moh_render_run_window(MohFbCallback fb_cb, MohFpsInput *input);
 #endif
 
 extern void moh_dump_threads(void);
+extern int moh_input_script(EEContext *ctx, const char *line); /* hle/input.c */
 
 static int g_test_yes = 0;
 static int g_test_campaign = 0;
@@ -418,6 +419,7 @@ static DWORD WINAPI script_driver(LPVOID param) {
             gs_set_raster(atoi(arg));
         } else if (strcmp(cmd, "prof") == 0) {
             prof_command(arg, line);
+        } else if (moh_input_script(ctx, line)) { /* key, wheel, motion, focuslost, player */
         } else if (strcmp(cmd, "exit") == 0) {
             break;
         }

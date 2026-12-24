@@ -46,6 +46,14 @@ ENTRY_HOOKS = {
     0x001DBEB0: "hle_look_pitch",
     # Menu input poll (front end, pause menu, dialogues).
     0x002AB4E8: "hle_menu_input_tick",
+    # Movie skip poll.
+    0x0027A358: "hle_movie_input_tick",
+    # End of the per-frame input update: keyboard actions go into the game's action table.
+    0x0020FB98: "hle_input_update",
+    # Player movement from the left stick: walking while aiming.
+    0x001DB5F0: "hle_player_move",
+    # Text with button pictures: key names instead.
+    0x00293B70: "hle_prompt_text",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
