@@ -5,7 +5,7 @@
  *
  * The window (render/src/lib.rs) and the --script driver fill g_moh_fps_input. hle/input.c adds
  * an XInput gamepad and turns mouse motion into right-stick deflection. hle/sif.c writes the
- * merged state into the PADMAN buffers as a DualShock 2 in port 1.
+ * merged state into the PADMAN buffers as a DualShock 2 in port 1; a second gamepad is port 2.
  */
 typedef struct MohFpsInput {
     /* Raw mouse motion since the last player input update (counts) */
@@ -29,5 +29,6 @@ typedef struct MohPadState { uint16_t buttons; float lx, ly, rx, ry; } MohPadSta
 
 /* 1 while the game polls a player's controls (in a level, not paused, no menu on top). */
 int  moh_input_in_gameplay(void);
-/* Port 1 state for this instant: keyboard, mouse, script and gamepad merged. */
-void moh_input_merge(MohPadState *out);
+/* State for this instant. port1: keyboard, mouse, script and first gamepad merged. port2: second
+ * gamepad, or the first one with MOH_PAD_PLAYER=2 (split-screen multiplayer). */
+void moh_input_merge(MohPadState *port1, MohPadState *port2);

@@ -125,27 +125,31 @@ static void xi_stick(SHORT x, SHORT y, float dead, float *ox, float *oy) {
     *oy = -fy * t; /* XInput up is positive, DualShock up is 0 (negative here) */
 }
 
-static void poll_gamepad(MohPadState *p) {
-    static int inited = 0, pad = -1;
-    static ULONGLONG next_scan = 0;
+/* which: 0 = first gamepad found, 1 = second one */
+static void poll_gamepad(int which, MohPadState *p) {
+    static int inited = 0, pads[2] = { -1, -1 };
     static XiGetStateFn get_state = NULL;
     if (!inited) { inited = 1; get_state = load_xinput(); }
+    int pad = pads[which];
     memset(p, 0, sizeof(*p));
     if (!get_state) return;
     XiState st;
     memset(&st, 0, sizeof(st));
     if (pad >= 0 && get_state((DWORD)pad, &st) != ERROR_SUCCESS) {
         printf("[INPUT] gamepad %d disconnected\n", pad);
-        pad = -1;
+        pad = pads[which] = -1;
     }
     if (pad < 0) {
         /* Asking for an empty slot is slow (device enumeration): scan every 2 s only. */
+        static ULONGLONG next[2];
         ULONGLONG now = GetTickCount64();
-        if (now < next_scan) return;
-        next_scan = now + 2000u;
-        for (int i = 0; i < 4 && pad < 0; i++) if (get_state((DWORD)i, &st) == ERROR_SUCCESS) pad = i;
+        if (now < next[which] || (which == 1 && pads[0] < 0)) return;
+        next[which] = now + 2000u;
+        for (int i = 0; i < 4 && pad < 0; i++)
+            if (i != pads[1 - which] && get_state((DWORD)i, &st) == ERROR_SUCCESS) pad = i;
         if (pad < 0) return;
-        printf("[INPUT] gamepad connected: XInput slot %d\n", pad);
+        pads[which] = pad;
+        printf("[INPUT] gamepad %d connected: XInput slot %d\n", which + 1, pad);
     }
     static int swap = -1;
     if (swap < 0) { const char *e = getenv("MOH_PAD_TRIGGERS"); swap = e && atoi(e) != 0; }
@@ -171,29 +175,43 @@ static void poll_gamepad(MohPadState *p) {
 
 static float clamp1(float v) { return v < -1.0f ? -1.0f : v > 1.0f ? 1.0f : v; }
 
-static void input_log(const MohPadState *s, int playing) {
-    static int on = -1, last_playing = -1;
-    static MohPadState last;
+static void input_log(int port, const MohPadState *s, int playing) {
+    static int on = -1, last_port_playing[2] = { -1, -1 };
+    static MohPadState last_port[2];
+#define last (last_port[port])
+#define last_playing (last_port_playing[port])
     if (on < 0) { const char *e = getenv("MOH_INPUT_LOG"); on = e && atoi(e) != 0; }
     if (!on) return;
     if (playing == last_playing && s->buttons == last.buttons && fabsf(s->lx - last.lx) < 0.05f && fabsf(s->ly - last.ly) < 0.05f &&
         fabsf(s->rx - last.rx) < 0.05f && fabsf(s->ry - last.ry) < 0.05f) return;
     last = *s;
     last_playing = playing;
-    printf("[INPUT] gameplay=%d buttons=0x%04X l=(%.2f,%.2f) r=(%.2f,%.2f)\n", playing, s->buttons,
+#undef last
+#undef last_playing
+    printf("[INPUT] port=%d gameplay=%d buttons=0x%04X l=(%.2f,%.2f) r=(%.2f,%.2f)\n", port + 1, playing, s->buttons,
            (double)s->lx, (double)s->ly, (double)s->rx, (double)s->ry);
 }
 
-void moh_input_merge(MohPadState *out) {
+void moh_input_merge(MohPadState *out, MohPadState *out2) {
     const MohFpsInput *in = &g_moh_fps_input;
     int playing = moh_input_in_gameplay();
+    /* MOH_PAD_PLAYER=2: the first gamepad is player 2, player 1 has keyboard and mouse. */
+    static int first = -1;
+    if (first < 0) { const char *e = getenv("MOH_PAD_PLAYER"); first = e && atoi(e) == 2; }
     MohPadState gp;
-    poll_gamepad(&gp);
+    memset(&gp, 0, sizeof(gp));
+    if (first) {
+        poll_gamepad(0, out2);
+    } else {
+        poll_gamepad(0, &gp);
+        poll_gamepad(1, out2);
+    }
 
     out->buttons = (uint16_t)(in->pad_buttons | gp.buttons);
     out->lx = clamp1(in->lx + gp.lx);
     out->ly = clamp1(in->ly + gp.ly);
     out->rx = clamp1(in->rx + gp.rx);
     out->ry = clamp1(in->ry + gp.ry);
-    input_log(out, playing);
+    input_log(0, out, playing);
+    input_log(1, out2, playing);
 }
