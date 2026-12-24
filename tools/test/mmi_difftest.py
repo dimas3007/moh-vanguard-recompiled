@@ -23,12 +23,12 @@ cases = []
 for fn, sa in ops:
     for rd, rs, rt in ((3, 1, 2), (1, 1, 2), (2, 1, 2), (1, 1, 1), (3, 0, 2), (3, 1, 0), (0, 1, 2)):
         cases.append(0x70000000 | rs << 21 | rt << 16 | rd << 11 | sa << 6 | fn)
-src = ['#include <stdio.h>\n#include "ee_ctx.h"\n#include "ee_mmi_inline.h"\ntypedef void (*F)(EEContext *);\n']
+src = ['#include <stdio.h>\n#include "ee_rc.h"\n#define RC_TEXT_BASE 0u\ntypedef void (*F)(EEContext *);\n']
 for i, w in enumerate(cases):
-    text = recomp.translate_nonbranch(w, 0x1000)
+    text = recomp.snippet("f%d" % i, [w, 0x03E00008, 0])
     if "ee_exec_mmi" in text:
         sys.exit("0x%08X is not inlined" % w)
-    src.append("static void f%d(EEContext *ctx) { EEU128 *r = ctx->r; (void)r; %s }\n" % (i, text))
+    src.append(text + "\n")
 src.append("static const struct { uint32_t w; F f; } T[] = {%s};\n" % ",".join("{0x%08Xu,f%d}" % (w, i) for i, w in enumerate(cases)))
 src.append("""
 static uint64_t seed = 88172645463325252ull;
@@ -56,5 +56,5 @@ int main(void) {
 c, exe = os.path.join(work, "mmi_difftest.c"), os.path.join(work, "mmi_difftest.exe")
 open(c, "w").write("".join(src))
 inc = "-I" + os.path.join(ROOT, "runtime")
-subprocess.run([build.find_clang(), "-O2", "-std=c11", inc, c, os.path.join(ROOT, "runtime", "ee_mmi.c"), "-o", exe], check=True)
+subprocess.run([build.find_clang(), "-O2", "-march=x86-64-v2", "-std=c11", inc, c, os.path.join(ROOT, "runtime", "ee_mmi.c"), "-o", exe], check=True)
 sys.exit(subprocess.run([exe]).returncode)

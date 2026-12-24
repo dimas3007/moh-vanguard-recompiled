@@ -9,10 +9,11 @@ uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr);
 void     ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val);
 void     ee_mmio_wr64(EEContext *ctx, uint32_t addr, uint64_t val);
 
-/* Guest EE RAM and scratchpad live in fixed host arrays (ctx->ram / ctx->spr point at them),
- * so the inline fast paths below address them directly instead of loading ctx->ram first. */
-extern uint8_t g_ee_ram[EE_RAM_SIZE];
-extern uint8_t g_ee_spr[EE_SPR_SIZE];
+/* Guest EE RAM and scratchpad (ctx->ram / ctx->spr point at them too), two views in the window
+ * made by ee_window_init (runtime/ee_window.c). Recompiled code uses ee_rc.h instead. */
+extern uint8_t *g_ee_ram;
+extern uint8_t *g_ee_spr;
+int ee_window_init(void); /* 0 = ok */
 
 #define EE_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define EE_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -95,6 +96,7 @@ static inline void ee_wr64(EEContext *ctx, uint32_t addr, uint64_t val) {
  * epilogues); MMIO goes to the out-of-line slow path in ee_mem.c. */
 void ee_lq_mmio(EEContext *ctx, int rt, uint32_t addr);
 void ee_sq_mmio(EEContext *ctx, int rt, uint32_t addr);
+void ee_sq_mmio_v(EEContext *ctx, uint32_t addr, uint64_t lo, uint64_t hi);
 
 static inline void ee_lq(EEContext *ctx, int rt, uint32_t addr) {
     if (rt == 0) return;

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <xmmintrin.h>
 #include "gs.h"
+#include "moh_clock.h"
 #include "ee_mem.h"
 
 /* PS2 Graphics Synthesizer (GS) HLE:
@@ -3015,11 +3016,13 @@ static void gs_write_reg(uint8_t reg, uint64_t val) {
             uint32_t m = (uint32_t)(val >> 32), o = (uint32_t)g_gs_siglblid;
             InterlockedExchange64(&g_gs_siglblid, (LONG64)(((uint64_t)g_gs_siglblid & 0xFFFFFFFF00000000ull) | ((o & ~m) | ((uint32_t)val & m))));
             InterlockedOr(&g_gs_events, 1);
+            moh_wake_game_thread();
             break;
         }
         case 0x61: /* FINISH: all drawing issued before it is complete */
             gs_barrier();
             InterlockedOr(&g_gs_events, 2);
+            moh_wake_game_thread();
             break;
         case 0x62: { /* LABEL: SIGLBLID.LBLID (masked) */
             uint32_t m = (uint32_t)(val >> 32), o = (uint32_t)((uint64_t)g_gs_siglblid >> 32);

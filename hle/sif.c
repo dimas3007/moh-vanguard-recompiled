@@ -11,6 +11,7 @@
 #include "memcard.h"
 #include "recomp_decls.h"
 #include "iop.h"
+#include "moh_clock.h"
 #include "spu2.h"
 #include "ipu.h"
 
@@ -193,8 +194,8 @@ void hle_sif_pump_iop(EEContext *ctx) {
         return;
     }
     if (!g_sif_cmd[1].handler) return;
-    QueryPerformanceCounter(&now);
-    if (freq.QuadPart == 0) { QueryPerformanceFrequency(&freq); next = now; }
+    now.QuadPart = moh_clock_now();
+    if (freq.QuadPart == 0) { freq.QuadPart = moh_clock_freq(); next = now; }
     if (now.QuadPart < next.QuadPart) return;
     next.QuadPart = now.QuadPart + freq.QuadPart / 94; /* SNDDRV tick rate (0x5E) */
     /* Packet in the free 256 bytes above the main thread's stack (top of EE RAM). */

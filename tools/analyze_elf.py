@@ -454,6 +454,17 @@ def main():
     print(f"  Jump tables found              : {len(tables):,}")
     print(f"  Out-of-function jump targets   : {len(closure_added):,}")
 
+    addressed = data_fptrs | lui_ptrs | extra | set(syscall_addrs) | {entry}
+    rodata = sections.get(".rodata")
+    if rodata:
+        blob = data[rodata["offset"] : rodata["offset"] + rodata["size"]]
+        in_tables = {t for _, tg in tables for t in tg}
+        for o in range(0, len(blob) - 3, 4):
+            val = struct.unpack_from("<I", blob, o)[0]
+            if val in func_starts and val not in in_tables:
+                addressed.add(val)
+    addressed |= tail_j  # reached by j: keep them as entries
+
     sorted_starts = sorted(func_starts)
     functions = []
     for idx, start in enumerate(sorted_starts):
@@ -466,6 +477,11 @@ def main():
             "size": end - start,
             "name": name,
             "is_indirect": start in data_fptrs or start == entry,
+            # direct: target of a jal. addressed: its address is stored or loaded somewhere, so it
+            # can be called through a pointer. Neither: a guess (recomp.py emits it only when no
+            # other function runs through it).
+            "direct": start in jal_targets,
+            "addressed": start in addressed,
         })
 
     print(f"Total functions partitioned      : {len(functions):,}")
@@ -476,6 +492,7 @@ def main():
         "gp": gp_val,
         "sections": sections,
         "functions": functions,
+        "jump_tables": {f"0x{jr:08X}": tg for jr, tg in tables},
     }
     out_path = os.path.join(OUT_DIR, "functions.json")
     with open(out_path, "w", encoding="utf-8") as f:

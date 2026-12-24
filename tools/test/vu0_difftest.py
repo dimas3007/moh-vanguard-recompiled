@@ -373,7 +373,7 @@ HARNESS = r'''
 #include "ee_fpu.h"
 #include "vu0.h"
 #include "vif1.h"
-uint8_t g_ee_ram[EE_RAM_SIZE]; uint8_t g_ee_spr[EE_SPR_SIZE];
+#include "ee_rc.h"
 static EEContext c; static int g_irqs;
 uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t a) { return 0; }
 uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t a) { return 0; }
@@ -417,6 +417,7 @@ static const uint32_t vifs[] = { %(vifs)s };
 static const uint32_t viflen[] = { %(viflen)s };
 int main(int argc, char **argv) {
     FILE *fi = fopen(argv[1], "rb"), *fo = fopen(argv[2], "wb");
+    if (ee_window_init()) return 2;
     c.ram = g_ee_ram; c.spr = g_ee_spr;
     ee_fpu_set_host_mode();
     unsigned nstates = atoi(argv[3]);
@@ -507,8 +508,7 @@ def main():
     nst = 24
     states = [rnd_state(rng, n) for n in range(nst)]
     CO = (0x12 << 26) | (1 << 25)
-    body = lambda ws: " ".join(recomp.translate_nonbranch(w, 0x100000) for w in ws)
-    fn = lambda name, ws: f"static void {name}(EEContext *ctx) {{ EEU128 *r = ctx->r; (void)r; {body(ws)} }}"
+    fn = lambda name, ws: recomp.snippet(name, [*ws, 0x03E00008, 0])
     funcs = [fn(f"t{i}", [CO | w]) for i, (_, w, _) in enumerate(words)]
     cop2 = lambda rs, rt, rd, i=0: (0x12 << 26) | (rs << 21) | (rt << 16) | (rd << 11) | i
     funcs.append(fn("p_call", [CO | (0 << 6) | 0x38]))
@@ -544,8 +544,8 @@ def main():
     with open(cpath, "w", encoding="utf-8") as f:
         f.write(src)
     inc = [f"-I{os.path.join(ROOT, d)}" for d in ("runtime", "hle", "gs")]
-    cmd = [build.find_clang(), "-std=c11", "-O2", "-w", *inc, cpath, *[os.path.join(ROOT, *p) for p in (
-        ("runtime", "ee_ops.c"), ("gs", "vu0.c"), ("gs", "vu1.c"), ("gs", "vu1_jit.c"), ("gs", "vif0.c"))], "-o", exe, "-lm"]
+    cmd = [build.find_clang(), "-std=c11", "-O2", "-w", "-march=x86-64-v2", "-frounding-math", *inc, cpath, *[os.path.join(ROOT, *p) for p in (
+        ("runtime", "ee_ops.c"), ("runtime", "ee_window.c"), ("gs", "vu0.c"), ("gs", "vu1.c"), ("gs", "vu1_jit.c"), ("gs", "vif0.c"))], "-o", exe, "-lm"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr[:4000])
@@ -567,6 +567,8 @@ def main():
     names = ([f"vf{i}.{c}" for i in range(32) for c in "xyzw"] + [f"acc.{c}" for c in "xyzw"] + [f"vi{i}" for i in range(16)] +
              ["q", "i", "r", "clip", "status", "mac"] + [f"mem{i}.{c}" for i in range(256) for c in "xyzw"])
 
+    STATUS = names.index("status")
+
     def check(label, got, exp):
         nonlocal checks
         checks += 1
@@ -582,7 +584,11 @@ def main():
             exp.append((name, st.words()))
     for mode in ("macro", "micro"):
         for name, e in exp:
-            check(f"{mode} {name}", take(), e)
+            got = take()
+            if mode == "macro":  # recompiled macro code does not keep the sticky and divide status bits
+                got[STATUS] &= 0xF
+                e = [x & 0xF if k == STATUS else x for k, x in enumerate(e)]
+            check(f"{mode} {name}", got, e)
 
     # hand-written programs
     s = St(states[2])

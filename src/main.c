@@ -605,7 +605,7 @@ int main(int argc, char **argv) {
     EEContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     g_crash_ctx = &ctx;
-    /* Fixed arrays: the inline accessors in ee_mem.h address them without loading ctx->ram. */
+    ee_window_init(); /* on failure the pointers stay NULL */
     ctx.ram = g_ee_ram;
     ctx.spr = g_ee_spr;
     if (!ctx.ram || !ctx.spr) {

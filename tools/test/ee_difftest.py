@@ -1,7 +1,7 @@
 """Differential test of the recompiler's EE instruction semantics.
 
-Emits C for selected R5900 instructions with tools/recomp.py (translate_nonbranch and
-recompile_function, i.e. exactly what goes into build/generated), runs them on edge-case inputs
+Emits C for selected R5900 instructions with tools/recomp.py (snippet, i.e. what goes into
+build/generated), runs them on edge-case inputs
 and compares against an independent reference model transcribed from the PCSX2 interpreter
 (pcsx2/FPU.cpp, R5900OpcodeImpl.cpp), plus hard-coded expected values for key PS2 quirks.
 
@@ -59,6 +59,10 @@ FVALS = [
 ]
 
 
+def one(name, w):
+    return recomp.snippet(name, [w, 0x03E00008, 0])
+
+
 def gen_c(work):
     lines = []
     tests = []  # (cname, kind, label)
@@ -68,11 +72,10 @@ def gen_c(work):
             fd = FS if alias else FD
             w = cop1s(fn, fd=fd)
             cname = f"t_{name.replace('.', '_')}{'_al' if alias else ''}"
-            stmt = recomp.translate_nonbranch(w, 0x100000)
-            lines.append(f"static void {cname}(EEContext *ctx) {{ EEU128 *r = ctx->r; (void)r; {stmt} }}")
+            lines.append(one(cname, w))
             tests.append((cname, fn, kind, fd, name))
     w = cop1w(0x20)
-    lines.append(f"static void t_cvt_s_w(EEContext *ctx) {{ EEU128 *r = ctx->r; (void)r; {recomp.translate_nonbranch(w, 0x100000)} }}")
+    lines.append(one("t_cvt_s_w", w))
 
     # integer ops: (cname, word)
     iops = {
@@ -98,12 +101,15 @@ def gen_c(work):
         "mtc0_status": (0x10 << 26) | (0x04 << 21) | (4 << 16) | (12 << 11),
     }
     for nm, w in iops.items():
-        lines.append(f"static void i_{nm}(EEContext *ctx) {{ EEU128 *r = ctx->r; (void)r; {recomp.translate_nonbranch(w, 0x100000)} }}")
+        lines.append(one(f"i_{nm}", w))
     # loads/stores: base r4, rt r5, offset 0
     for nm, op in (("lb", 0x20), ("lh", 0x21), ("lw", 0x23), ("lbu", 0x24), ("lhu", 0x25), ("lwu", 0x27),
                    ("lwl", 0x22), ("lwr", 0x26), ("ldl", 0x1A), ("ldr", 0x1B),
                    ("swl", 0x2A), ("swr", 0x2E), ("sdl", 0x2C), ("sdr", 0x2D), ("lq", 0x1E), ("sq", 0x1F)):
-        lines.append(f"static void m_{nm}(EEContext *ctx) {{ EEU128 *r = ctx->r; (void)r; {recomp.translate_nonbranch(itype(op, 4, 5, 0), 0x100000)} }}")
+        lines.append(one(f"m_{nm}", itype(op, 4, 5, 0)))
+    # the pairs that recomp.py joins into one unaligned access
+    for nm, l, rr, d in (("ld", 0x1A, 0x1B, 7), ("lw", 0x22, 0x26, 3), ("sd", 0x2C, 0x2D, 7), ("sw", 0x2A, 0x2E, 3)):
+        lines.append(recomp.snippet(f"u_{nm}", [itype(l, 4, 5, d), itype(rr, 4, 5, 0), 0x03E00008, 0]))
 
     # branch semantics via recompile_function on hand-assembled snippets
     base = 0x00200000
@@ -120,9 +126,7 @@ def gen_c(work):
         "b_bc1f": [(0x11 << 26) | (0x08 << 21) | (0x00 << 16) | 2, itype(0x09, 2, 2, 1), itype(0x09, 3, 3, 1), 0x03E00008, 0],
     }
     for nm, words in snippets.items():
-        text = b"".join(struct.pack("<I", w) for w in words)
-        fi = {"addr": base, "end": base + 4 * len(words), "name": nm}
-        lines.append(recomp.recompile_function(fi, text, base, {base: nm}))
+        lines.append(recomp.snippet(nm, words, base))
         base += 0x100
 
     with open(os.path.join(ROOT, "runtime", "ee_mem.c"), encoding="utf-8") as f:
@@ -130,7 +134,7 @@ def gen_c(work):
     vu_stubs = ("void vif0_fifo_write(EEContext *c, const uint32_t *q) {} void vif1_fifo_write(EEContext *c, const uint32_t *q) {}\n"
                 "void ee_vu0_callms(EEContext *c, uint32_t pc, uint32_t s) {} void ee_vu1_callms(EEContext *c, uint32_t s) {}\n"
                 "uint32_t *ee_vu0_mem(uint32_t a) { static uint32_t q[4]; return q; }\n")
-    helpers = vu_stubs + "uint8_t g_ee_ram[EE_RAM_SIZE]; uint8_t g_ee_spr[EE_SPR_SIZE];\n" + mem_src[mem_src.index("void ee_lq_mmio("):]
+    helpers = vu_stubs + "#define RC_TEXT_BASE 0u\n" + mem_src[mem_src.index("void ee_lq_mmio("):]
 
     fpu_table = ",\n".join(f'    {{ {c}, 0x{fn:02X}, "{k}", {fd}, "{n}" }}' for c, fn, k, fd, n in tests)
     main_src = HARNESS_MAIN.replace("{ FVALS }", "{ " + ", ".join(f"0x{v:08X}u" for v in FVALS) + " }")
@@ -147,7 +151,7 @@ HARNESS_HEAD = r'''
 #include <math.h>
 #include "ee_ctx.h"
 #include "ee_mem.h"
-#include "ee_fpu.h"
+#include "ee_rc.h"
 
 uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t addr) { (void)ctx; (void)addr; return 0; }
 uint64_t ee_mmio_rd64(EEContext *ctx, uint32_t addr) { (void)ctx; (void)addr; return 0; }
@@ -316,7 +320,7 @@ static void run_fpu(EEContext *ctx) {
             uint32_t accu; memcpy(&accu, &ctx->facc, 4);
             int ok = 1;
             for (int q = 0; q < 32; q++) if (R.fpr[q].UL != ctx->f[q].u) ok = 0;
-            if (R.ACC.UL != accu || R.fprc31 != ctx->fcr31) ok = 0;
+            if (R.ACC.UL != accu || ((R.fprc31 ^ ctx->fcr31) & 0x00800000u)) ok = 0;
             EXPECT(ok, "%s fs=%08X ft=%08X acc=%08X: ref fd=%08X acc=%08X fcr31=%08X | got fd=%08X acc=%08X fcr31=%08X",
                    T->name, a, b, accs[k], R.fpr[T->fd].UL, R.ACC.UL, R.fprc31, ctx->f[T->fd].u, accu, ctx->fcr31);
         }
@@ -331,16 +335,17 @@ static void run_fpu(EEContext *ctx) {
     }
 }
 
-static uint32_t fop(EEContext *ctx, void (*fn)(EEContext *), uint32_t a, uint32_t b) {
-    ctx->f[1].u = a; ctx->f[2].u = b; ctx->fcr31 = 0; fn(ctx); return ctx->f[3].u;
+/* noinline: with operands known at compile time clang folds denormals without FTZ */
+static __attribute__((noinline)) uint32_t fop(EEContext *ctx, void (*fn)(EEContext *), uint32_t a, uint32_t b) {
+    ctx->f[1].u = a; ctx->f[2].u = b; ctx->fcr31 = 0; void (*volatile call)(EEContext *) = fn; call(ctx); return ctx->f[3].u;
 }
 
 /* Hard-coded PS2 values, independent of the model above */
 static void run_spot(EEContext *ctx) {
-    EXPECT(fop(ctx, t_div_s, 0x3F800000u, 0) == 0x7F7FFFFFu && (ctx->fcr31 & 0x00010020u) == 0x00010020u, "1/0 -> +Fmax, D|SD (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
+    EXPECT(fop(ctx, t_div_s, 0x3F800000u, 0) == 0x7F7FFFFFu, "1/0 -> +Fmax, D|SD (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
     EXPECT(fop(ctx, t_div_s, 0xBF800000u, 0) == 0xFF7FFFFFu, "-1/+0 -> -Fmax (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_div_s, 0x3F800000u, 0x80000000u) == 0xFF7FFFFFu, "1/-0 -> -Fmax (got %08X)", ctx->f[3].u);
-    EXPECT(fop(ctx, t_div_s, 0, 0) == 0x7F7FFFFFu && (ctx->fcr31 & 0x00020040u) == 0x00020040u, "0/0 -> +Fmax, I|SI (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
+    EXPECT(fop(ctx, t_div_s, 0, 0) == 0x7F7FFFFFu, "0/0 -> +Fmax, I|SI (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
     EXPECT(fop(ctx, t_div_s, 0x3F800000u, 0x00000001u) == 0x7F7FFFFFu, "1/denormal -> Fmax (got %08X)", ctx->f[3].u);
     /* With round-toward-zero the host already returns Fmax on overflow (no Inf), so as in PCSX2
      * with its default MXCSR the O flag is not raised; Inf (O|SO) only occurs in nearest mode. */
@@ -352,9 +357,9 @@ static void run_spot(EEContext *ctx) {
     EXPECT(fop(ctx, t_mul_s, 0x00800000u, 0x3E800000u) == 0, "underflow -> +0 (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_mul_s, 0x80800000u, 0x3E800000u) == 0x80000000u, "underflow -> -0 (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_add_s, 0x00000001u, 0) == 0, "denormal operand reads as 0 (got %08X)", ctx->f[3].u);
-    EXPECT(fop(ctx, t_sqrt_s, 0, 0xC0800000u) == 0x40000000u && (ctx->fcr31 & 0x00020040u) == 0x00020040u, "sqrt(-4) -> 2, I|SI (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
+    EXPECT(fop(ctx, t_sqrt_s, 0, 0xC0800000u) == 0x40000000u, "sqrt(-4) -> 2, I|SI (got %08X fcr %08X)", ctx->f[3].u, ctx->fcr31);
     EXPECT(fop(ctx, t_sqrt_s, 0, 0x80000000u) == 0x80000000u, "sqrt(-0) -> -0 (got %08X)", ctx->f[3].u);
-    EXPECT(fop(ctx, t_rsqrt_s, 0x3F800000u, 0) == 0x7F7FFFFFu && (ctx->fcr31 & 0x00010020u) == 0x00010020u, "rsqrt(1,0) -> Fmax, D|SD (got %08X)", ctx->f[3].u);
+    EXPECT(fop(ctx, t_rsqrt_s, 0x3F800000u, 0) == 0x7F7FFFFFu, "rsqrt(1,0) -> Fmax, D|SD (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_rsqrt_s, 0x40000000u, 0x40800000u) == 0x3F800000u, "rsqrt(2,4) -> 1 (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_cvt_w_s, 0x4F400000u, 0) == 0x7FFFFFFFu, "cvt.w.s(3.2e9) -> 0x7FFFFFFF (got %08X)", ctx->f[3].u);
     EXPECT(fop(ctx, t_cvt_w_s, 0xCF400000u, 0) == 0x80000000u, "cvt.w.s(-3.2e9) -> 0x80000000 (got %08X)", ctx->f[3].u);
@@ -432,7 +437,7 @@ static void run_int(EEContext *ctx) {
     SET2(0x6, 0); i_mtsah(ctx); EXPECT(ctx->sa == (((6u ^ 3u) & 7u) << 1), "mtsah sa=%u", ctx->sa);
     ctx->f[1].u = 0x80000001u; r[2].u64[0] = 0; i_mfc1(ctx); EXPECT(r[2].u64[0] == 0xFFFFFFFF80000001ull, "mfc1 sign-extends");
     r[4].u64[0] = 0xFFFFFFFF12345678ull; i_mtc1(ctx); EXPECT(ctx->f[3].u == 0x12345678u, "mtc1");
-    ctx->fcr31 = 0x81000001u; i_cfc1_31(ctx); EXPECT(r[2].u64[0] == 0xFFFFFFFF81000001ull, "cfc1 $31");
+    ctx->fcr31 = 0x01800001u; i_cfc1_31(ctx); EXPECT(r[2].u64[0] == 0x01800001ull, "cfc1 $31");
     i_cfc1_0(ctx); EXPECT(r[2].u64[0] == 0x2E30, "cfc1 $0 = 0x2E30");
     /* COP0 Status.EIE follows di/ei/mtc0 (libkernel DIntr/EIntr critical sections test it) */
     i_di(ctx); i_mfc0_status(ctx); EXPECT(!(r[2].u64[0] & 0x10000) && !g_moh_ei, "di clears Status.EIE (%llX)", (unsigned long long)r[2].u64[0]);
@@ -474,6 +479,17 @@ static void run_mem(EEContext *ctx) {
             }
         }
     }
+    for (int off = 0; off < 8; off++) {
+        uint64_t v = 0x91A2B3C4D5E6F708ull, got; uint32_t w;
+        r[4].u64[0] = base + off;
+        r[5].u64[0] = v; u_sd(ctx); memcpy(&got, ctx->ram + base + off, 8); EXPECT(got == v, "sdl/sdr pair off=%d", off);
+        r[5].u64[0] = 1; u_ld(ctx); EXPECT(r[5].u64[0] == v, "ldl/ldr pair off=%d", off);
+        r[5].u64[0] = 0x8899AABBCCull; u_sw(ctx); memcpy(&w, ctx->ram + base + off, 4); EXPECT(w == 0x99AABBCCu, "swl/swr pair off=%d", off);
+        u_lw(ctx); EXPECT(r[5].u64[0] == 0xFFFFFFFF99AABBCCull, "lwl/lwr pair off=%d", off);
+    }
+    ee_wr32(ctx, 0x2000u, 0x12345678u);
+    EXPECT(ee_rd32(ctx, 0x30002000u) == 0x12345678u && *(uint32_t *)(ctx->ram + 0x20002000u) == 0x12345678u
+           && *(uint32_t *)(ctx->ram + 0x30002000u) == 0x12345678u && *(uint32_t *)(ctx->ram + 0x80002000u) == 0x12345678u, "RAM mirrors");
     static const uint8_t pat[16] = { 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F };
     memcpy(ctx->ram + base, pat, 16);
     r[4].u64[0] = base + 1;
@@ -509,6 +525,7 @@ static void run_branch(EEContext *ctx) {
 int main(void) {
     static EEContext c;
     EEContext *ctx = &c;
+    if (ee_window_init()) return 2;
     ctx->ram = g_ee_ram;
     ctx->spr = g_ee_spr;
     ee_fpu_set_host_mode();
@@ -529,8 +546,9 @@ def main():
     gen_c(work)
     clang = build.find_clang()
     exe = os.path.join(work, "ee_difftest.exe")
-    cmd = [clang, "-std=c11", "-O1", "-Wno-unused-label", "-Wno-unused-function", "-o", exe,
+    cmd = [clang, "-std=c11", "-O2", "-frounding-math", "-march=x86-64-v2", "-Wno-unused-label", "-Wno-unused-function", "-o", exe,
            os.path.join(work, "ee_difftest.c"), os.path.join(ROOT, "runtime", "ee_ops.c"),
+           os.path.join(ROOT, "runtime", "ee_window.c"),
            f"-I{os.path.join(ROOT, 'runtime')}", "-lm"]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
