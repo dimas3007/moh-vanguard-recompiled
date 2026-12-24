@@ -30,6 +30,7 @@ typedef struct {
     uint8_t  nowrite;  /* VF register both halves write: the lower write is dropped */
 } Vu1Dec;
 
+#if !defined(MOH_VU0) || !MOH_VU0 /* (VU0 includes gs/vu1.c with its own static copies) */
 /* gs/vu1.c */
 void  vu1_decode(Vu1Dec *d, uint64_t raw);
 void  vu1_xgkick(uint32_t qw_addr);
@@ -43,5 +44,6 @@ int   vu1_jit_enabled(void);
 void  vu1_jit_print_stats(void);
 extern int      g_vu1_kick_mute;       /* XGKICK in a self-check run: 1 = hash only, 2 = hash and send */
 extern uint64_t g_vu1_kick_hash;
+#endif
 
 #endif

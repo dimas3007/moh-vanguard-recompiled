@@ -51,7 +51,12 @@ typedef struct {
     uint8_t bak, bak_reg;      /* 2 = the last instruction wrote VI bak_reg (old value in J.bak) */
 } St;
 
-typedef struct Block { struct Block *next; uint32_t pc; St st; uint8_t *code; } Block;
+typedef struct Block {
+    struct Block *next; uint32_t pc; St st; uint8_t *code;
+#ifdef VUJIT_PROFILE
+    struct Block *all; uint64_t count; uint32_t pairs, bytes;
+#endif
+} Block;
 
 #define CTX_HASH 256
 typedef struct Ctx {
@@ -83,7 +88,7 @@ static uint32_t (*g_enter)(const uint8_t *code);
 static Ctx  *g_ctx[2048];
 static Exit *g_ex; static uint32_t g_nex, g_capex;
 static int g_on = -1, g_check, g_stats;
-static uint64_t g_n_runs, g_n_blocks, g_n_pairs, g_n_ctx, g_n_handoff, g_n_flush, g_n_miss, g_n_interp, g_n_bad;
+static uint64_t g_n_runs, g_n_blocks, g_n_pairs, g_n_ctx, g_n_handoff, g_n_flush, g_n_miss, g_n_interp, g_n_bad, g_n_steps;
 
 /* Block arena: freed as a whole */
 typedef struct Arena { struct Arena *next; size_t used; char data[1 << 20]; } Arena;
@@ -556,6 +561,10 @@ static void put_lanes(int ent, int r, uint32_t dest, uint32_t clean) {
 
 static int splat(int src, int lane) { int t = xtemp(); vrri(V_PERMILPS, t, 0, src, lane * 0x55); return t; }
 
+/* +-Fmax for exponent 255; integer minimum because it takes 1 cycle where minps/maxps take 4 */
+static void clamp(int r) { vrm(V_PMINSD, r, r, JM(fmax)); vrm(V_PMINUD, r, r, JM(nfmax)); }
+
+static int8_t g_i_sign;   /* sign of I if a LOI in this block set it, -1 = unknown */
 static uint8_t g_i_clean; /* I set by a LOI in this block to a value without exponent 255 */
 
 /* Result of an upper instruction in a temp register (-1: none). *clean = lanes without exponent 255 */
@@ -592,7 +601,7 @@ static int gen_upper(const Ins *in, const UpInfo *u, uint32_t *clean) {
     int kind = vuf_kind(op), src = vuf_src(op);
     if (kind == VUF_MAX || kind == VUF_MINI) { /* sign-magnitude order of the raw bits */
         if (!u->reg || !dest) return -1;
-        int a = xget((int)fs), b, nonneg = fs == 0 || (src != VUF_SRC_I && ft == 0);
+        int a = xget((int)fs), b, nonneg = fs == 0 || (src == VUF_SRC_I ? g_i_sign == 0 : ft == 0);
         uint32_t cb = 0;
         if (src == VUF_SRC_I) { b = xtemp(); vrm(V_BROADCASTSS, b, 0, GM(i_reg)); cb = g_i_clean ? 15 : 0; }
         else if (src == VUF_SRC_BC) { b = splat(xget((int)ft), (int)(op & 3u)); cb = (g_clean[ft] & (8u >> (op & 3u))) ? 15 : 0; }
@@ -652,8 +661,7 @@ static int gen_upper(const Ins *in, const UpInfo *u, uint32_t *clean) {
         if (f != r) xfree(f);
     }
     if (!need_val || !dest) return -1;
-    vrm(V_MINPS, r, r, JM(fmax)); /* never a NaN: every operand was finite */
-    vrm(V_MAXPS, r, r, JM(nfmax));
+    clamp(r);
     *clean = 15;
     return r;
 }
@@ -733,7 +741,6 @@ static void broadcast_lanes(uint32_t ft, M m, uint32_t dest) {
     vrm(V_BROADCASTSS, t, 0, m);
     put_lanes((int)ft, t, dest, 0);
 }
-static void clamp_ss(int t) { vrm(V_MINSS, t, t, JM(fmax)); vrm(V_MAXSS, t, t, JM(nfmax)); }
 
 static void gen_lower(const Ins *in, int op) {
     uint32_t lo = in->lo, ft = F_T(lo), fs = F_S(lo), fd = F_D(lo), dest = F_DEST(lo);
@@ -869,7 +876,7 @@ static void gen_lower(const Ins *in, int op) {
             c->jcc = jcc(4); c->num = a; c->den = b; c->kind = op == 0x100 + 0x3A;
             if (c->kind) vrr(V_SQRTSS, b, b, b);
             vrr(V_DIVSS, t, a, b);
-            clamp_ss(t);
+            clamp(t);
             vrm(V_MOVSS_ST, t, 0, GM(q_pending));
             c->back = g_out;
             break;
@@ -993,6 +1000,23 @@ static St state_for(uint32_t pc) {
     return s;
 }
 
+#ifdef VUJIT_PROFILE
+static Block *g_all;
+void vu1_jit_profile(void) {
+    uint64_t tot = 0, runs = 0;
+    for (Block *b = g_all; b; b = b->all) { tot += b->count * b->pairs; runs += b->count; }
+    printf("blocks run %llu, pairs %llu\n", (unsigned long long)runs, (unsigned long long)tot);
+    for (int k = 0; k < 40; k++) {
+        Block *m = NULL;
+        for (Block *b = g_all; b; b = b->all) if (!m || b->count * b->pairs > m->count * m->pairs) m = b;
+        if (!m) break;
+        printf("pc %4u n %2u bytes %5u runs %9llu share %5.2f%%\n", m->pc, m->pairs, m->bytes, (unsigned long long)m->count, 100.0 * (double)(m->count * m->pairs) / (double)tot);
+        if (k < 4) { char fn[64]; snprintf(fn, sizeof(fn), "blk%d_%u.bin", k, m->pc); FILE *f = fopen(fn, "wb"); fwrite(m->code, 1, m->bytes, f); fclose(f); }
+        m->pairs = 0;
+    }
+}
+#endif
+
 static Block *compile(Ctx *ctx, uint32_t pc, const St *st) {
     g_cur = ctx;
     /* block extent */
@@ -1022,7 +1046,11 @@ static Block *compile(Ctx *ctx, uint32_t pc, const St *st) {
     uint8_t *start = g_out, *guard = NULL;
     cache_reset();
     g_ncold = 0;
-    g_i_clean = 0;
+    g_i_clean = 0; g_i_sign = -1;
+#ifdef VUJIT_PROFILE /* count block executions (vu1_jit_profile) */
+    Block *pb = arena_alloc(sizeof(Block));
+    e8(0x48); e8(0xB8); e64((uint64_t)(uintptr_t)&pb->count); e8(0x48); e8(0xFF); e8(0x00);
+#endif
     if (g_nin) { M m = JM(steps); e8(0x81); modrm_m(5, m); e32((uint32_t)g_nin); guard = jcc(8); } /* sub steps, n; js */
 
     int cc = -1, late = 0, bak_reg = st->bak_reg, br_op = -1;
@@ -1087,6 +1115,7 @@ static Block *compile(Ctx *ctx, uint32_t pc, const St *st) {
         }
         if (in->up >> 31) {
             gmemi(GM(i_reg), in->lo);
+            g_i_sign = (int8_t)(in->lo >> 31);
             g_i_clean = (in->lo >> 23 & 0xFFu) != 0xFFu;
         }
         if (res >= 0) put_lanes(u.out == UP_ACC ? E_ACC : (int)u.reg, res, u.dest, clean);
@@ -1155,7 +1184,12 @@ static Block *compile(Ctx *ctx, uint32_t pc, const St *st) {
     }
     g_n_blocks++; g_n_pairs += (uint64_t)g_nin;
 
+#ifdef VUJIT_PROFILE
+    Block *b = pb;
+    b->count = 0; b->pairs = (uint32_t)g_nin; b->bytes = (uint32_t)(g_out - start); b->all = g_all; g_all = b;
+#else
     Block *b = arena_alloc(sizeof(Block));
+#endif
     b->pc = pc; b->st = *st; b->code = start;
     return b;
 }
@@ -1257,8 +1291,8 @@ static int jit_init(void) {
 int vu1_jit_enabled(void) { if (g_on < 0) g_on = jit_init(); return g_on; }
 
 void vu1_jit_print_stats(void) {
-    printf("[VUJIT] runs=%llu contexts=%llu blocks=%llu pairs=%llu code=%u KB misses=%llu handoffs=%llu interpreted=%llu flushes=%llu mismatches=%llu\n",
-           (unsigned long long)g_n_runs, (unsigned long long)g_n_ctx, (unsigned long long)g_n_blocks, (unsigned long long)g_n_pairs,
+    printf("[VUJIT] runs=%llu executed=%llu contexts=%llu blocks=%llu pairs=%llu code=%u KB misses=%llu handoffs=%llu interpreted=%llu flushes=%llu mismatches=%llu\n",
+           (unsigned long long)g_n_runs, (unsigned long long)g_n_steps, (unsigned long long)g_n_ctx, (unsigned long long)g_n_blocks, (unsigned long long)g_n_pairs,
            (unsigned)((g_out - g_buf) >> 10), (unsigned long long)g_n_miss, (unsigned long long)g_n_handoff, (unsigned long long)g_n_interp,
            (unsigned long long)g_n_flush, (unsigned long long)g_n_bad);
     fflush(stdout);
@@ -1324,6 +1358,7 @@ static void finish(const St *s, uint32_t stat_base) {
         for (int l = 0; l < 4; l++) { if (a[l] > x[l]) x[l] = a[l]; if (a[l] < n[l]) n[l] = a[l]; }
         memcpy(&mx, x, 16); memcpy(&mn, n, 16);
     }
+    g_n_steps += VU1_MAX_STEPS - (uint32_t)J.steps;
     if (s->q) { g_vu1.q = g_vu1.q_pending; J.di = J.q_stat; J.di_sticky |= J.q_stat; }
     if (s->p) g_vu1.p = g_vu1.p_pending;
     uint32_t mac = vuf_mac(s->nmac ? J.mac_pend[s->nmac - 1] : J.mac_vis, 15);

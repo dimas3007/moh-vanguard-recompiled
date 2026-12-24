@@ -545,7 +545,7 @@ def main():
         f.write(src)
     inc = [f"-I{os.path.join(ROOT, d)}" for d in ("runtime", "hle", "gs")]
     cmd = [build.find_clang(), "-std=c11", "-O2", "-w", *inc, cpath, *[os.path.join(ROOT, *p) for p in (
-        ("runtime", "ee_ops.c"), ("gs", "vu0.c"), ("gs", "vu1.c"), ("gs", "vif0.c"))], "-o", exe, "-lm"]
+        ("runtime", "ee_ops.c"), ("gs", "vu0.c"), ("gs", "vu1.c"), ("gs", "vu1_jit.c"), ("gs", "vif0.c"))], "-o", exe, "-lm"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr[:4000])

@@ -41,6 +41,8 @@ int main(int argc, char **argv) {
     rewind(f);
     uint8_t *all = malloc(n * REC);
     if (!all || fread(all, REC, n, f) != n) return 1;
+    uint64_t *best = calloc(n, sizeof(uint64_t)); /* fastest pass of each run: least disturbed by other processes */
+    if (!best) return 1;
     uint64_t t = 0, t1 = 0, total = 14695981039346656037ull;
     for (int p = 0; p < passes; p++) {
         for (size_t i = 0; i < n; i++) {
@@ -59,6 +61,7 @@ int main(int argc, char **argv) {
             QueryPerformanceCounter(&b);
             t += (uint64_t)(b.QuadPart - a.QuadPart);
             if (p == 0) t1 = t;
+            if (p == 0 || (uint64_t)(b.QuadPart - a.QuadPart) < best[i]) best[i] = (uint64_t)(b.QuadPart - a.QuadPart);
             if (p == 0) {
                 mix(g_vu1.mem, sizeof(g_vu1.mem));
                 mix(g_vu1.vf, sizeof(g_vu1.vf));
@@ -72,12 +75,18 @@ int main(int argc, char **argv) {
         }
     }
     LARGE_INTEGER fr;
+    uint64_t tb = 0;
+    for (size_t i = 0; i < n; i++) tb += best[i];
     QueryPerformanceFrequency(&fr);
     printf("%zu runs, hash %016llx, %.2f us/run", n, (unsigned long long)total,
            (double)t * 1e6 / (double)fr.QuadPart / (double)(n * (size_t)passes));
-    if (passes > 1) printf(" (first pass %.2f, later %.2f)", (double)t1 * 1e6 / (double)fr.QuadPart / (double)n,
-                           (double)(t - t1) * 1e6 / (double)fr.QuadPart / (double)(n * (size_t)(passes - 1)));
+    if (passes > 1) printf(" (first pass %.2f, later %.2f, fastest %.2f)", (double)t1 * 1e6 / (double)fr.QuadPart / (double)n,
+                           (double)(t - t1) * 1e6 / (double)fr.QuadPart / (double)(n * (size_t)(passes - 1)),
+                           (double)tb * 1e6 / (double)fr.QuadPart / (double)n);
     printf("\n");
     if (getenv("MOH_VU_JIT_STATS")) vu1_jit_print_stats();
+#ifdef VUJIT_PROFILE
+    vu1_jit_profile();
+#endif
     return 0;
 }
