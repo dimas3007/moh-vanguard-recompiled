@@ -350,6 +350,11 @@ static DWORD WINAPI script_driver(LPVOID param) {
             }
             uint64_t kicks = gs_get_kick_count();
             DWORD wall = GetTickCount();
+            static uint32_t last_flips = 0;
+            static double last_gs = 0, last_vu = 0, last_wk = 0;
+            uint32_t flips = gs_get_flip_count();
+            double gs_ms = 0, vu_ms = 0, wk_ms = gs_worker_cpu_ms();
+            gs_async_cpu_ms(&gs_ms, &vu_ms);
             if (last_wall) {
                 uint64_t dk = kicks - last_kicks;
                 printf("[PERF] kicks=%llu wall=%lums cpu=%llums -> %.2f kicks/s, %.2f cpu-ms/kick\n",
@@ -359,8 +364,14 @@ static DWORD WINAPI script_driver(LPVOID param) {
                        dk ? (double)(cpu - last_cpu) / (double)dk : 0.0);
                 printf("[PERF] game thread blocked on the GS worker: %llu ms in %llu waits\n",
                        (unsigned long long)((gs_wait - last_gs_wait) / 1000u), (unsigned long long)(gs_waits - last_gs_waits));
+                uint32_t df = flips - last_flips;
+                double n = df ? (double)df : 1.0;
+                printf("[PERF] flips=%u (%.2f/s), cpu-ms/flip: game %.1f, VU1 %.1f, GS %.1f, raster workers %.1f\n",
+                       df, df * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
+                       (double)(cpu - last_cpu) / n, (vu_ms - last_vu) / n, (gs_ms - last_gs) / n, (wk_ms - last_wk) / n);
             }
             last_cpu = cpu; last_kicks = kicks; last_wall = wall; last_gs_wait = gs_wait; last_gs_waits = gs_waits;
+            last_flips = flips; last_gs = gs_ms; last_vu = vu_ms; last_wk = wk_ms;
         } else if (strcmp(cmd, "peek") == 0) {
             /* peek <hex addr>: print one guest word (e.g. 4EDB10 = VBLANK count the frame
              * limiter at 0x0012ED38 waits on, 4EDB34 = VBLANKs per frame). */
@@ -385,6 +396,8 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "vurecord") == 0) {
             extern int g_vu_record; /* gs/vu1.c, output file from MOH_VU_RECORD */
             g_vu_record = atoi(arg);
+        } else if (strcmp(cmd, "gsrecord") == 0) { /* gsrecord <file> [flips]: log for tools/gsreplay.c */
+            gs_record_request(arg, n >= 3 ? hold : 10);
         } else if (strcmp(cmd, "raster") == 0) {
             gs_set_raster(atoi(arg));
         } else if (strcmp(cmd, "prof") == 0) {

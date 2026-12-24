@@ -337,6 +337,66 @@ static void gs_rec_priv(uint32_t phys, uint64_t val) {
     if (phys == 0x12000090u) fflush(f);
 }
 
+/* Recording from the middle of a run (script command "gsrecord <file> <flips>"): the log starts with
+ * an 'S' record, the drawing state and VRAM as they are right after a displayed-frame flip. Both
+ * functions below walk the same list of variables, so a log only fits gs.c versions with this list. */
+#define GS_HAS_STATE_RECORD 1
+static int gs_state_io(FILE *f, int load) {
+    static uint32_t ctx;
+    ctx = (uint32_t)(g_cx - g_ctxs);
+#define GS_ST(v) { &(v), (uint32_t)sizeof(v) }
+    const struct { void *p; uint32_t n; } st[] = {
+        GS_ST(g_vram), GS_ST(g_ctxs), GS_ST(ctx), GS_ST(g_colclamp), GS_ST(g_pabe), GS_ST(g_ta0), GS_ST(g_ta1),
+        GS_ST(g_aem), GS_ST(g_fogcol), GS_ST(g_fog), GS_ST(g_clut_cbw), GS_ST(g_clut_cou), GS_ST(g_clut_cov),
+        GS_ST(g_scanmsk), GS_ST(g_dthe), GS_ST(g_dimx), GS_ST(g_clut), GS_ST(g_clut_cbp0), GS_ST(g_clut_cbp1),
+        GS_ST(g_dbp), GS_ST(g_dbw), GS_ST(g_dpsm), GS_ST(g_dsax), GS_ST(g_dsay), GS_ST(g_sbp), GS_ST(g_sbw),
+        GS_ST(g_spsm), GS_ST(g_ssax), GS_ST(g_ssay), GS_ST(g_rrw), GS_ST(g_rrh), GS_ST(g_trx_x), GS_ST(g_trx_y),
+        GS_ST(g_prim), GS_ST(g_prmode), GS_ST(g_prmodecont), GS_ST(g_rgba), GS_ST(g_st_s), GS_ST(g_st_t),
+        GS_ST(g_st_q), GS_ST(g_uv_u), GS_ST(g_uv_v), GS_ST(g_dispfb1), GS_ST(g_dispfb2), GS_ST(g_display1),
+        GS_ST(g_display2), GS_ST(g_pmode),
+    };
+#undef GS_ST
+    uint32_t total = 0, want = 0;
+    for (size_t i = 0; i < sizeof st / sizeof st[0]; i++) total += st[i].n;
+    if (load) {
+        gs_barrier();
+        if (fread(&want, 4, 1, f) != 1 || want != total) return 0;
+    } else {
+        fputc('S', f);
+        fwrite(&total, 4, 1, f);
+    }
+    for (size_t i = 0; i < sizeof st / sizeof st[0]; i++)
+        if ((load ? fread(st[i].p, 1, st[i].n, f) : fwrite(st[i].p, 1, st[i].n, f)) != st[i].n) return 0;
+    if (load) {
+        g_cx = &g_ctxs[ctx & 1u];
+        g_clut_gen++;
+        g_vq_len = 0;
+        g_trx_active = 0;
+    }
+    return 1;
+}
+static char          g_rec_req_path[512];
+static volatile LONG g_rec_req = 0;      /* flips to record; taken by the GS thread at the next flip */
+static LONG          g_rec_left = 0;
+void gs_record_request(const char *path, int flips) {
+    snprintf(g_rec_req_path, sizeof g_rec_req_path, "%s", path);
+    InterlockedExchange(&g_rec_req, flips);
+}
+static void gs_rec_flip(void) {          /* after every flip */
+    if (g_rec_left > 0 && --g_rec_left == 0 && g_rec_f) {
+        fclose(g_rec_f); g_rec_f = NULL;
+        printf("[GS] recording finished (%llu bytes)\n", (unsigned long long)g_rec_bytes);
+    }
+    LONG n = g_rec_req ? InterlockedExchange(&g_rec_req, 0) : 0;
+    if (n <= 0 || g_rec_f) return;
+    g_rec_init = 1;
+    g_rec_f = fopen(g_rec_req_path, "wb");
+    if (!g_rec_f) { printf("[GS] cannot record to %s\n", g_rec_req_path); return; }
+    setvbuf(g_rec_f, NULL, _IOFBF, 1 << 22);
+    g_rec_cap = 4096ull << 20; g_rec_bytes = 0; g_rec_left = n;
+    gs_state_io(g_rec_f, 0);
+}
+
 void gs_init(void) {
     gs_barrier();
     if (!g_gpu_lock_init) {
@@ -458,6 +518,7 @@ void gs_priv_wr64_sync(uint32_t phys, uint64_t val) {
             } else if (g_gpu_cmd_back_cnt > 0) {
                 gs_gpu_publish_frame();
             }
+            gs_rec_flip();
             break;
         }
         case 0x120000A0u: g_display2 = val; break;
@@ -3082,6 +3143,16 @@ void gs_get_framebuffer(uint32_t *out_rgba, int *out_w, int *out_h) {
 
 uint64_t gs_get_kick_count(void) { return g_gif_kicks; }
 uint64_t gs_get_draw_count(void) { return g_draw_prims; }
+uint32_t gs_get_flip_count(void) { return g_flip_count; }
+double gs_worker_cpu_ms(void) {
+    double ms = 0;
+    for (int k = 0; k < GS_MAX_WORKERS; k++) {
+        FILETIME c, e, kt, ut;
+        if (g_worker_h[k] && GetThreadTimes(g_worker_h[k], &c, &e, &kt, &ut))
+            ms += (double)((((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) + (((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime)) / 10000.0;
+    }
+    return ms;
+}
 
 int gs_dump_fbp_ppm(const char *path, uint32_t fbp, uint32_t fbw) {
     FILE *f = fopen(path, "wb");

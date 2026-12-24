@@ -78,5 +78,11 @@ const uint32_t *gs_gpu_get_tex_pixels(uint32_t snap_id, uint32_t *out_w, uint32_
 uint64_t gs_get_kick_count(void);
 void     gs_set_raster(int on);
 uint64_t gs_get_draw_count(void);
+uint32_t gs_get_flip_count(void);
+/* Record the GIF stream of the next <flips> displayed frames for tools/gsreplay.c */
+void     gs_record_request(const char *path, int flips);
+/* CPU time (ms, cumulative) of the rasterizer workers, the GS thread and the VU1 thread */
+double   gs_worker_cpu_ms(void);
+void     gs_async_cpu_ms(double *gs_ms, double *vu_ms);
 int      gs_dump_ppm(const char *path);
 int      gs_dump_fbp_ppm(const char *path, uint32_t fbp, uint32_t fbw);

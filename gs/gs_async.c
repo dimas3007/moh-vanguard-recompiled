@@ -67,6 +67,7 @@ typedef struct {
     _Atomic int consumer_sleeps, waiters;
     SRWLOCK lock;
     CONDITION_VARIABLE cv_data, cv_space;
+    HANDLE thread;
 } Fifo;
 static Fifo g_vuq = { .lock = SRWLOCK_INIT, .cv_data = CONDITION_VARIABLE_INIT, .cv_space = CONDITION_VARIABLE_INIT };
 static Fifo g_gsq = { .lock = SRWLOCK_INIT, .cv_data = CONDITION_VARIABLE_INIT, .cv_space = CONDITION_VARIABLE_INIT };
@@ -201,7 +202,7 @@ static DWORD WINAPI fifo_thread(LPVOID param) {
 static int fifo_start(Fifo *q) {
     q->buf = (uint8_t *)VirtualAlloc(NULL, GQ_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     HANDLE h = q->buf ? CreateThread(NULL, 0, fifo_thread, q, 0, NULL) : NULL;
-    if (h) CloseHandle(h);
+    q->thread = h; /* kept open for gs_async_cpu_ms */
     return h != NULL;
 }
 
@@ -321,4 +322,14 @@ void gs_local_to_host(uint8_t *dst, uint32_t qwc) {
 void gs_async_wait_stats(uint64_t *us, uint64_t *count) {
     if (us) *us = g_wait_us;
     if (count) *count = g_waits;
+}
+
+static double thread_ms(HANDLE h) {
+    FILETIME c, e, k, u;
+    if (!h || !GetThreadTimes(h, &c, &e, &k, &u)) return 0.0;
+    return (double)((((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime)) / 10000.0;
+}
+void gs_async_cpu_ms(double *gs_ms, double *vu_ms) {
+    if (gs_ms) *gs_ms = thread_ms(g_gsq.thread);
+    if (vu_ms) *vu_ms = thread_ms(g_vuq.thread);
 }

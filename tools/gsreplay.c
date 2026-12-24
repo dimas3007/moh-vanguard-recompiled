@@ -118,6 +118,10 @@ int main(int argc, char **argv) {
         if (type == EOF) break;
         if (type == 'I') {
             gs_init();
+#ifdef GS_HAS_STATE_RECORD
+        } else if (type == 'S') { /* log started in the middle of a run (script command gsrecord) */
+            if (!gs_state_io(f, 1)) { fprintf(stderr, "state record does not fit this gs.c\n"); return 3; }
+#endif
         } else if (type == 'F' || type == 'K') {
             uint32_t n;
             if (fread(&n, 4, 1, f) != 1) break;
