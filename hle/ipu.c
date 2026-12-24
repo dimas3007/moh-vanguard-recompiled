@@ -724,7 +724,9 @@ static void out_rgb(uint8_t rgba[16][16][4], int ofm, int dte) {
 
 /* Debug: MOH_IPU_DUMP=<dir> writes the CSC output of each picture as <dir>/cscNNNN.ppm
  * (MOH_IPU_DUMP_W = picture width, default 640). A picture ends with a CSC shorter than 1023
- * macroblocks. */
+ * macroblocks. MOH_IPU_DUMP=<file>.rgb appends every picture to one file instead: 16x16 RGB24
+ * macroblocks in the order the game feeds them (column by column). tools/moviecmp.py
+ * compares that file with a reference decoder. */
 static const char *s_dump_dir;
 static int s_dump_init;
 static unsigned s_dump_mbs, s_dump_n;
@@ -747,6 +749,17 @@ static void csc_dump_flush(void) {
     const char *we = getenv("MOH_IPU_DUMP_W");
     unsigned w = (we && atoi(we) > 0) ? (unsigned)atoi(we) : 640u, mbw = w / 16u;
     unsigned mbs = s_dump_mbs < 4096u ? s_dump_mbs : 4096u, mbh = (mbs + mbw - 1u) / mbw;
+    size_t dl = strlen(s_dump_dir);
+    if (dl > 4 && !strcmp(s_dump_dir + dl - 4, ".rgb")) {
+        static FILE *rf;
+        static uint8_t rgb[4096u * 768u];
+        if (!rf) rf = fopen(s_dump_dir, "wb");
+        for (unsigned k = 0; k < mbs * 256u; k++) memcpy(rgb + k * 3u, s_dump_buf + k * 4u, 3);
+        if (rf) { fwrite(rgb, 768, mbs, rf); fflush(rf); }
+        s_dump_n++;
+        s_dump_mbs = 0;
+        return;
+    }
     char path[512];
     snprintf(path, sizeof(path), "%s/csc%04u.ppm", s_dump_dir, s_dump_n++);
     FILE *f = fopen(path, "wb");
