@@ -606,3 +606,55 @@ void hle_sceSifCallRpc(EEContext *ctx) {
 
     ctx->r[2].s64[0] = 0;
 }
+
+/* Guest debug printf (0x00412330, empty in the retail build). MOH_GAME_LOG=1 prints the text.
+ * EE GCC variadic ABI: integers in a1-a3, t0-t3, floats in f12, f14, f16, f18, then the stack. */
+void hle_debug_printf(EEContext *ctx) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MOH_GAME_LOG"); on = e && atoi(e) != 0; }
+    if (!on) return;
+    char out[1024];
+    size_t o = 0;
+    int ni = 0, nf = 0;
+    uint32_t sp = ctx->r[29].u32[0], a = ctx->r[4].u32[0];
+    const uint8_t *p;
+    while ((p = ee_ptr(ctx, a)) != NULL && *p && o + 80 < sizeof(out)) {
+        if (*p != '%') { out[o++] = (char)*p; a++; continue; }
+        char spec[24];
+        size_t n = 0;
+        spec[n++] = '%';
+        a++;
+        while ((p = ee_ptr(ctx, a)) != NULL && *p && strchr("0123456789.-+ #lh", (char)*p) && n < 16) {
+            if (*p != 'l' && *p != 'h') spec[n++] = (char)*p;
+            a++;
+        }
+        if (!p || !*p) break;
+        char c = (char)*p;
+        a++;
+        spec[n++] = c;
+        spec[n] = 0;
+        if (c == '%') { out[o++] = '%'; continue; }
+        if (strchr("feEgG", c)) {
+            float v = nf < 4 ? ctx->f[12 + nf * 2].f : 0.0f;
+            nf++;
+            o += (size_t)snprintf(out + o, 80, spec, (double)v);
+            continue;
+        }
+        const uint8_t *sa = ee_ptr(ctx, sp + (uint32_t)(ni - 7) * 8u);
+        uint32_t v = 0;
+        if (ni < 7) v = ctx->r[5 + ni].u32[0];
+        else if (sa) memcpy(&v, sa, 4);
+        ni++;
+        if (c == 's') {
+            const char *s = v ? (const char *)ee_ptr(ctx, v) : NULL;
+            size_t room = sizeof(out) - o - 1;
+            int w = snprintf(out + o, room, "%.400s", s ? s : "(null)");
+            o += (size_t)w < room ? (size_t)w : room - 1;
+        } else if (strchr("diuxXcop", c)) {
+            if (c == 'p') spec[n - 1] = 'x';
+            o += (size_t)snprintf(out + o, 80, spec, v);
+        }
+    }
+    out[o] = 0;
+    printf("[GAME] %s%s", out, (o && out[o - 1] == '\n') ? "" : "\n");
+}

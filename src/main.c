@@ -145,6 +145,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   live <file>               continue with commands appended to <file> as they arrive
  *   peek <addr>               print one guest word (hex)
  *   peekf <addr> [n]          print n guest floats
+ *   poke <addr> <value>       write one guest word (hex; RAM only)
  *   raster <0|1>              0 = skip GS drawing (fast-forward menus and loading), 1 = draw
  *   vurecord <0|1>            record VU1 run states to MOH_VU_RECORD (see gs/vu1.c)
  *   exit                      quit the process
@@ -382,6 +383,12 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 printf(" %g", v);
             }
             printf("\n");
+        } else if (strcmp(cmd, "poke") == 0) {
+            unsigned a = 0, v = 0;
+            uint8_t *p = NULL;
+            if (sscanf(line, "%*s %x %x", &a, &v) == 2) p = ee_ptr(ctx, a & ~3u);
+            if (p) memcpy(p, &v, 4);
+            printf("[POKE] %08X = %08X%s\n", a, v, p ? "" : " (failed)");
         } else if (strcmp(cmd, "vurecord") == 0) {
             extern int g_vu_record; /* gs/vu1.c, output file from MOH_VU_RECORD */
             g_vu_record = atoi(arg);

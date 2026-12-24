@@ -32,6 +32,9 @@ HLE_OVERRIDES = {
     # FX bank unload: its load (0x00367470) is stubbed, so the bank object was never built
     # and freeing its child lists reads garbage counts (crash 0x27BDFFC0 entering a level).
     0x003672F8: "hle_snd_fx_unload_noop",
+    # Debug printf, an empty stub in the retail build (about 1,000 call sites still pass their
+    # messages). MOH_GAME_LOG=1 prints them.
+    0x00412330: "hle_debug_printf",
     # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
     # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
     0x00472AAC: "hle_longjmp",
