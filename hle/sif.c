@@ -248,7 +248,10 @@ void hle_sceSifCheckStatRpc(EEContext *ctx) {
  * The real one queues SIF DMA for its own thread, which notifies SNDDRV with SIF command 0
  * (type 1: SPU2 RAM via an IOP bounce buffer and sceSdVoiceTrans; type 4: IOP RAM) and waits
  * for SNDDRV's acknowledgement. Here the data lands synchronously: memtype 8 = SPU2 RAM (sound
- * banks), 0x100 = IOP RAM. The handle stays 0 and hle_snd_dma_complete reports it done. */
+ * banks), 0x100 = IOP RAM. The 64-bit handle is {id, queue entry}: the id is (t0 << 24) | a
+ * counter from 0x005B27E0 (1..0xFFFFFF), as in the original, and entry 0 means "already done"
+ * (0x0036E3E8). The id must be above 0: the asynchronous bank loader (0x0036FC50) treats a
+ * smaller one as not transferred yet and waits forever. */
 void hle_snd_dma_enqueue(EEContext *ctx) {
     uint32_t type = ctx->r[4].u32[0], src = ctx->r[5].u32[0], dst = ctx->r[6].u32[0];
     int32_t size = (int32_t)ctx->r[7].u32[0];
@@ -267,7 +270,10 @@ void hle_snd_dma_enqueue(EEContext *ctx) {
             if (warn++ < 8) printf("[SND] unhandled transfer type=0x%X src=0x%08X dst=0x%08X size=0x%X\n", type, src, dst, (uint32_t)size);
         }
     }
-    ctx->r[2].u64[0] = 0;
+    uint32_t n = ee_rd32(ctx, 0x005B27E0u);
+    if (n == 0u) n = 1u;
+    ee_wr32(ctx, 0x005B27E0u, n + 1u > 0xFFFFFFu ? 1u : n + 1u);
+    ctx->r[2].u64[0] = (uint64_t)((ctx->r[8].u32[0] << 24) | n);
 }
 
 void hle_snd_dma_complete(EEContext *ctx) {
