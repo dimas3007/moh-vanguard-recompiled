@@ -35,7 +35,7 @@ def main():
     cmd = [clang, "-std=c11", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow",
            f"-I{os.path.join(ROOT, 'runtime')}", f"-I{os.path.join(ROOT, 'gs')}", f"-I{os.path.join(ROOT, 'hle')}",
            f'-DGS_C="{gs_c.replace(os.sep, "/")}"',
-           os.path.join(ROOT, "tools", "gsreplay.c"), "-o", out] + extra
+           os.path.join(ROOT, "tools", "gsreplay.c"), "-o", out] + extra + ["-lwinmm"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stderr)
