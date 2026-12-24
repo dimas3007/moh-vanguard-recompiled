@@ -70,6 +70,80 @@ def emit_wr_gpr_s32(reg, expr):
     return f"r[{reg}].s64[0] = (int64_t)(int32_t)({expr});"
 
 
+# MMI operations with an inline SSE2 form (runtime/ee_mmi_inline.h): (function, sa) -> expression
+# of S (rs) and T (rt). Everything else calls the interpreter in runtime/ee_mmi.c.
+MMI_INLINE = {
+    (0x08, 0x00): "_mm_add_epi32(S, T)",           # paddw
+    (0x08, 0x01): "_mm_sub_epi32(S, T)",           # psubw
+    (0x08, 0x02): "_mm_cmpgt_epi32(S, T)",         # pcgtw
+    (0x08, 0x03): "mmi_pmaxw(S, T)",               # pmaxw
+    (0x08, 0x04): "_mm_add_epi16(S, T)",           # paddh
+    (0x08, 0x05): "_mm_sub_epi16(S, T)",           # psubh
+    (0x08, 0x06): "_mm_cmpgt_epi16(S, T)",         # pcgth
+    (0x08, 0x07): "_mm_max_epi16(S, T)",           # pmaxh
+    (0x08, 0x08): "_mm_add_epi8(S, T)",            # paddb
+    (0x08, 0x09): "_mm_sub_epi8(S, T)",            # psubb
+    (0x08, 0x0A): "_mm_cmpgt_epi8(S, T)",          # pcgtb
+    (0x08, 0x12): "_mm_unpacklo_epi32(T, S)",      # pextlw
+    (0x08, 0x13): "mmi_ppacw(S, T)",               # ppacw
+    (0x08, 0x14): "_mm_adds_epi16(S, T)",          # paddsh
+    (0x08, 0x15): "_mm_subs_epi16(S, T)",          # psubsh
+    (0x08, 0x16): "_mm_unpacklo_epi16(T, S)",      # pextlh
+    (0x08, 0x17): "mmi_ppach(S, T)",               # ppach
+    (0x08, 0x18): "_mm_adds_epi8(S, T)",           # paddsb
+    (0x08, 0x19): "_mm_subs_epi8(S, T)",           # psubsb
+    (0x08, 0x1A): "_mm_unpacklo_epi8(T, S)",       # pextlb
+    (0x08, 0x1B): "mmi_ppacb(S, T)",               # ppacb
+    (0x28, 0x02): "_mm_cmpeq_epi32(S, T)",         # pceqw
+    (0x28, 0x03): "mmi_pminw(S, T)",               # pminw
+    (0x28, 0x06): "_mm_cmpeq_epi16(S, T)",         # pceqh
+    (0x28, 0x07): "_mm_min_epi16(S, T)",           # pminh
+    (0x28, 0x0A): "_mm_cmpeq_epi8(S, T)",          # pceqb
+    (0x28, 0x10): "mmi_padduw(S, T)",              # padduw
+    (0x28, 0x12): "_mm_unpackhi_epi32(T, S)",      # pextuw
+    (0x28, 0x14): "_mm_adds_epu16(S, T)",          # padduh
+    (0x28, 0x15): "_mm_subs_epu16(S, T)",          # psubuh
+    (0x28, 0x16): "_mm_unpackhi_epi16(T, S)",      # pextuh
+    (0x28, 0x18): "_mm_adds_epu8(S, T)",           # paddub
+    (0x28, 0x19): "_mm_subs_epu8(S, T)",           # psubub
+    (0x28, 0x1A): "_mm_unpackhi_epi8(T, S)",       # pextub
+    (0x28, 0x1B): "mmi_qfsrv(ctx, S, T)",          # qfsrv
+    (0x09, 0x0E): "_mm_unpacklo_epi64(T, S)",      # pcpyld
+    (0x09, 0x12): "_mm_and_si128(S, T)",           # pand
+    (0x09, 0x13): "_mm_xor_si128(S, T)",           # pxor
+    (0x09, 0x1A): "MMI_SHUFH(T, 0xC6)",            # pexeh
+    (0x09, 0x1B): "MMI_SHUFH(T, 0x1B)",            # prevh
+    (0x09, 0x1E): "_mm_shuffle_epi32(T, 0xC6)",    # pexew
+    (0x09, 0x1F): "_mm_shuffle_epi32(T, 0xC9)",    # prot3w
+    (0x29, 0x0E): "_mm_unpackhi_epi64(S, T)",      # pcpyud
+    (0x29, 0x12): "_mm_or_si128(S, T)",            # por
+    (0x29, 0x13): "mmi_not(_mm_or_si128(S, T))",   # pnor
+    (0x29, 0x1A): "MMI_SHUFH(T, 0xD8)",            # pexch
+    (0x29, 0x1B): "MMI_SHUFH(T, 0x00)",            # pcpyh
+    (0x29, 0x1E): "_mm_shuffle_epi32(T, 0xD8)",    # pexcw
+}
+MMI_SHIFTS = {  # function -> intrinsic, shift amount mask
+    0x34: ("_mm_slli_epi16", 15), 0x36: ("_mm_srli_epi16", 15), 0x37: ("_mm_srai_epi16", 15),
+    0x3C: ("_mm_slli_epi32", 31), 0x3E: ("_mm_srli_epi32", 31), 0x3F: ("_mm_srai_epi32", 31),
+}
+
+
+def translate_mmi(pc, word):
+    rs, rt, rd, sa, fn = (word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31, (word >> 6) & 31, word & 63
+    reg = lambda n: f"mmi_ld(ctx, {n})" if n else "_mm_setzero_si128()"
+    expr = None
+    if fn in MMI_SHIFTS:
+        op, mask = MMI_SHIFTS[fn]
+        expr = f"{op}({reg(rt)}, {sa & mask})"
+    elif (fn, sa) in MMI_INLINE:
+        expr = re.sub(r"\b[ST]\b", lambda m: reg(rs if m.group() == "S" else rt), MMI_INLINE[(fn, sa)])
+    elif fn == 0x18:
+        return f"mmi_mult1(ctx, {rd}, {rs}, {rt});"
+    if expr is None:
+        return f"ee_exec_mmi(ctx, 0x{pc:08X}u, 0x{word:08X}u);"
+    return f"mmi_st(ctx, {rd}, {expr});" if rd else "/* mmi op to $zero */"
+
+
 def translate_nonbranch(word, pc):
     """Translate a non-branch MIPS R5900 instruction to a single C statement string."""
     if word == 0:
@@ -249,7 +323,7 @@ def translate_nonbranch(word, pc):
 
     # MMI (op == 0x1C)
     if op == 0x1C:
-        return f"ee_exec_mmi(ctx, 0x{pc:08X}u, 0x{word:08X}u);"
+        return translate_mmi(pc, word)
 
     # Loads & Stores
     addr_expr = f"(uint32_t)(r[{rs}].u32[0] + ({simm}))"
@@ -564,6 +638,7 @@ def main():
             "#include \"ee_ctx.h\"\n",
             "#include \"ee_mem.h\"\n",
             "#include \"ee_fpu.h\"\n",
+            "#include \"ee_mmi_inline.h\"\n",
             "#include \"recomp_decls.h\"\n\n",
         ]
         for fn in chunk:
