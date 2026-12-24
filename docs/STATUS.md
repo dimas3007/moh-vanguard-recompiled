@@ -2,7 +2,7 @@
 
 ## What runs
 
-Boot, EA logo movie (with `MOH_FMV=1`), "PRESS ANY BUTTON", profile creation and loading on the
+Boot, EA logo and title movies, "PRESS ANY BUTTON", profile creation and loading on the
 emulated memory card, the main menu, difficulty select, the level 1_1 loading screens (clean
 story text), and level 1_1 itself: the "July 10, 1943 / Somewhere off the coast of Sicily"
 captions, then in-game tutorial prompts ("Press .. to Flare Chute", "Press .. to Change
@@ -65,8 +65,10 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    Before the recompiler an idle host reached 8 kicks/s on the ground, 10-14 in the plane and 27 in
    the menus; not measured on an idle host since. Measure with the `perf` script command and
    `MOH_GS_ASYNC_LOG=1` (busy and CPU time of both worker threads for every flip).
-   Movies (on by default, `MOH_FMV=0` skips them) show coloured speckle: I pictures match ffmpeg
-   exactly, but P and B pictures get their residual added twice. Cause unknown.
+   Movies are on by default (`MOH_FMV=0` skips them) and play at 30 fps with sound. The old
+   coloured speckle was a bit-reversed coded block pattern in the IPU's BDEC (residual blocks
+   landed in the wrong place). Check with `MOH_IPU_DUMP=<file>.rgb` and `tools/moviecmp.py`:
+   logo, title, attract loop and husIntro match ffmpeg within rounding (max difference 5 of 255).
 4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
    (no input) the music stream stops after about 335 s of audio time, only sparse key-on
    sounds follow, and from about 495 s the output is digital silence. The IOP side stays alive

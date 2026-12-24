@@ -29,6 +29,11 @@ typedef struct { uint32_t chcr, madr, qwc, tadr, sadr; } SprDmaChan;
 static SprDmaChan g_dma_spr[2]; /* [0] = ch8 fromSPR, [1] = ch9 toSPR */
 
 static void spr_dma_copy(EEContext *ctx, int to_spr, uint32_t madr, uint32_t sadr, uint32_t qwc) {
+    uint32_t n = qwc * 16u, m0 = madr & 0x01FFFFF0u, s0 = sadr & (EE_SPR_SIZE - 16u);
+    if (!(madr & 0x80000000u) && EE_IS_RAM(madr) && m0 + n <= EE_RAM_SIZE && s0 + n <= EE_SPR_SIZE) {
+        if (to_spr) memcpy(ctx->spr + s0, ctx->ram + m0, n); else memcpy(ctx->ram + m0, ctx->spr + s0, n);
+        return;
+    }
     for (uint32_t i = 0; i < qwc; i++) {
         uint32_t ma = (madr + i * 16u) & ~15u;
         /* MADR bit 31 selects the scratchpad for any DMA channel (PCSX2 dmaGetAddr) */
