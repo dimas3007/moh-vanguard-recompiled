@@ -116,6 +116,46 @@ void hle_ws_hud_anchor(EEContext *ctx) {
     wrf(ctx, e + 0x20u, mid + (x - mid) * s);
 }
 
+/* 0x00250448, $s2 = request: scripted text without a side anchor belongs to the centred 4:3 area. */
+void hle_ws_script_text(EEContext *ctx) {
+    uint32_t e = ctx->r[18].u32[0];
+    if (!ws_on() || (rd32(ctx, e + 0x3Cu) & 0x38u)) return;
+    wrf(ctx, e + 0x20u, rdf(ctx, e + 0x20u) + (float)rd32(ctx, SCREEN_W) * 0.5f * (1.0f - ws_scale()));
+}
+
+/* 0x002C0268 places a movie: $f22/$f21 = X/Y scale, $f23/$f24 = left/top. Movies are 4:3 pictures.
+ * Played full screen they keep their shape, with black sides; the title movie behind the main menu
+ * ($s4 = 1, stage units) is enlarged evenly like the other menu backdrops. */
+void hle_ws_movie_place(EEContext *ctx) {
+    if (!ws_on()) return;
+    float s = ws_scale();
+    if (ctx->r[20].u32[0] == 1u) {
+        ctx->f[22] /= s;
+        ctx->f[21] /= s;
+        ctx->f[23] = STAGE_W * 0.5f - (STAGE_W * 0.5f - ctx->f[23]) / s;
+        ctx->f[24] = STAGE_H * 0.5f - (STAGE_H * 0.5f - ctx->f[24]) / s;
+    } else {
+        float mid = (float)rd32(ctx, SCREEN_W) * 0.5f;
+        ctx->f[22] *= s;
+        ctx->f[23] = mid - (mid - ctx->f[23]) * s;
+    }
+}
+
+/* Entry hook of 0x00317780(player, list, line): movie subtitles. Player: +0 X offset, +8 X scale;
+ * line: +0 X of its box (integer). */
+void hle_ws_movie_text(EEContext *ctx) {
+    uint32_t p = ctx->r[4].u32[0], line = ctx->r[6].u32[0];
+    if (!ws_on() || !line) return;
+    float s = ws_scale(), x = (float)(int32_t)rd32(ctx, line);
+    wrf(ctx, p, ((float)rd32(ctx, SCREEN_W) * 0.5f - x) * (1.0f - s));
+    wrf(ctx, p + 8u, s);
+}
+
+/* 0x002A5CA8 sizes the cinematic bars for a 16:9 picture; the height is negative on wider screens. */
+void hle_ws_letterbox(EEContext *ctx) {
+    if (ctx->r[16].s32[0] < 0) ctx->r[16].u64[0] = 0;
+}
+
 /* Loading screen (0x002BF3E0): four vertices of 0x18 bytes at $a1, X at +8. The empty bar is painted
  * in the full-width background picture, so the red bar on top keeps the picture's scale; the emblem
  * keeps its shape around the same point of the picture. */
@@ -208,4 +248,23 @@ void hle_ws_menu_shape(EEContext *ctx) {
     printf("[WSM] shape=%08X mask=%u scale=(%.3f,%.3f,%.3f,%.3f) at=(%.1f,%.1f) model:", m, ctx->r[5].u32[0], f[0], f[1], f[4], f[5], f[12], f[13]);
     for (uint32_t o = 0x6Cu; o < 0x9Cu; o += 4u) printf(" %.1f", rdf(ctx, m + o));
     printf(" a=%.2f\n", rdf(ctx, 0x006327A0u));
+}
+
+/* Debug: 2D polygons, drawn by 0x0013AA90(texture, vertices, count, primitive). */
+void hle_ws_poly(EEContext *ctx) {
+    static int on = -1;
+    if (on < 0) on = moh_cfg_int("ws_log", 0);
+    if (!on) return;
+    static uint32_t seen[1024];
+    uint32_t v = ctx->r[5].u32[0], n = ctx->r[6].u32[0], h = ctx->r[31].u32[0] ^ ctx->r[4].u32[0] * 31u;
+    float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+    for (uint32_t i = 0; i < n && i < 64u; i++)
+        for (uint32_t c = 0; c < 2u; c++) {
+            float x = rdf(ctx, v + i * 0x18u + 8u + 4u * c);
+            lo[c] = fminf(lo[c], x); hi[c] = fmaxf(hi[c], x);
+        }
+    h ^= (uint32_t)(int)(lo[0] + hi[0] * 7.0f + lo[1] * 61.0f + hi[1] * 997.0f) * 2654435761u;
+    if (seen[h >> 22] == h) return;
+    seen[h >> 22] = h;
+    printf("[WSP] ra=%08X tex=%08X n=%u prim=%u x %.1f..%.1f y %.1f..%.1f\n", ctx->r[31].u32[0], ctx->r[4].u32[0], n, ctx->r[7].u32[0], lo[0], hi[0], lo[1], hi[1]);
 }

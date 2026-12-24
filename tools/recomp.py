@@ -55,12 +55,21 @@ ENTRY_HOOKS = {
     0x00291D20: "hle_ws_hud_layout",
     0x002B0F28: "hle_ws_menu_matrix",
     0x002B1870: "hle_ws_menu_shape",
+    0x00317780: "hle_ws_movie_text",
+    0x0013AA90: "hle_ws_poly",
 }
 
 # Host calls made before the instruction at an address inside a function (not in a delay slot).
 MID_HOOKS = {
     # 2D element layout: position from the screen anchor known, offset not yet added.
     0x00291FD8: "hle_ws_hud_anchor",
+    # Scripted on-screen text: absolute X just multiplied by the 2D scale.
+    0x002505D8: "hle_ws_script_text",
+    0x002506BC: "hle_ws_script_text",
+    # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop.
+    0x002C054C: "hle_ws_movie_place",
+    # Cinematic bars: height in $s0.
+    0x002A5DC8: "hle_ws_letterbox",
     # Loading screen: before the emblem and the progress bar are drawn.
     0x002BF6D4: "hle_ws_load_emblem",
     0x002BF87C: "hle_ws_load_bar",

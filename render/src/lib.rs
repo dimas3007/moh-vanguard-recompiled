@@ -60,6 +60,8 @@ pub struct GsGpuCmd {
 extern "C" {
     /// hle/input.c: 1 while the game polls the player's controls (in a level, not paused).
     fn moh_input_in_gameplay() -> i32;
+    /// hle/widescreen.c: width / height of the picture on the screen (setting aspect).
+    fn moh_aspect() -> f32;
     fn gs_set_gpu_mode(enabled: i32);
     fn gs_gpu_acquire_frame(
         out_vtx: *mut *const GsGpuVertex,
@@ -945,10 +947,11 @@ impl GpuState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            // 4:3 picture, letterboxed / pillarboxed to the window.
+            // The game draws every frame for the shape in setting aspect (hle/widescreen.c).
             let ww = self.config.width.max(1) as f32;
             let wh = self.config.height.max(1) as f32;
-            let (vw, vh) = if ww / wh > 4.0 / 3.0 { (wh * 4.0 / 3.0, wh) } else { (ww, ww * 3.0 / 4.0) };
+            let pa = unsafe { moh_aspect() };
+            let (vw, vh) = if ww / wh > pa { (wh * pa, wh) } else { (ww, ww / pa) };
             rp.set_viewport((ww - vw) * 0.5, (wh - vh) * 0.5, vw, vh, 0.0, 1.0);
             rp.set_pipeline(&soft.pipe);
             rp.set_bind_group(0, &soft.bg, &[]);
