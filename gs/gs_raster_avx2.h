@@ -22,9 +22,10 @@ GS_AVXI GsLine8 gs8_line(uint32_t row, const uint32_t *xt, int32_t x8) {
     return l;
 }
 GS_AVXI __m256i gs8_load(GsLine8 l) {
-    __m256i a = _mm256_load_si256((const __m256i *)l.p), b = _mm256_load_si256((const __m256i *)(l.p + 32));
-    __m256i t = l.odd ? _mm256_unpackhi_epi64(a, b) : _mm256_unpacklo_epi64(a, b);
-    return _mm256_permute4x64_epi64(t, 0xD8);
+    const uint8_t *p = l.p + l.odd * 8;
+    __m128d lo = _mm_loadh_pd(_mm_load_sd((const double *)p), (const double *)(p + 16));
+    __m128d hi = _mm_loadh_pd(_mm_load_sd((const double *)(p + 32)), (const double *)(p + 48));
+    return _mm256_set_m128i(_mm_castpd_si128(hi), _mm_castpd_si128(lo));
 }
 GS_AVXI void gs8_store(GsLine8 l, __m256i v) {
     uint8_t *p = l.p + l.odd * 8;

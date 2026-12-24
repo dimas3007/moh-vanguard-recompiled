@@ -28,6 +28,7 @@
 #endif
 #include GS_C
 #include <xmmintrin.h>
+#include <mmsystem.h>
 
 #ifdef GS_HAS_SYNC_NAMES /* gs.c without its asynchronous front end (gs/gs_async.c) */
 void gs_gif_feed(const uint8_t *data, uint32_t qwc) { gs_gif_feed_sync(data, qwc); }
@@ -73,6 +74,26 @@ static double ft_ms(FILETIME k, FILETIME u) {
     return (double)((((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime)) / 10000.0;
 }
 
+/* -prof <file>: sample the replay thread's instruction pointer about every millisecond and write
+ * "<rva hex> <count>" lines (build with MOH_EXTRA_CFLAGS=-g and feed them to llvm-symbolizer). */
+static HANDLE g_prof_thread;
+static volatile LONG g_prof_stop;
+static uint32_t *g_prof_hist, g_prof_len;
+static uint64_t g_prof_base;
+static DWORD WINAPI prof_main(LPVOID p) {
+    (void)p;
+    static CONTEXT c;
+    while (!g_prof_stop) {
+        Sleep(1);
+        if (SuspendThread(g_prof_thread) == (DWORD)-1) break;
+        c.ContextFlags = CONTEXT_CONTROL;
+        BOOL ok = GetThreadContext(g_prof_thread, &c);
+        ResumeThread(g_prof_thread);
+        if (ok && c.Rip - g_prof_base < g_prof_len) g_prof_hist[c.Rip - g_prof_base]++;
+    }
+    return 0;
+}
+
 static int in_list(const char *list, unsigned v) {
     if (!list) return 0;
     const char *p = list;
@@ -93,7 +114,9 @@ int main(int argc, char **argv) {
     unsigned restart = 0;
     unsigned stop = 0xFFFFFFFFu;
     const char *dump_dir = NULL, *dump_list = NULL, *vram_dir = NULL, *vram_list = NULL;
+    const char *prof = NULL;
     for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "-prof") && i + 1 < argc) { prof = argv[++i]; continue; }
         if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-stop") && i + 1 < argc) stop = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-sim") && i + 1 < argc) sim = atoi(argv[++i]);
@@ -119,6 +142,14 @@ int main(int argc, char **argv) {
 #else
     if (sim || restart) { fprintf(stderr, "-sim/-restart: not supported by this gs.c\n"); return 2; }
 #endif
+    if (prof) {
+        g_prof_base = (uint64_t)GetModuleHandle(NULL);
+        g_prof_len = 1u << 20;
+        g_prof_hist = (uint32_t *)calloc(g_prof_len, 4);
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_prof_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        timeBeginPeriod(1);
+        CreateThread(NULL, 0, prof_main, NULL, 0, NULL);
+    }
     gs_init();
     for (;;) {
         int type = fgetc(f);
@@ -183,6 +214,12 @@ int main(int argc, char **argv) {
     printf("batches=%llu serial=%llu\n", (unsigned long long)g_q_stat_barrier, (unsigned long long)g_q_stat_serial);
     { double t0 = now_ms(); gs_shutdown(); t_gs += now_ms() - t0; }
 #endif
+    if (prof) {
+        g_prof_stop = 1;
+        FILE *o = fopen(prof, "w");
+        for (uint32_t i = 0; o && i < g_prof_len; i++) if (g_prof_hist[i]) fprintf(o, "%x %u\n", i, g_prof_hist[i]);
+        if (o) fclose(o);
+    }
     FILETIME c, e, k, u;
     double main_cpu = 0, proc_cpu = 0;
     if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) main_cpu = ft_ms(k, u);
