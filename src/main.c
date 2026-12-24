@@ -8,6 +8,7 @@
 #include "ee_mem.h"
 #include "iso9660.h"
 #include "input_fps.h"
+#include "memcard.h"
 #include "gs.h"
 #include "recomp_decls.h"
 
@@ -138,6 +139,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   release <button>|all      let go of a held button (all: every button, sticks centred)
  *   stick <lx> <ly> <rx> <ry> set both analog sticks, each axis -1..1 (0 = centre;
  *                             ly -1 = forward/up, rx +1 = turn right); stays until changed
+ *   mouse <dx> <dy>           add mouse motion in counts (as the window does)
  *   dump <path.ppm>           dump the current framebuffer
  *   state                     print watchdog snapshot + threads
  *   pad                       print the game's port-0 pad record (type, state, buttons, sticks)
@@ -294,6 +296,9 @@ static DWORD WINAPI script_driver(LPVOID param) {
             }
             g_moh_fps_input.lx = lx; g_moh_fps_input.ly = ly;
             g_moh_fps_input.rx = rx; g_moh_fps_input.ry = ry;
+        } else if (strcmp(cmd, "mouse") == 0) {
+            float dx = 0, dy = 0;
+            if (sscanf(line, "%*s %f %f", &dx, &dy) == 2) { g_moh_fps_input.mouse_dx += dx; g_moh_fps_input.mouse_dy += dy; }
         } else if (strcmp(cmd, "dump") == 0) {
             gs_async_sync();
             gs_dump_ppm(arg);
@@ -611,8 +616,13 @@ int main(int argc, char **argv) {
         }
         HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
-        ctx.stop_requested = 1;
-        if (gt) { TerminateThread(gt, 0); CloseHandle(gt); }
+        /* Window closed. The game thread never returns, so end the process here, but let a memory
+         * card save finish first. TerminateProcess instead of ExitProcess: the game, VU1, GS and
+         * audio threads may hold CRT or heap locks that exit handlers would wait for. */
+        (void)gt;
+        for (int i = 0; i < 100 && hle_mc_busy(); i++) Sleep(50);
+        printf("[EXIT] window closed\n");
+        TerminateProcess(GetCurrentProcess(), 0);
     } else
 #endif
     {

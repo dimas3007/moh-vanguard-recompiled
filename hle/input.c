@@ -17,57 +17,83 @@ enum { B_SELECT = 1 << 0, B_L3 = 1 << 1, B_R3 = 1 << 2, B_START = 1 << 3, B_UP =
 /* ---- Gameplay detection and mouse look ---- */
 
 static volatile ULONGLONG g_last_player_tick = 0;
-static float g_mouse_rx = 0.0f, g_mouse_ry = 0.0f; /* right stick from the mouse for this game frame */
+static volatile LONG g_menu_polled = 0; /* a menu took input after the last player update */
 
 int moh_input_in_gameplay(void) {
     ULONGLONG t = g_last_player_tick;
-    return t != 0 && GetTickCount64() - t < 700u; /* longer than one frame on a very slow host */
+    /* The time limit covers cutscenes and loading, which poll neither; it must be longer than one
+     * frame on a very slow host. */
+    return t != 0 && !g_menu_polled && GetTickCount64() - t < 2000u;
 }
 
-/* Seconds at full deflection per mouse count. The game turns by stick * rate * frame time, so
- * stick = counts * k / frame time turns the view by the same angle at any frame rate. */
-static float mouse_k(void) {
+/* Entry hook of the menu input poll 0x002AB4E8. */
+void hle_menu_input_tick(EEContext *ctx) {
+    (void)ctx;
+    g_menu_polled = 1;
+}
+
+/* Radians per mouse count at the default look speed. */
+static float mouse_sens(void) {
     static float k = 0.0f;
     if (k == 0.0f) {
         const char *e = getenv("MOH_MOUSE_SENS");
         float s = e ? (float)atof(e) : 1.0f;
         if (!(s > 0.0f)) s = 1.0f;
-        k = 0.0006f * s;
+        k = 0.0012f * s;
     }
     return k;
 }
 
-static float mouse_axis(float *carry, float add, float scale) {
-    float v = *carry + add;
-    float want = v * scale, used = want;
-    if (used > 1.0f) used = 1.0f;
-    if (used < -1.0f) used = -1.0f;
-    v -= used / scale;
-    /* A flick faster than the stick can turn finishes over the next frames; keep at most two. */
-    float lim = 2.0f / scale;
-    if (v > lim) v = lim;
-    if (v < -lim) v = -lim;
-    *carry = v;
-    return used;
+static float g_look_yaw = 0.0f, g_look_pitch = 0.0f; /* radians still to be turned */
+static uint32_t g_look_player = 0;
+
+static float guest_f32(EEContext *ctx, uint32_t addr) {
+    float f = 0.0f;
+    const uint8_t *p = ee_ptr(ctx, addr);
+    if (p) memcpy(&f, p, 4);
+    return f;
 }
 
 /* Entry hook of the player input update 0x001EE670 (tools/recomp.py ENTRY_HOOKS).
- * $a0 = controller object, port at +4; $f12 = frame time in seconds. */
+ * $a0 = controller object with its port at +4, $a1 = player. */
 void hle_player_input_tick(EEContext *ctx) {
-    static float cx = 0.0f, cy = 0.0f;
     const uint8_t *port = ee_ptr(ctx, ctx->r[4].u32[0] + 4u);
     if (!port || *port != 0) return;
     g_last_player_tick = GetTickCount64();
-    float dt = ctx->f[12].f;
-    if (!(dt > 0.004f)) dt = 0.004f;
-    if (dt > 0.25f) dt = 0.25f;
+    g_menu_polled = 0;
+    g_look_player = ctx->r[5].u32[0];
     float dx = g_moh_fps_input.mouse_dx, dy = g_moh_fps_input.mouse_dy;
     g_moh_fps_input.mouse_dx -= dx; /* the window thread may add between the read and here */
     g_moh_fps_input.mouse_dy -= dy;
-    float scale = mouse_k() / dt;
-    g_mouse_rx = mouse_axis(&cx, dx, scale);
-    g_mouse_ry = mouse_axis(&cy, dy, scale);
+    /* The game's own scaling of the stick: the look speed option (0x001EFA80, limited to 0.2..0.9 at
+     * 0x001DC3E0, 0.3 by default) and, with the view zoomed, field of view / normal field of view. */
+    const uint8_t *gp = ee_ptr(ctx, 0x005B4290u);
+    uint32_t game = 0;
+    if (gp) memcpy(&game, gp, 4);
+    float speed = guest_f32(ctx, game + 0x28u);
+    if (!(speed > 0.2f)) speed = 0.2f;
+    if (speed > 0.9f) speed = 0.9f;
+    speed *= mouse_sens() / 0.3f;
+    float fov = guest_f32(ctx, g_look_player + 0x170u), normal = guest_f32(ctx, 0x005EF040u);
+    if (fov > 0.0f && fov < normal) speed *= fov / normal;
+    /* Motion that the game does not use this frame (view locked) is dropped, not saved up. */
+    g_look_yaw = -dx * speed;
+    g_look_pitch = -dy * speed;
 }
+
+/* Entry hooks of the yaw (0x001DBB58) and pitch (0x001DBEB0) integrators: angle += $f12 * frame
+ * time, limits applied by the game. The mouse is added here because the stick path has a response
+ * curve and smoothing. Only the regular look update (return address inside 0x001DC018, after its
+ * "view locked" exit) takes it. */
+static void add_look(EEContext *ctx, uint32_t ret, float *pending) {
+    uint32_t player = ctx->r[4].u32[0];
+    if (*pending == 0.0f || ctx->r[31].u32[0] != ret || player != g_look_player) return;
+    float dt = guest_f32(ctx, player + 0x210u) / 60.0f;
+    if (dt > 0.0f) ctx->f[12].f += *pending / dt;
+    *pending = 0.0f;
+}
+void hle_look_yaw(EEContext *ctx) { add_look(ctx, 0x001DC494u, &g_look_yaw); }
+void hle_look_pitch(EEContext *ctx) { add_look(ctx, 0x001DC4A0u, &g_look_pitch); }
 
 /* ---- XInput gamepad ---- */
 
@@ -163,7 +189,6 @@ void moh_input_merge(uint32_t ui_state, MohPadState *out) {
     int playing = moh_input_in_gameplay();
     MohPadState gp;
     poll_gamepad(&gp);
-    if (!playing) g_mouse_rx = g_mouse_ry = 0.0f;
 
     uint16_t b = in->pad_buttons;
     /* Keyboard Enter (START) also confirms outside gameplay: CIRCLE ("Yes") in the Yes/No dialogue
@@ -175,7 +200,7 @@ void moh_input_merge(uint32_t ui_state, MohPadState *out) {
     out->buttons = (uint16_t)(b | gp.buttons);
     out->lx = clamp1(in->lx + gp.lx);
     out->ly = clamp1(in->ly + gp.ly);
-    out->rx = clamp1(in->rx + gp.rx + g_mouse_rx);
-    out->ry = clamp1(in->ry + gp.ry + g_mouse_ry);
+    out->rx = clamp1(in->rx + gp.rx);
+    out->ry = clamp1(in->ry + gp.ry);
     input_log(out, playing);
 }

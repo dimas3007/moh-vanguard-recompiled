@@ -1131,23 +1131,29 @@ const PAD_CIRCLE: u16 = 1 << 13;
 const PAD_CROSS: u16 = 1 << 14;
 const PAD_SQUARE: u16 = 1 << 15;
 
-/// Keyboard -> pad button. WASD always drive the left stick; with the cursor free (menus) they
-/// also press the D-pad. The game uses TRIANGLE for "Back" in its menus.
-///   Space: CROSS       C, Left Ctrl: SQUARE    R: R2          E: TRIANGLE     F, Q: CIRCLE
-///   G: L2              V: R3                   Left Shift: L3 Tab: SELECT     1-4: D-pad
-///   Enter, P: START    Escape: START in gameplay, TRIANGLE (Back) in menus    Backspace: TRIANGLE
-///   Arrows: D-pad in menus, right stick (look) when the mouse is captured.
+/// Keyboard -> pad button, for the game's default controller layout: L1 aim, R1 fire, L2/L3
+/// sprint, R2 grenade, R3 melee, CROSS reload/use, SQUARE crouch, TRIANGLE jump, CIRCLE change
+/// weapon, START pause. In menus CROSS is OK and TRIANGLE is Back.
+/// WASD always drive the left stick; with the cursor free (menus) they also press the D-pad.
 fn key_bit(code: KeyCode, captured: bool) -> u16 {
+    if captured {
+        match code {
+            KeyCode::Space => return PAD_TRIANGLE,
+            KeyCode::Escape => return PAD_START,
+            KeyCode::KeyR | KeyCode::KeyE | KeyCode::KeyF => return PAD_CROSS,
+            KeyCode::KeyC | KeyCode::ControlLeft => return PAD_SQUARE,
+            KeyCode::KeyQ => return PAD_CIRCLE,
+            _ => {}
+        }
+    }
     match code {
         KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyP => PAD_START,
         KeyCode::Tab => PAD_SELECT,
         KeyCode::Space => PAD_CROSS,
+        KeyCode::Escape | KeyCode::Backspace => PAD_TRIANGLE,
+        KeyCode::KeyC => PAD_CIRCLE,
         KeyCode::KeyR => PAD_SQUARE,
-        KeyCode::KeyC | KeyCode::ControlLeft | KeyCode::Backspace => PAD_CIRCLE,
-        KeyCode::Escape => PAD_CIRCLE,
-        KeyCode::KeyE | KeyCode::KeyF => PAD_TRIANGLE,
         KeyCode::KeyG => PAD_R2,
-        KeyCode::KeyQ => PAD_L2,
         KeyCode::ShiftLeft => PAD_L3,
         KeyCode::KeyV => PAD_R3,
         KeyCode::Digit1 => PAD_UP,
@@ -1302,8 +1308,8 @@ impl ApplicationHandler for MohApp {
                         MouseScrollDelta::PixelDelta(p) => p.y as f32,
                     };
                     if dy.abs() > 0.01 {
-                        // Menu mode: D-pad up/down. FPS mode: TRIANGLE (switch weapon).
-                        let bit = if self.mouse_captured { PAD_TRIANGLE }
+                        // Menu mode: D-pad up/down. FPS mode: CIRCLE (change weapon).
+                        let bit = if self.mouse_captured { PAD_CIRCLE }
                                   else if dy > 0.0 { PAD_UP } else { PAD_DOWN };
                         self.pulse(bit);
                     }
@@ -1320,7 +1326,7 @@ impl ApplicationHandler for MohApp {
                         let bit: u16 = match button {
                             MouseButton::Left => PAD_R1,    // fire
                             MouseButton::Right => PAD_L1,   // aim down sights
-                            MouseButton::Back => PAD_L2,
+                            MouseButton::Back => PAD_R3,    // melee
                             MouseButton::Forward => PAD_R2, // grenade
                             _ => 0,
                         };

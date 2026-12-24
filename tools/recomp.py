@@ -45,6 +45,11 @@ ENTRY_HOOKS = {
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
     # The host uses it to capture the mouse and to hand over one frame of mouse motion.
     0x001EE670: "hle_player_input_tick",
+    # View angle integrators of the player: the mouse is added here.
+    0x001DBB58: "hle_look_yaw",
+    0x001DBEB0: "hle_look_pitch",
+    # Menu input poll (front end, pause menu, dialogues).
+    0x002AB4E8: "hle_menu_input_tick",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
