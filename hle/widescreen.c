@@ -18,6 +18,9 @@
 #define GAME_PTR   0x005B4290u
 #define WIDE_FLAG  0x9B74u
 #define SCREEN_W   0x005B2684u
+#define MENU_MATRIX 0x006327C0u /* 4x4, row vectors, shape to stage */
+#define STAGE_W    854.0f
+#define STAGE_H    480.0f
 #define SCREEN_H   0x005B2688u
 #define SCALE_X    0x005B268Cu
 #define SCALE_Y    0x005B2690u
@@ -99,4 +102,110 @@ void hle_ws_set_display(EEContext *ctx) {
 void hle_ws_menu_view(EEContext *ctx) {
     float sx = rdf(ctx, SCALE_X);
     if (ws_on() && sx > 0.0f) ctx->f[12].f += (float)rd32(ctx, SCREEN_W) * 0.5f / sx - 320.0f;
+}
+
+/* Called in the 2D element layout 0x00291D20 (tools/recomp.py MID_HOOKS) with $s0 = element, +0x20
+ * its X from the screen anchor. Side anchors keep HUD elements at their side; a row as wide as the
+ * 4:3 screen (pause menu options) is a menu and is centred as a whole instead. */
+void hle_ws_hud_anchor(EEContext *ctx) {
+    uint32_t e = ctx->r[16].u32[0], side = rd32(ctx, e + 0x4Cu) & 0x38u;
+    float s = ws_scale(), width = rdf(ctx, e + 0x3Cu);
+    if (!ws_on() || rd32(ctx, e) != 0u || (side != 8u && side != 0x10u) || width < 480.0f) return;
+    float x = rdf(ctx, e + 0x20u), mid = (float)rd32(ctx, SCREEN_W) * 0.5f;
+    if (side == 0x10u) x -= width * (1.0f - s); /* the 4:3 position */
+    wrf(ctx, e + 0x20u, mid + (x - mid) * s);
+}
+
+/* Loading screen (0x002BF3E0): four vertices of 0x18 bytes at $a1, X at +8. The empty bar is painted
+ * in the full-width background picture, so the red bar on top keeps the picture's scale; the emblem
+ * keeps its shape around the same point of the picture. */
+void hle_ws_load_emblem(EEContext *ctx) {
+    if (!ws_on()) return;
+    uint32_t v = ctx->r[5].u32[0];
+    float s = ws_scale(), lo = rdf(ctx, v + 8u), hi = lo;
+    for (int i = 1; i < 4; i++) {
+        float x = rdf(ctx, v + (uint32_t)i * 0x18u + 8u);
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+    }
+    float mid = (lo + hi) * 0.5f;
+    for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 8u, rdf(ctx, v + i * 0x18u + 8u) + mid / s - mid);
+}
+void hle_ws_load_bar(EEContext *ctx) {
+    if (!ws_on()) return;
+    uint32_t v = ctx->r[5].u32[0];
+    for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 8u, rdf(ctx, v + i * 0x18u + 8u) / ws_scale());
+}
+
+/* Debug: MOH_WS_LOG=1 prints the layout of each HUD element when it changes. */
+void hle_ws_hud_layout(EEContext *ctx) {
+    static int on = -1;
+    if (on < 0) on = moh_cfg_int("ws_log", 0);
+    if (!on) return;
+    static uint32_t seen[4096][2];
+    uint32_t e = ctx->r[4].u32[0];
+    uint32_t h = rd32(ctx, e + 0x20u) * 31u ^ rd32(ctx, e + 0x24u) ^ rd32(ctx, e + 0x3Cu) * 7u ^ rd32(ctx, e + 0x4Cu) * 131u ^ rd32(ctx, e + 0x74u) * 65537u ^ rd32(ctx, e + 0x10u);
+    uint32_t *s = seen[(e >> 4) & 4095u];
+    if (s[0] == e && s[1] == h) return;
+    s[0] = e; s[1] = h;
+    printf("[WS] el=%08X vt=%08X ra=%08X parent=%08X off=(%.1f,%.1f) pos=(%.1f,%.1f) size=(%.1f,%.1f) pf=%X sf=%X dirty=%X crc=%08X\n",
+           e, rd32(ctx, e + 0xB0u), ctx->r[31].u32[0], rd32(ctx, e), rdf(ctx, e + 0x10u), rdf(ctx, e + 0x14u), rdf(ctx, e + 0x20u), rdf(ctx, e + 0x24u),
+           rdf(ctx, e + 0x3Cu), rdf(ctx, e + 0x40u), rd32(ctx, e + 0x48u), rd32(ctx, e + 0x4Cu), rd32(ctx, e + 0x74u), rd32(ctx, e + 0x30u));
+}
+
+/* Menu shapes. The Flash stage is 854x480, already 16:9, and the PS2 shows its middle 640x448. Text and
+ * buttons were laid out for that middle part, and the cloud pictures only cover it. Pictures of
+ * about the 4:3 size are enlarged evenly around the stage centre until they fill the screen; the
+ * full-stage plain covers (fades) are widened when the screen is wider than the stage. */
+static uint32_t s_matrix[16];
+static int s_matrix_changed;
+
+/* Entry hook of 0x002B0F28: the menus set the next shape's matrix. */
+void hle_ws_menu_matrix(EEContext *ctx) { (void)ctx; s_matrix_changed = 0; }
+
+static void menu_cover(EEContext *ctx, uint32_t model) {
+    float m[16], lo[2], hi[2];
+    if (s_matrix_changed)
+        for (uint32_t i = 0; i < 16u; i++) wr32(ctx, MENU_MATRIX + 4u * i, s_matrix[i]);
+    s_matrix_changed = 0;
+    for (uint32_t i = 0; i < 16u; i++) {
+        s_matrix[i] = rd32(ctx, MENU_MATRIX + 4u * i);
+        m[i] = rdf(ctx, MENU_MATRIX + 4u * i);
+    }
+    for (uint32_t c = 0; c < 2u; c++) { /* bounding box, model +0x6C and +0x7C, on the stage */
+        float x0 = rdf(ctx, model + 0x6Cu) * m[c], x1 = rdf(ctx, model + 0x7Cu) * m[c];
+        float y0 = rdf(ctx, model + 0x70u) * m[4u + c], y1 = rdf(ctx, model + 0x80u) * m[4u + c];
+        lo[c] = fminf(x0, x1) + fminf(y0, y1) + m[12u + c];
+        hi[c] = fmaxf(x0, x1) + fmaxf(y0, y1) + m[12u + c];
+    }
+    float w = hi[0] - lo[0], shown = 640.0f / ws_scale(), k[2] = { 1.0f, 1.0f };
+    if (hi[1] - lo[1] < 440.0f || fabsf(lo[0] + hi[0] - STAGE_W) > 40.0f) return;
+    if (w > 630.0f && w < 720.0f) k[0] = k[1] = 1.0f / ws_scale();
+    else if (w > 840.0f && w < shown + 8.0f) k[0] = (shown + 8.0f) / w;
+    else return;
+    for (uint32_t c = 0; c < 2u; c++) {
+        float mid = c ? STAGE_H * 0.5f : STAGE_W * 0.5f;
+        wrf(ctx, MENU_MATRIX + 4u * c, m[c] * k[c]);
+        wrf(ctx, MENU_MATRIX + 0x10u + 4u * c, m[4u + c] * k[c]);
+        wrf(ctx, MENU_MATRIX + 0x30u + 4u * c, (m[12u + c] - mid) * k[c] + mid);
+    }
+    s_matrix_changed = 1;
+}
+
+/* Entry hook of 0x002B1870(shape, mask): draw one shape. MOH_WS_LOG=1 lists them. */
+void hle_ws_menu_shape(EEContext *ctx) {
+    if (ws_on()) menu_cover(ctx, ctx->r[4].u32[0]);
+    static int on = -1;
+    if (on < 0) on = moh_cfg_int("ws_log", 0);
+    if (!on) return;
+    static uint32_t seen[1024];
+    uint32_t m = ctx->r[4].u32[0], h = m;
+    float f[24];
+    for (int i = 0; i < 16; i++) { f[i] = rdf(ctx, MENU_MATRIX + 4u * (uint32_t)i); }
+    for (int i = 0; i < 16; i++) h = h * 16777619u ^ rd32(ctx, MENU_MATRIX + 4u * (uint32_t)i);
+    if (seen[h & 1023u] == h) return;
+    seen[h & 1023u] = h;
+    printf("[WSM] shape=%08X mask=%u scale=(%.3f,%.3f,%.3f,%.3f) at=(%.1f,%.1f) model:", m, ctx->r[5].u32[0], f[0], f[1], f[4], f[5], f[12], f[13]);
+    for (uint32_t o = 0x6Cu; o < 0x9Cu; o += 4u) printf(" %.1f", rdf(ctx, m + o));
+    printf(" a=%.2f\n", rdf(ctx, 0x006327A0u));
 }

@@ -52,6 +52,18 @@ ENTRY_HOOKS = {
     0x00130880: "hle_ws_fov",
     0x00130580: "hle_ws_perspective",
     0x002B2F68: "hle_ws_menu_view",
+    0x00291D20: "hle_ws_hud_layout",
+    0x002B0F28: "hle_ws_menu_matrix",
+    0x002B1870: "hle_ws_menu_shape",
+}
+
+# Host calls made before the instruction at an address inside a function (not in a delay slot).
+MID_HOOKS = {
+    # 2D element layout: position from the screen anchor known, offset not yet added.
+    0x00291FD8: "hle_ws_hud_anchor",
+    # Loading screen: before the emblem and the progress bar are drawn.
+    0x002BF6D4: "hle_ws_load_emblem",
+    0x002BF87C: "hle_ws_load_bar",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
@@ -489,6 +501,9 @@ def recompile_function(fn_info, text, text_base, known_funcs):
     while pc < end:
         if pc in labels:
             lines.append(f"L_{pc:08X}:;")
+        if pc in MID_HOOKS:
+            lines.insert(0, f"void {MID_HOOKS[pc]}(EEContext *ctx);")
+            lines.append(f"    {MID_HOOKS[pc]}(ctx);")
         if pc in TRACE_ADDRS:
             lines.append(f'    {{ extern int printf(const char *, ...); printf("[TRACE] pc=0x{pc:08X} a0=0x%08X v0=0x%08X v1=0x%08X s0=0x%08X s2=0x%08X ra=0x%08X\\n", '
                          f'r[4].u32[0], r[2].u32[0], r[3].u32[0], r[16].u32[0], r[18].u32[0], r[31].u32[0]); }}')
