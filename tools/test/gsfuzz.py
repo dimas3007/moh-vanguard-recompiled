@@ -328,6 +328,22 @@ class Gen:
         self.ad(0x53, 3)
         return fb, 8, fp
 
+    def scene_blocks(self):
+        """Column-aligned uploads in every format (the fast path), whole, split and cut short."""
+        r = self.r
+        for _ in range(r.randrange(8, 20)):
+            psm = r.choice(TEXPSM)
+            bw = r.choice([1, 2, 3, 4, 8, 10])
+            w = r.choice([8, 16, 32, 48, 64, 96, 128, 256])
+            h = r.choice([2, 4, 6, 8, 16, 34, 64, 130])
+            self.upload(r.randrange(0x4000), bw, psm, r.choice([0, 0, 8, 16, 32, 64]), r.choice([0, 0, 2, 4, 8, 12]),
+                        w, h, self.flush if r.random() < 0.4 else None)
+            if r.random() < 0.2:  # leaves the transfer unfinished
+                self.ad(0x52, w | ((h + 4) << 32)); self.ad(0x53, 0)
+                self.image(r.randbytes(16 * r.randrange(1, 40)))
+        self.ad(0x53, 3)
+        return r.choice(self.pages), 10, 0
+
     def scene_long(self):
         """No barrier for thousands of state changes / commands: queue and arena limits."""
         r = self.r
@@ -367,7 +383,7 @@ class Gen:
     def run(self, flips, only=""):
         self.begin()
         r = self.r
-        sc = [self.scene_world] * 4 + [self.scene_formats] * 5 + [self.scene_rtt] * 5 + [self.scene_upload] * 4 + [self.scene_wrap] * 2
+        sc = [self.scene_world] * 4 + [self.scene_formats] * 5 + [self.scene_rtt] * 5 + [self.scene_upload] * 4 + [self.scene_blocks] * 2 + [self.scene_wrap] * 2
         if only:
             sc = [getattr(self, "scene_" + n) for n in only.split(",")]
         kinds = []

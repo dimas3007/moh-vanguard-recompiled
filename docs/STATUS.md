@@ -61,7 +61,7 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 3. Speed: about 8 kicks/s on the ground in level 1_1 and 10-14 in the plane (idle host, headless);
    menus 27. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses
    bands. The game thread mostly waits for them; the VU1 interpreter is the slowest stage.
-   Measure with the `perf` script command.
+   Measure with the `perf` script command (CPU ms per displayed frame of every stage).
    Movies (on by default, `MOH_FMV=0` skips them) show coloured speckle: I pictures match ffmpeg
    exactly, but P and B pictures get their residual added twice. Cause unknown.
 4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
@@ -72,6 +72,25 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    stays in the parachute drop, with no world), not the audio pipeline; not confirmed.
 5. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
    the copies inside the `.VIV` archives, so this is expected, not missing data.
+
+## GS rasterizer speed
+
+- `gs/gs_raster_avx2.h` (included by `gs/gs.c`) draws triangles and sprites eight pixels at a time and
+  writes texture uploads a 64-byte column at a time. It is bit-identical to the scalar loops, which
+  remain for CPUs without AVX2, 16-bit frame/Z buffers, dithering, lines, points and primitives that
+  sample their own output. `MOH_GS_SIMD=0` turns it off.
+- A strip shares one `gs_setup_draw`, one state snapshot and one marking of its texture pages; each
+  queued primitive carries a mask of the workers that own rows of it.
+- Record a level scene with the script command `gsrecord <file> [flips]` (the log starts with the full
+  GS state, so a dozen frames are enough) and replay it with `tools/gsreplay.py`. `-cmp` with
+  `MOH_GS_THREADS=0` finds the first primitive the two rasterizers draw differently, `-noraster` times the
+  serial part alone, `-prof <file>` samples the replay thread.
+- Ground scene of level 1_1 (about 27,000 triangles, 3.3 M pixels, 4 MB of texture uploads per frame),
+  i3-10105F, 4 workers, busy host, best of 7: 106 ms per frame before, about 26 after; total CPU
+  time per frame about 390 ms before, 108 after. The rest is spread over texturing, depth test and span
+  setup; the serial part (parsing, uploads, CLUTs, vertices) is about 10 ms.
+- Other settings: `MOH_GS_THREADS` (workers), `MOH_GS_SPIN` (idle spins before a worker sleeps),
+  `MOH_GS_MAX_FLIPS` (frames the game may run ahead, default 1).
 
 ## VU0
 
