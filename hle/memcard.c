@@ -358,6 +358,11 @@ static int mc_get_dir(EEContext *ctx, int port, const char *name, int flags, int
     return n;
 }
 
+int hle_mc_busy(void) {
+    for (int i = 0; i < MC_MAX_FD; i++) if (g_mc_fd[i].fp) return 1;
+    return 0;
+}
+
 static int mc_alloc_fd(void) {
     for (int i = 0; i < MC_MAX_FD; i++) if (!g_mc_fd[i].fp) return i;
     return -1;

@@ -32,37 +32,14 @@ static inline uint8_t clamp_stick(float v) {
 /* Called at 100 Hz from kernel tick thread to inject live PC Keyboard + Mouse FPS controls
  * into DualShock 2 PADMAN DMA buffers (both double-buffered 128-byte slots). */
 void hle_pad_refresh(EEContext *ctx) {
-    /* Convert accumulated raw mouse delta into smooth right-stick aim and decay */
-    float dx = g_moh_fps_input.mouse_dx;
-    float dy = g_moh_fps_input.mouse_dy;
-    g_moh_fps_input.mouse_dx *= 0.25f;
-    g_moh_fps_input.mouse_dy *= 0.25f;
-    /* rx/ry hold the direct right-stick value (script "stick", arrow-key look); mouse motion
-     * adds on top. Not written back, so a held stick value is not overwritten each tick. */
-    float rx = g_moh_fps_input.rx + dx * 0.08f;
-    float ry = g_moh_fps_input.ry + dy * 0.08f;
-    if (rx < -1.0f) rx = -1.0f;
-    if (rx >  1.0f) rx =  1.0f;
-    if (ry < -1.0f) ry = -1.0f;
-    if (ry >  1.0f) ry =  1.0f;
-
-    uint16_t raw_btns = g_moh_fps_input.pad_buttons;
-    /* Context-aware Enter (START bit 3):
-     * - In Yes/No dialogue (ui_state == 12 @ 0x004F0654): Enter acts as CIRCLE ("Yes")!
-     * - In normal menus (ui_state != 12 && ui_state != 0): Enter acts as CROSS ("OK") + START! */
-    if (raw_btns & (1u << 3)) {
-        uint32_t ui_st = ee_rd32(ctx, 0x004F0654u);
-        if (ui_st == 12u) {
-            raw_btns = (uint16_t)((raw_btns & ~(1u << 14)) | (1u << 13));
-        } else {
-            raw_btns |= (1u << 14);
-        }
-    }
+    MohPadState st;
+    moh_input_merge(&st);
+    uint16_t raw_btns = st.buttons;
     uint16_t btns = (uint16_t)(~raw_btns);
-    uint8_t  lx_b = clamp_stick(g_moh_fps_input.lx);
-    uint8_t  ly_b = clamp_stick(g_moh_fps_input.ly);
-    uint8_t  rx_b = clamp_stick(rx);
-    uint8_t  ry_b = clamp_stick(ry);
+    uint8_t  lx_b = clamp_stick(st.lx);
+    uint8_t  ly_b = clamp_stick(st.ly);
+    uint8_t  rx_b = clamp_stick(st.rx);
+    uint8_t  ry_b = clamp_stick(st.ry);
 
     for (int port = 0; port < 2; port++) {
         uint32_t addr = g_pad_dma_buf[port];
@@ -296,15 +273,6 @@ void hle_snd_dma_enqueue(EEContext *ctx) {
 void hle_snd_dma_complete(EEContext *ctx) {
     (void)ctx;
     ctx->r[2].s64[0] = 1; /* EA Sound 9 async IOP->SPU2 transfer complete */
-}
-
-void hle_snd_fx_noop(EEContext *ctx) {
-    (void)ctx;
-    ctx->r[2].s64[0] = 0; /* EA Sound 9 DSP FX init stubbed cleanly */
-}
-
-void hle_snd_fx_unload_noop(EEContext *ctx) {
-    ctx->r[2].s64[0] = 0; /* Pairs with hle_snd_fx_noop: nothing was loaded, nothing to free */
 }
 
 /* RPC call statistics per (client data, server id, function), printed with the syscall stats
@@ -605,4 +573,56 @@ void hle_sceSifCallRpc(EEContext *ctx) {
     }
 
     ctx->r[2].s64[0] = 0;
+}
+
+/* Guest debug printf (0x00412330, empty in the retail build). MOH_GAME_LOG=1 prints the text.
+ * EE GCC variadic ABI: integers in a1-a3, t0-t3, floats in f12, f14, f16, f18, then the stack. */
+void hle_debug_printf(EEContext *ctx) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MOH_GAME_LOG"); on = e && atoi(e) != 0; }
+    if (!on) return;
+    char out[1024];
+    size_t o = 0;
+    int ni = 0, nf = 0;
+    uint32_t sp = ctx->r[29].u32[0], a = ctx->r[4].u32[0];
+    const uint8_t *p;
+    while ((p = ee_ptr(ctx, a)) != NULL && *p && o + 80 < sizeof(out)) {
+        if (*p != '%') { out[o++] = (char)*p; a++; continue; }
+        char spec[24];
+        size_t n = 0;
+        spec[n++] = '%';
+        a++;
+        while ((p = ee_ptr(ctx, a)) != NULL && *p && strchr("0123456789.-+ #lh", (char)*p) && n < 16) {
+            if (*p != 'l' && *p != 'h') spec[n++] = (char)*p;
+            a++;
+        }
+        if (!p || !*p) break;
+        char c = (char)*p;
+        a++;
+        spec[n++] = c;
+        spec[n] = 0;
+        if (c == '%') { out[o++] = '%'; continue; }
+        if (strchr("feEgG", c)) {
+            float v = nf < 4 ? ctx->f[12 + nf * 2].f : 0.0f;
+            nf++;
+            o += (size_t)snprintf(out + o, 80, spec, (double)v);
+            continue;
+        }
+        const uint8_t *sa = ee_ptr(ctx, sp + (uint32_t)(ni - 7) * 8u);
+        uint32_t v = 0;
+        if (ni < 7) v = ctx->r[5 + ni].u32[0];
+        else if (sa) memcpy(&v, sa, 4);
+        ni++;
+        if (c == 's') {
+            const char *s = v ? (const char *)ee_ptr(ctx, v) : NULL;
+            size_t room = sizeof(out) - o - 1;
+            int w = snprintf(out + o, room, "%.400s", s ? s : "(null)");
+            o += (size_t)w < room ? (size_t)w : room - 1;
+        } else if (strchr("diuxXcop", c)) {
+            if (c == 'p') spec[n - 1] = 'x';
+            o += (size_t)snprintf(out + o, 80, spec, v);
+        }
+    }
+    out[o] = 0;
+    printf("[GAME] %s%s", out, (o && out[o - 1] == '\n') ? "" : "\n");
 }

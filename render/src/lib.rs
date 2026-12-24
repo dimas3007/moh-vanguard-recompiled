@@ -58,6 +58,8 @@ pub struct GsGpuCmd {
 }
 
 extern "C" {
+    /// hle/input.c: 1 while the game polls the player's controls (in a level, not paused).
+    fn moh_input_in_gameplay() -> i32;
     fn gs_set_gpu_mode(enabled: i32);
     fn gs_gpu_acquire_frame(
         out_vtx: *mut *const GsGpuVertex,
@@ -1098,12 +1100,13 @@ struct MohApp {
     keys_wasd: [bool; 4],
     keys_look: [bool; 4],
     mouse_captured: bool,
+    /// F1 or middle click gave the cursor back during gameplay: no automatic capture until the
+    /// next pause or menu.
+    cursor_freed: bool,
+    focused: bool,
     fullscreen: bool,
-    cursor_norm: (f32, f32),
-    win_size: (f32, f32),
     wheel_pulse_frames: u8,
     wheel_bit: u16,
-    left_click_bits: u16,
 }
 
 // DualShock 2 button bits as used by MohFpsInput.pad_buttons (active-high here; the HLE pad
@@ -1116,7 +1119,6 @@ const PAD_UP: u16 = 1 << 4;
 const PAD_RIGHT: u16 = 1 << 5;
 const PAD_DOWN: u16 = 1 << 6;
 const PAD_LEFT: u16 = 1 << 7;
-const PAD_L2: u16 = 1 << 8;
 const PAD_R2: u16 = 1 << 9;
 const PAD_L1: u16 = 1 << 10;
 const PAD_R1: u16 = 1 << 11;
@@ -1125,24 +1127,30 @@ const PAD_CIRCLE: u16 = 1 << 13;
 const PAD_CROSS: u16 = 1 << 14;
 const PAD_SQUARE: u16 = 1 << 15;
 
-/// Keyboard -> pad button. WASD always drive the left stick; in menu mode (cursor free) they
-/// also press the D-pad so menus can be walked with them.
-///   Space: CROSS (jump / accept)      C, Left Ctrl, Backspace: CIRCLE (crouch / back)
-///   R: SQUARE (reload)                E, F: TRIANGLE (use / switch weapon)
-///   G: R2 (grenade)   Q: L2   Left Shift: L3 (sprint)   V: R3 (melee)
-///   Enter, P: START   Tab: SELECT   1-4: D-pad   Escape (cursor free): CIRCLE
-///   Arrows: D-pad with the cursor free, right stick (look) when the mouse is captured.
+/// Keyboard -> pad button, for the game's default controller layout: L1 aim, R1 fire, L2/L3
+/// sprint, R2 grenade, R3 melee, CROSS reload/use, SQUARE crouch, TRIANGLE jump, CIRCLE change
+/// weapon, START pause. The menus show the PS2 button for each action, so
+/// the menu keys stand for buttons: Enter/Space/click X, C circle, Esc/right click triangle, R square.
+/// WASD always drive the left stick; with the cursor free (menus) they also press the D-pad.
 fn key_bit(code: KeyCode, captured: bool) -> u16 {
+    if captured {
+        match code {
+            KeyCode::Space => return PAD_TRIANGLE,
+            KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter => return PAD_START,
+            KeyCode::KeyR | KeyCode::KeyE | KeyCode::KeyF => return PAD_CROSS,
+            KeyCode::KeyC | KeyCode::ControlLeft => return PAD_SQUARE,
+            KeyCode::KeyQ => return PAD_CIRCLE,
+            _ => {}
+        }
+    }
     match code {
-        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyP => PAD_START,
+        KeyCode::KeyP => PAD_START,
         KeyCode::Tab => PAD_SELECT,
-        KeyCode::Space => PAD_CROSS,
+        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => PAD_CROSS,
+        KeyCode::Escape | KeyCode::Backspace => PAD_TRIANGLE,
+        KeyCode::KeyC => PAD_CIRCLE,
         KeyCode::KeyR => PAD_SQUARE,
-        KeyCode::KeyC | KeyCode::ControlLeft | KeyCode::Backspace => PAD_CIRCLE,
-        KeyCode::Escape => PAD_CIRCLE,
-        KeyCode::KeyE | KeyCode::KeyF => PAD_TRIANGLE,
         KeyCode::KeyG => PAD_R2,
-        KeyCode::KeyQ => PAD_L2,
         KeyCode::ShiftLeft => PAD_L3,
         KeyCode::KeyV => PAD_R3,
         KeyCode::Digit1 => PAD_UP,
@@ -1162,6 +1170,13 @@ fn key_bit(code: KeyCode, captured: bool) -> u16 {
     }
 }
 
+/// MOH_WINDOW_BACKGROUND=1 (automated tests): open the window without taking the focus and never
+/// grab the cursor, but switch between the menu and gameplay key maps as usual.
+fn background_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MOH_WINDOW_BACKGROUND").map_or(false, |v| v == "1"))
+}
+
 impl MohApp {
     /// Drop every held input (focus loss, capture toggle) so no key stays stuck down.
     fn release_all(&mut self) {
@@ -1169,7 +1184,6 @@ impl MohApp {
         self.keys_look = [false; 4];
         self.wheel_bit = 0;
         self.wheel_pulse_frames = 0;
-        self.left_click_bits = 0;
         if !self.input.is_null() {
             unsafe {
                 (*self.input).pad_buttons = 0;
@@ -1196,19 +1210,40 @@ impl MohApp {
 
     fn set_fps_capture(&mut self, enable: bool) {
         if let Some(gpu) = &self.gpu {
-            if enable {
-                let _ = gpu.window.set_cursor_grab(CursorGrabMode::Confined);
+            if background_test() {
+                gpu.window.set_title(if enable { "Medal of Honor: Vanguard | gameplay" } else { "Medal of Honor: Vanguard | menu" });
+            } else if enable {
+                if gpu.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = gpu.window.set_cursor_grab(CursorGrabMode::Confined);
+                }
                 gpu.window.set_cursor_visible(false);
-                gpu.window.set_title("Medal of Honor: Vanguard — Native HD 16:9 | FPS Mode (Esc/F1: Cursor | F11: Fullscreen)");
+                gpu.window.set_title("Medal of Honor: Vanguard | Esc: Pause | F1: Free the mouse | F11: Fullscreen");
             } else {
                 let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
                 gpu.window.set_cursor_visible(true);
-                gpu.window.set_title("Medal of Honor: Vanguard — Native HD 16:9 | Menu Mode (Click/Enter: OK | F1: FPS | F11: Fullscreen)");
+                gpu.window.set_title("Medal of Honor: Vanguard | X = Enter or click | O = C | Triangle = Esc | Square = R | F11: Fullscreen");
             }
             self.mouse_captured = enable;
         }
         // WASD switch between D-pad and stick-only with the mode: start clean.
         self.release_all();
+    }
+
+    /// F1 / middle click.
+    fn toggle_capture(&mut self) {
+        self.cursor_freed = self.mouse_captured;
+        self.set_fps_capture(!self.mouse_captured);
+    }
+
+    /// Follow the game: grab the mouse in gameplay, give it back in menus and pause.
+    fn update_capture(&mut self) {
+        let playing = unsafe { moh_input_in_gameplay() } != 0;
+        if !playing {
+            self.cursor_freed = false;
+            if self.mouse_captured { self.set_fps_capture(false); }
+        } else if (self.focused || background_test()) && !self.mouse_captured && !self.cursor_freed {
+            self.set_fps_capture(true);
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1227,11 +1262,10 @@ impl ApplicationHandler for MohApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("Medal of Honor: Vanguard — Native HD 16:9 | Menu Mode (Click/Enter: OK | F1: FPS | F11: Fullscreen)")
+                .with_title("Medal of Honor: Vanguard | X = Enter or click | O = C | Triangle = Esc | Square = R | F11: Fullscreen")
+                .with_active(!background_test())
                 .with_inner_size(PhysicalSize::new(1600u32, 900u32));
             let win = Arc::new(event_loop.create_window(attrs).expect("create_window"));
-            let sz = win.inner_size();
-            self.win_size = (sz.width.max(1) as f32, sz.height.max(1) as f32);
             self.gpu = Some(GpuState::new(win, self._fb_cb, soft_mode()));
         }
     }
@@ -1254,18 +1288,13 @@ impl ApplicationHandler for MohApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(sz) => {
-                self.win_size = (sz.width.max(1) as f32, sz.height.max(1) as f32);
-                if let Some(gpu) = &mut self.gpu {
+                    if let Some(gpu) = &mut self.gpu {
                     gpu.resize(sz.width, sz.height);
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_norm = (
-                    (position.x as f32 / self.win_size.0).clamp(0.0, 1.0),
-                    (position.y as f32 / self.win_size.1).clamp(0.0, 1.0),
-                );
-            }
+            WindowEvent::Focused(true) => { self.focused = true; }
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 // Alt-Tab etc.: key-up events go to the other window, so drop everything.
                 if self.mouse_captured { self.set_fps_capture(false); } else { self.release_all(); }
             }
@@ -1276,8 +1305,8 @@ impl ApplicationHandler for MohApp {
                         MouseScrollDelta::PixelDelta(p) => p.y as f32,
                     };
                     if dy.abs() > 0.01 {
-                        // Menu mode: D-pad up/down. FPS mode: TRIANGLE (switch weapon).
-                        let bit = if self.mouse_captured { PAD_TRIANGLE }
+                        // Menu mode: D-pad up/down. FPS mode: CIRCLE (change weapon).
+                        let bit = if self.mouse_captured { PAD_CIRCLE }
                                   else if dy > 0.0 { PAD_UP } else { PAD_DOWN };
                         self.pulse(bit);
                     }
@@ -1286,7 +1315,7 @@ impl ApplicationHandler for MohApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if button == MouseButton::Middle && pressed {
-                    self.set_fps_capture(!self.mouse_captured);
+                    self.toggle_capture();
                     return;
                 }
                 if !self.input.is_null() {
@@ -1294,7 +1323,7 @@ impl ApplicationHandler for MohApp {
                         let bit: u16 = match button {
                             MouseButton::Left => PAD_R1,    // fire
                             MouseButton::Right => PAD_L1,   // aim down sights
-                            MouseButton::Back => PAD_L2,
+                            MouseButton::Back => PAD_R3,    // melee
                             MouseButton::Forward => PAD_R2, // grenade
                             _ => 0,
                         };
@@ -1305,23 +1334,13 @@ impl ApplicationHandler for MohApp {
                     } else {
                         match button {
                             MouseButton::Left => {
-                                if pressed {
-                                    let (cx, cy) = self.cursor_norm;
-                                    // Aspect-correct 16:9 hit-box for "Yes" button on right half of dialogue
-                                    let bits = if cx >= 0.52 && cx <= 0.72 && cy >= 0.54 && cy <= 0.72 {
-                                        PAD_CIRCLE
-                                    } else {
-                                        PAD_CROSS
-                                    };
-                                    self.left_click_bits = bits;
-                                    unsafe { (*self.input).pad_buttons |= bits; }
-                                } else {
-                                    unsafe { (*self.input).pad_buttons &= !self.left_click_bits; }
-                                    self.left_click_bits = 0;
+                                unsafe {
+                                    if pressed { (*self.input).pad_buttons |= PAD_CROSS; }
+                                    else { (*self.input).pad_buttons &= !PAD_CROSS; }
                                 }
                             }
                             MouseButton::Right => {
-                                let bit = PAD_CIRCLE;
+                                let bit = PAD_TRIANGLE; // Back
                                 unsafe {
                                     if pressed { (*self.input).pad_buttons |= bit; }
                                     else { (*self.input).pad_buttons &= !bit; }
@@ -1336,15 +1355,11 @@ impl ApplicationHandler for MohApp {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if code == KeyCode::F1 && pressed {
-                        self.set_fps_capture(!self.mouse_captured);
+                        self.toggle_capture();
                         return;
                     }
                     if code == KeyCode::F11 && pressed {
                         self.toggle_fullscreen();
-                        return;
-                    }
-                    if code == KeyCode::Escape && pressed && self.mouse_captured {
-                        self.set_fps_capture(false);
                         return;
                     }
                     match code {
@@ -1397,6 +1412,7 @@ impl ApplicationHandler for MohApp {
                         self.wheel_bit = 0;
                     }
                 }
+                self.update_capture();
                 if let Some(gpu) = &mut self.gpu {
                     gpu.render();
                     gpu.window.request_redraw();
@@ -1437,12 +1453,11 @@ pub extern "C" fn moh_render_run_window(fb_cb: FrameCallback, input: *mut MohFps
         keys_wasd: [false; 4],
         keys_look: [false; 4],
         mouse_captured: false,
+        cursor_freed: false,
+        focused: true,
         fullscreen: false,
-        cursor_norm: (0.5, 0.5),
-        win_size: (1600.0, 900.0),
         wheel_pulse_frames: 0,
         wheel_bit: 0,
-        left_click_bits: 0,
     };
     let _ = event_loop.run_app(&mut app);
     RUNNING.store(false, Ordering::SeqCst);

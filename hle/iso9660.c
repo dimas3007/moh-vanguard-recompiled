@@ -151,6 +151,24 @@ int iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst) {
     return (int)fread(dst, 1, len, g_iso);
 }
 
+/* Test aid: MOH_START_LEVEL=<name> (e.g. 1_5) changes startLevel="1_99" in DATA/GAME.XML, the game's
+ * own level list, as it is read. The game then boots straight into that level instead of the shell.
+ * The text keeps its length (spaces go after the closing quote). Off by default. */
+static void patch_start_level(const char *path, char *buf, int len) {
+    static const char key[] = "startLevel=\"1_99\"";
+    const char *lv = getenv("MOH_START_LEVEL");
+    if (!lv || !*lv || strlen(lv) > 4 || strcmp(path, "/DATA/GAME.XML") != 0) return;
+    int klen = (int)sizeof(key) - 1;
+    for (int i = 0; i + klen <= len; i++) {
+        if (memcmp(buf + i, key, (size_t)klen) != 0) continue;
+        char rep[32];
+        snprintf(rep, sizeof(rep), "startLevel=\"%s\"    ", lv);
+        memcpy(buf + i, rep, (size_t)klen);
+        printf("[ISO] MOH_START_LEVEL: game.xml startLevel is now %s\n", lv);
+        return;
+    }
+}
+
 int iso_fd_open(const char *ps2_path) {
     uint32_t lba = 0, size = 0;
     if (iso_find(ps2_path, &lba, &size) != 0) {
@@ -182,7 +200,10 @@ int iso_fd_read(int fd, void *dst, uint32_t len) {
     uint32_t avail = f->size - f->pos;
     if (len > avail) len = avail;
     int got = iso_read_bytes(f->lba, f->pos, len, dst);
-    if (got > 0) f->pos += (uint32_t)got;
+    if (got > 0) {
+        f->pos += (uint32_t)got;
+        patch_start_level(f->path, (char *)dst, got);
+    }
     return got;
 }
 

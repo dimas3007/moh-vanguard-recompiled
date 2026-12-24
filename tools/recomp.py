@@ -28,13 +28,24 @@ HLE_OVERRIDES = {
     0x0049E1C8: "hle_sceSifCheckStatRpc",
     0x0036E110: "hle_snd_dma_enqueue",
     0x0036E3E8: "hle_snd_dma_complete",
-    0x00367470: "hle_snd_fx_noop",
-    # FX bank unload: its load (0x00367470) is stubbed, so the bank object was never built
-    # and freeing its child lists reads garbage counts (crash 0x27BDFFC0 entering a level).
-    0x003672F8: "hle_snd_fx_unload_noop",
+    # Debug printf, an empty stub in the retail build (about 1,000 call sites still pass their
+    # messages). MOH_GAME_LOG=1 prints them.
+    0x00412330: "hle_debug_printf",
     # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
     # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
     0x00472AAC: "hle_longjmp",
+}
+
+# Host calls made on entry to a guest function, which then runs unchanged.
+ENTRY_HOOKS = {
+    # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
+    # The host uses it to capture the mouse and to hand over one frame of mouse motion.
+    0x001EE670: "hle_player_input_tick",
+    # View angle integrators of the player: the mouse is added here.
+    0x001DBB58: "hle_look_yaw",
+    0x001DBEB0: "hle_look_pitch",
+    # Menu input poll (front end, pause menu, dialogues).
+    0x002AB4E8: "hle_menu_input_tick",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
@@ -452,6 +463,10 @@ def recompile_function(fn_info, text, text_base, known_funcs):
 
     ds_split = False
     lines = [f"void {name}(EEContext *ctx) {{", "    EEU128 *r = ctx->r;"]
+    if start in ENTRY_HOOKS:
+        hook = ENTRY_HOOKS[start]
+        lines.insert(0, f"void {hook}(EEContext *ctx);")
+        lines.append(f"    {hook}(ctx);")
     if has_indirect_jr:
         lines.append("    uint32_t _jt;")
 

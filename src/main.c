@@ -8,6 +8,7 @@
 #include "ee_mem.h"
 #include "iso9660.h"
 #include "input_fps.h"
+#include "memcard.h"
 #include "gs.h"
 #include "recomp_decls.h"
 
@@ -24,6 +25,10 @@ static EEContext *g_crash_ctx = NULL;
 static char g_crash_log_path[MAX_PATH] = "crash.log";
 
 void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va) {
+    /* MOH_CRASH_RAM=<path>: guest RAM at the time of the crash, for offline analysis. */
+    const char *ram_path = getenv("MOH_CRASH_RAM");
+    FILE *rf = ram_path && g_crash_ctx ? fopen(ram_path, "wb") : NULL;
+    if (rf) { fwrite(g_crash_ctx->ram, 1, EE_RAM_SIZE, rf); fclose(rf); }
     FILE *f = fopen(g_crash_log_path, "a");
     fprintf(stderr, "\n=== [MOH CRASH: %s] ===\n", reason);
     fprintf(stderr, "pc=0x%08X code=0x%08X rip=%p fault_va=0x%llX\n",
@@ -138,6 +143,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   release <button>|all      let go of a held button (all: every button, sticks centred)
  *   stick <lx> <ly> <rx> <ry> set both analog sticks, each axis -1..1 (0 = centre;
  *                             ly -1 = forward/up, rx +1 = turn right); stays until changed
+ *   mouse <dx> <dy>           add mouse motion in counts (as the window does)
  *   dump <path.ppm>           dump the current framebuffer
  *   state                     print watchdog snapshot + threads
  *   pad                       print the game's port-0 pad record (type, state, buttons, sticks)
@@ -145,6 +151,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   live <file>               continue with commands appended to <file> as they arrive
  *   peek <addr>               print one guest word (hex)
  *   peekf <addr> [n]          print n guest floats
+ *   poke <addr> <value>       write one guest word (hex; RAM only)
  *   raster <0|1>              0 = skip GS drawing (fast-forward menus and loading), 1 = draw
  *   vurecord <0|1>            record VU1 run states to MOH_VU_RECORD (see gs/vu1.c)
  *   exit                      quit the process
@@ -293,6 +300,9 @@ static DWORD WINAPI script_driver(LPVOID param) {
             }
             g_moh_fps_input.lx = lx; g_moh_fps_input.ly = ly;
             g_moh_fps_input.rx = rx; g_moh_fps_input.ry = ry;
+        } else if (strcmp(cmd, "mouse") == 0) {
+            float dx = 0, dy = 0;
+            if (sscanf(line, "%*s %f %f", &dx, &dy) == 2) { g_moh_fps_input.mouse_dx += dx; g_moh_fps_input.mouse_dy += dy; }
         } else if (strcmp(cmd, "dump") == 0) {
             gs_async_sync();
             gs_dump_ppm(arg);
@@ -393,6 +403,12 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 printf(" %g", v);
             }
             printf("\n");
+        } else if (strcmp(cmd, "poke") == 0) {
+            unsigned a = 0, v = 0;
+            uint8_t *p = NULL;
+            if (sscanf(line, "%*s %x %x", &a, &v) == 2) p = ee_ptr(ctx, a & ~3u);
+            if (p) memcpy(p, &v, 4);
+            printf("[POKE] %08X = %08X%s\n", a, v, p ? "" : " (failed)");
         } else if (strcmp(cmd, "vurecord") == 0) {
             extern int g_vu_record; /* gs/vu1.c, output file from MOH_VU_RECORD */
             g_vu_record = atoi(arg);
@@ -420,7 +436,7 @@ static DWORD WINAPI gui_test_yes_thread(LPVOID param) {
             { "1: MC -> Yes (CIRCLE)",            1u << 13, 2500 },
             { "2: Title -> Profile (CROSS)",      1u << 14, 2500 },
             { "3: Profile -> New (CROSS)",        1u << 14, 2000 },
-            { "4: Name -> OK (START)",            1u << 3,  2500 },
+            { "4: Name -> OK (CROSS)",            1u << 14, 2500 },
             { "5: Save? -> No (CIRCLE)",          1u << 13, 2500 },
             { "6: Sure? -> Yes (CIRCLE)",         1u << 13, 3000 },
             { "7: MainMenu -> Campaign (CROSS)",  1u << 14, 2500 },
@@ -617,8 +633,13 @@ int main(int argc, char **argv) {
         }
         HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
-        ctx.stop_requested = 1;
-        if (gt) { TerminateThread(gt, 0); CloseHandle(gt); }
+        /* Window closed. The game thread never returns, so end the process here, but let a memory
+         * card save finish first. TerminateProcess instead of ExitProcess: the game, VU1, GS and
+         * audio threads may hold CRT or heap locks that exit handlers would wait for. */
+        (void)gt;
+        for (int i = 0; i < 100 && hle_mc_busy(); i++) Sleep(50);
+        printf("[EXIT] window closed\n");
+        TerminateProcess(GetCurrentProcess(), 0);
     } else
 #endif
     {
