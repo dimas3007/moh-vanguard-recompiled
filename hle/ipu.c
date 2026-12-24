@@ -415,7 +415,11 @@ static int get_cbp(void) {
     uint32_t b = peek32();
     const CBPtab *t = (b >= 0x20000000u) ? CBP_7 + ((b >> 25) - 16u) : CBP_9 + (b >> 23);
     dumpbits(t->len);
-    return t->cbp;
+    /* libmpeg2 0.5.1 stores the pattern with block 0 (first luma) in bit 0. The standard's Table
+     * B-9 and IPU_CTRL.CBP put block 0 in bit 5, so reverse the six bits. */
+    unsigned p = t->cbp, r = 0;
+    for (int k = 0; k < 6; k++) r |= ((p >> k) & 1u) << (5 - k);
+    return (int)r;
 }
 
 static int dc_diff_value(unsigned size) {
