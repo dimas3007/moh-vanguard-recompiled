@@ -146,6 +146,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   peek <addr>               print one guest word (hex)
  *   peekf <addr> [n]          print n guest floats
  *   raster <0|1>              0 = skip GS drawing (fast-forward menus and loading), 1 = draw
+ *   vurecord <0|1>            record VU1 run states to MOH_VU_RECORD (see gs/vu1.c)
  *   exit                      quit the process
  * Buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square */
 static const char *g_script_path = NULL;
@@ -381,6 +382,9 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 printf(" %g", v);
             }
             printf("\n");
+        } else if (strcmp(cmd, "vurecord") == 0) {
+            extern int g_vu_record; /* gs/vu1.c, output file from MOH_VU_RECORD */
+            g_vu_record = atoi(arg);
         } else if (strcmp(cmd, "raster") == 0) {
             gs_set_raster(atoi(arg));
         } else if (strcmp(cmd, "prof") == 0) {
