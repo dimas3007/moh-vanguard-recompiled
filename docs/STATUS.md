@@ -58,10 +58,13 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
    paragraphs, because the world now overwrites the back buffer.
 2. (Fixed) Pause menu overlay staying on screen, missing prompt glyphs, overlapping loading
    paragraphs: all were the uncleared back buffer of blocker 1.
-3. Speed: about 8 kicks/s on the ground in level 1_1 and 10-14 in the plane (idle host, headless);
-   menus 27. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses
-   bands. The game thread mostly waits for them; the VU1 interpreter is the slowest stage.
-   Measure with the `perf` script command.
+3. Speed. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses bands, and
+   VU1 programs are recompiled (see "VU1 recompiler"). CPU time of the VU1 thread per frame in level 1_1,
+   interpreter -> recompiler: plane 56 -> 5 ms, standing on the ground 124 -> 10 ms, walking 136 -> 13 ms.
+   The game thread needs 35-40 cpu-ms per kick; it now waits for the GS thread, the slowest stage.
+   Before the recompiler an idle host reached 8 kicks/s on the ground, 10-14 in the plane and 27 in
+   the menus; not measured on an idle host since. Measure with the `perf` script command and
+   `MOH_GS_ASYNC_LOG=1` (busy and CPU time of both worker threads for every flip).
    Movies (on by default, `MOH_FMV=0` skips them) show coloured speckle: I pictures match ffmpeg
    exactly, but P and B pictures get their residual added twice. Cause unknown.
 4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
@@ -89,6 +92,23 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
   as in PCSX2), D/T stops, and VU0 programs writing VU1's integer registers through `0x4200`.
 - `python tools/test/vu0_difftest.py [workdir] [seed]` checks every op (macro and micro, all
   aliasing, masks and edge values), flow control, transfers and VIF0 against an exact model.
+
+## VU1 recompiler
+
+- `gs/vu1_jit.c` compiles VU1 microprograms to x86-64 (AVX) blocks at run time; `gs/vu1.c` stays as the
+  interpreter for VU0, for hosts without AVX and for the cases below. VU1 timing does not depend on
+  data, so a block is compiled per start address and pipeline state, with every stall, Q/P landing,
+  flag latency and the integer branch-delay quirk resolved at compile time.
+- The game reloads program memory all the time, at varying addresses. Blocks are kept with the code
+  words they came from and used again when those words are back; nothing is flushed on an upload.
+- The interpreter finishes a run that meets a status flag instruction (FSSET/FSAND/FSEQ/FSOR), a branch in
+  a delay slot or next to an E bit, or the 2^20-instruction guard. Level 1_1 has none of these
+  (`handoffs=0`).
+- `MOH_VU_JIT=0` uses the interpreter, `MOH_VU_JIT_CHECK=1` runs every program on both and prints
+  `[VUJIT] MISMATCH` for any difference in memory, registers, flags, PC or XGKICK packets (slow),
+  `MOH_VU_JIT_STATS=1` prints counters. `MOH_VU_STATS=1` needs the interpreter and selects it.
+- Tests: `tools/test/vujit_random.c` (random programs, both engines) and `tools/vureplay.c` (recorded
+  runs: compare the hash with `MOH_VU_JIT=0`; the "fastest" column is the least disturbed by load).
 
 ## Compared with downhill-revived
 
