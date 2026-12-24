@@ -376,6 +376,7 @@ def main():
                     return struct.unpack_from("<I", data, s["offset"] + a - s["addr"])[0]
             return None
 
+        found = []
         for pc in range(text_base, text_end, 4):
             w = word_at(pc)
             if not ((w >> 26) == 0 and (w & 0x3F) == 8) or ((w >> 21) & 31) == 31:
@@ -404,12 +405,25 @@ def main():
                     elif op in (0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x18, 0x19, 0x1A, 0x1B, 0x1E,
                                 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37):
                         consts.pop(xt, None)
-            if tbl is None:
-                continue
+            if tbl is not None:
+                found.append((pc, tbl, bound if bound and bound <= 4096 else 0))
+        # The sltiu found above may belong to another test (the compiler can put the bound check in
+        # an earlier block). So a table goes on past `bound` while its words still point into the
+        # function around the jump, up to the next table.
+        starts = sorted(jal_targets)
+        bases = {t for _, t, _ in found}
+        for pc, tbl, bound in found:
+            i = bisect.bisect_right(starts, pc)
+            fs = starts[i - 1] if i else text_base
+            fe = starts[i] if i < len(starts) else text_end
             tgts = []
-            for k in range(bound if bound and bound <= 4096 else 4096):
+            for k in range(4096):
+                if k and tbl + 4 * k in bases:
+                    break
                 v = rd_data(tbl + 4 * k)
                 if v is None or (v & 3) or not (text_base <= v < text_end) or abs(v - pc) > 0x40000:
+                    break
+                if k >= bound and bound and not fs <= v < fe:
                     break
                 tgts.append(v)
             if tgts:

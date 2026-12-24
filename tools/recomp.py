@@ -1763,10 +1763,12 @@ def program_from_analysis(analysis, text, text_base):
     # time as an entry of its own, in case the address is a function pointer after all.
     p = Program(text, text_base, {fn["addr"] for fn in fns if fn["direct"]} | set(HLE_OVERRIDES) | set(ENTRY_HOOKS),
                 tables, addressed, names_)
-    # jump table targets are never entries, whatever else points there
-    covered = set()
     for a in sorted(real):
-        covered |= p.add(a).covered
+        p.add(a)
+    find_noreturn(p)  # first: code after a call that never returns is not covered by the caller
+    covered = set()
+    for f in p.funcs.values():
+        covered |= f.covered
     # Guessed starts that no real function runs through: maybe reached by a pointer nobody saw.
     extra = 0
     for fn in fns:
@@ -1777,7 +1779,6 @@ def program_from_analysis(analysis, text, text_base):
         p.addressed.add(a)
         covered |= f.covered
         extra += 1
-    find_noreturn(p)
     print(f"Functions: {len(real):,} real, {extra:,} guessed, {len(fns) - len(real) - extra:,} boundaries dropped")
     return p
 
