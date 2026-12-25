@@ -379,17 +379,30 @@ def main():
                     return struct.unpack_from("<I", data, s["offset"] + a - s["addr"])[0]
             return None
 
-        found = []
+        found, unresolved = [], []
+        starts = sorted(jal_targets)
         for pc in range(text_base, text_end, 4):
             w = word_at(pc)
             if not ((w >> 26) == 0 and (w & 0x3F) == 8) or ((w >> 21) & 31) == 31:
                 continue
             rs = (w >> 21) & 31
+            i = bisect.bisect_right(starts, pc)
+            fs = starts[i - 1] if i else text_base
             consts, tbl, bound = {}, None, None
             for q in range(max(text_base, pc - 96), pc, 4):
                 x = word_at(q)
                 op, xs, xt, xd = x >> 26, (x >> 21) & 31, (x >> 16) & 31, (x >> 11) & 31
                 lo = (x & 0xFFFF) - 0x10000 if x & 0x8000 else x & 0xFFFF
+                if op == 0x09 and xs not in consts and xs != 29:
+                    # The compiler moves the lui of a table address out of loops: the last lui of
+                    # this register since the start of the function will do, if the result is a table.
+                    for b in range(q - 4, fs - 4, -4):
+                        y = word_at(b)
+                        if (y >> 26) == 0x0F and ((y >> 16) & 31) == xs:
+                            t = rd_data((((y & 0xFFFF) << 16) + lo) & 0xFFFFFFFF)
+                            if t is not None and not (t & 3) and fs <= t < fs + 0x10000:
+                                consts[xs] = (y & 0xFFFF) << 16
+                            break
                 if op == 0x0F:  # lui
                     consts[xt] = (x & 0xFFFF) << 16
                 elif op == 0x09 and xs in consts:  # addiu on a constant or on (index + constant)
@@ -410,10 +423,13 @@ def main():
                         consts.pop(xt, None)
             if tbl is not None:
                 found.append((pc, tbl, bound if bound and bound <= 4096 else 0))
+            else:
+                unresolved.append(pc)
         # The sltiu found above may belong to another test (the compiler can put the bound check in
         # an earlier block). So a table goes on past `bound` while its words still point into the
         # function around the jump, up to the next table.
-        starts = sorted(jal_targets)
+        if unresolved:
+            print(f"  Computed jumps without a table : {len(unresolved):,} (" + " ".join(f"{a:X}" for a in unresolved[:60]) + ")")
         bases = {t for _, t, _ in found}
         for pc, tbl, bound in found:
             i = bisect.bisect_right(starts, pc)
