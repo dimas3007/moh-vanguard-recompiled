@@ -203,10 +203,14 @@ impl MohApp {
 impl ApplicationHandler for MohApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
+            // setting window_size = <width>x<height>: size of the picture area at start
+            let size = gpu::cfg("window_size", "1600x900");
+            let (w, h) = size.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+                .filter(|&(w, h): &(u32, u32)| (320..=16384).contains(&w) && (180..=16384).contains(&h)).unwrap_or((1600, 900));
             let attrs = Window::default_attributes()
                 .with_title("Medal of Honor: Vanguard | X = Enter or click | O = C | Triangle = Esc | Square = R | F11: Fullscreen")
                 .with_active(!background_test())
-                .with_inner_size(PhysicalSize::new(1600u32, 900u32));
+                .with_inner_size(PhysicalSize::new(w, h));
             let win = Arc::new(event_loop.create_window(attrs).expect("create_window"));
             self.gpu = Some(GpuState::new(win, self._fb_cb));
         }

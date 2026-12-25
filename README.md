@@ -70,10 +70,10 @@ In `moh.ini` next to the exe (`name = value`), or as environment variables `MOH_
 | `scale` | `window`, `1` .. `8` | internal resolution: the picture size in the window, or a multiple of 640x448 |
 | `aa` | `4`, `2`, `8`, `off` | MSAA samples of the 3D scene (as far as the GPU supports them) |
 | `anisotropy` | `8`, `1` .. `16` | anisotropic filtering with generated mipmaps; `1` = plain bilinear without mipmaps as on the PS2 |
-| `aspect` | `16:9`, `4:3`, `21:9`, `window`, a number | shape of the 3D picture; movies, loading art and flat menus stay 4:3 |
-| `sides` | `blur`, `black` | what fills the sides of a 4:3 picture |
+| `aspect` | `16:9`, `21:9`, `4:3`, a number | the finished frame is stretched to this shape, bars fill the rest of the window |
+| `window_size` | `1600x900`, `<w>x<h>` | picture area of the window at start |
 | `vsync` | `1`, `0` | |
-| `backend` | `auto`, `vulkan`, `dx12` | graphics API |
+| `backend` | `auto`, `vulkan`, `dx12`, `gdi` | graphics API; `gdi` uses no GPU at all (software renderer), which is also what happens when no GPU API starts |
 
 ## Controls (Mouse & Keyboard)
 - **W / A / S / D**: Move (Left Analog Stick)

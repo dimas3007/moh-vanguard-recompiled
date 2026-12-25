@@ -593,7 +593,7 @@ int main(int argc, char **argv) {
     }
     SetUnhandledExceptionFilter(moh_crash_handler);
 
-    int headless = 0;
+    int headless = 0, windowed = 0;
     char default_elf[MAX_PATH], default_iso[MAX_PATH];
     resolve_default_paths(default_elf, sizeof(default_elf), default_iso, sizeof(default_iso));
     const char *elf_path = default_elf;
@@ -603,10 +603,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--test-yes") == 0) g_test_yes = 1;
         else if (strcmp(argv[i], "--test-campaign") == 0) g_test_campaign = 1;
         else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) { g_script_path = argv[++i]; headless = 1; }
+        else if (strcmp(argv[i], "--window") == 0) windowed = 1; /* with --script: keep the window */
         else if (strstr(argv[i], ".ELF") || strstr(argv[i], ".elf")) elf_path = argv[i];
         else if (strstr(argv[i], ".iso") || strstr(argv[i], ".ISO")) iso_path = argv[i];
     }
 
+    if (windowed) headless = 0;
     gs_init();
     {
         extern void audio_set_device_default(int on);
@@ -653,6 +655,7 @@ int main(int argc, char **argv) {
             CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);
         }
         HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
+        if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
         /* Window closed. The game thread never returns, so end the process here, but let a memory
          * card save finish first. TerminateProcess instead of ExitProcess: the game, VU1, GS and
