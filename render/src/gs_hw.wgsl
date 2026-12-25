@@ -72,7 +72,10 @@ fn place(p: vec2<f32>, z: f32) -> vec4<f32> {
 @vertex
 fn vs_tri(@location(0) xyz: vec3<f32>, @location(1) rgba: vec4<f32>, @location(2) stq: vec3<f32>, @location(3) fog: u32) -> V {
     var o: V;
-    o.pos = place(xyz.xy, xyz.z);
+    // The game clips the scene at the picture border: vertices there must not follow the sampling
+    // shift, or some MSAA samples of the first row and column of pixels stay uncovered.
+    let edge = xyz.xy < vec2<f32>(0.1) & u.scale > vec2<f32>(1.0);
+    o.pos = place(xyz.xy - select(vec2<f32>(0.0), u.shift / u.scale, edge), xyz.z);
     o.col = rgba * 255.0;
     o.stq = vec4<f32>(stq, f32(fog));
     return o;
@@ -85,8 +88,7 @@ fn vs_spr(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>, @location(1
     let cx = array<f32, 6>(0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
     let cy = array<f32, 6>(0.0, 0.0, 1.0, 1.0, 0.0, 1.0);
     let c = vec2<f32>(cx[vi], cy[vi]);
-    // A sprite that starts at the border of the target has to cover the fraction of a pixel that the
-    // sampling shift leaves open there at higher resolutions.
+    // Same for a sprite that starts at the border of the target.
     let p = mix(r.xy, r.zw, c);
     o.pos = place(select(p, vec2<f32>(-1.0), p <= vec2<f32>(0.0)), z);
     o.col = rgba * 255.0;

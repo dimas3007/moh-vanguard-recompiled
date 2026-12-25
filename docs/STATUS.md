@@ -95,6 +95,13 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 - `python tools/test/vu0_difftest.py [workdir] [seed]` checks every op (macro and micro, all
   aliasing, masks and edge values), flow control, transfers and VIF0 against an exact model.
 
+## Hardware GS renderer
+
+- Default in window mode (`renderer = hw`), see `docs/GS_HW.md`. Seen live at 1920x1080: menus, movies, 1_1
+  (plane and jump), 1_2, 1_5, 1_8 (DX12), 1_12. Headless runs stay on the software renderer.
+- The thin red outlines around lit objects in the plane of 1_1 are in the software picture too.
+- Text and HUD keep the PS2 texture resolution, only filtered.
+
 ## VU1 recompiler
 
 - `gs/vu1_jit.c` compiles VU1 microprograms to x86-64 (AVX) blocks at run time; `gs/vu1.c` stays as the
