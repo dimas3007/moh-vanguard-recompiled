@@ -407,6 +407,9 @@ void moh_hw_poll(EEContext *ctx, int what) {
     else if (what == 2) moh_t1_due(ctx, now);
 }
 
+extern int hle_file_reads_pending(void);
+extern void hle_file_reads_deliver(EEContext *ctx);
+
 static void moh_deliver_interrupts(EEContext *ctx, int idle) {
     LARGE_INTEGER now;
     moh_hw_timebase(&now);
@@ -417,6 +420,7 @@ static void moh_deliver_interrupts(EEContext *ctx, int idle) {
         extern void hle_sif_pump_iop(EEContext *ctx);
         hle_sif_pump_iop(ctx);
     }
+    hle_file_reads_deliver(ctx);
     moh_t1_due(ctx, now);
     /* Overflow interrupts of Timers 0, 2, 3 (causes 9, 11, 12) when MODE has CUE|OVFE. The game
      * counts HBLANKs on T0 and extends the 16-bit count in its overflow handler (0x004E9920);
@@ -689,7 +693,7 @@ static void moh_schedule(EEContext *cur_ctx) {
         int cur_state = g_threads[g_cur_tid].state;
         int cur_blocked = (cur_state == TH_WAIT_SEMA || cur_state == TH_SLEEP);
         if (!cur_ctx->stop_requested) {
-            if (idle_since == 0) idle_since = now;
+            if (idle_since == 0 || hle_file_reads_pending()) idle_since = now;
             if (!cur_blocked || now - idle_since < 2000u) {
                 LARGE_INTEGER t0, t1;
                 moh_idle_pump(cur_ctx);

@@ -11,4 +11,8 @@ int  iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst);
 int  iso_fd_open(const char *ps2_path);
 int  iso_fd_close(int fd);
 int  iso_fd_read(int fd, void *dst, uint32_t len);
+/* The same read in two steps, for a host thread that does the slow part. begin moves the file
+ * position and returns the length that will be read (-1: bad fd); end patches the text if needed. */
+int  iso_fd_read_begin(int fd, uint32_t len, uint32_t *lba, uint32_t *offset);
+void iso_fd_read_end(uint32_t lba, void *dst, int got);
 int  iso_fd_lseek(int fd, int32_t offset, int whence);
