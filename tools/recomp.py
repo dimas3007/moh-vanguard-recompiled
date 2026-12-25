@@ -55,6 +55,8 @@ ENTRY_HOOKS = {
     0x0027A358: "hle_movie_input_tick",
     # End of the per-frame input update: keyboard actions go into the game's action table.
     0x0020FB98: "hle_input_update",
+    # Parachute update: the mouse is added to its look input.
+    0x001E94B8: "hle_chute_update",
     # Player movement from the left stick: walking while aiming.
     0x001DB5F0: "hle_player_move",
     # Text with button pictures: key names instead.

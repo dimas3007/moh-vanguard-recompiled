@@ -345,6 +345,7 @@ static int hit(int id) { int h; level(id, 0, &h); return h; }
 #define P_FLAGS 0x200u
 #define F_AIMING 0x02000000u
 #define F_LEANING 0x00040000u
+#define F_CHUTE 0x400u
 #define F_THROWING 0x04000000u  /* pin pulled */
 #define F_CHANGING 0x20000000u  /* weapon change under way */
 
@@ -426,7 +427,8 @@ static void gameplay_actions(EEContext *ctx) {
     int crouch = level(A_CROUCH, 0, &crouch_hit);
     int was = g_want_stance;
     if (jump) {
-        if (stance < 2 && !g_look_idle) g_want_stance = 2;
+        if (guest_u32(ctx, g_player + P_FLAGS) & F_CHUTE) give(ctx, G_USE, 1); /* flare; bind_use too */
+        else if (stance < 2 && !g_look_idle) g_want_stance = 2;
         else give(ctx, G_UP, 1);
     }
     if (prone) g_want_stance = stance == 0 ? 2 : 0;
@@ -481,7 +483,7 @@ void hle_input_update(EEContext *ctx) {
     g_updates++;
     if (mode()) {
         gameplay_actions(ctx);
-        /* Views that are not turned by the integrators below (parachute): mouse as right stick. */
+        /* Views that are not turned by the hooks below: mouse as right stick. */
         script_mouse();
         if (g_look_idle > 2 && (g_mouse_x != 0.0f || g_mouse_y != 0.0f)) {
             float k = 6.0f * g_sens, x = g_mouse_x * k, y = g_mouse_y * k * (g_invert ? -1.0f : 1.0f);
@@ -522,7 +524,9 @@ void hle_player_input_tick(EEContext *ctx) {
     if (guest_u32(ctx, g_player + P_FLAGS) & F_AIMING) speed *= g_aim_sens;
     /* Motion that the game does not use this frame (view locked) is dropped, not saved up. */
     g_look_yaw = -dx * speed;
-    g_look_pitch = (g_invert ? dy : -dy) * speed;
+    /* Options record at +0x28 (0x00281040): byte 8 = Invert Y Axis. That or invert_y inverts. */
+    const uint8_t *opt = ee_ptr(ctx, guest_u32(ctx, 0x005B4290u) + 0x30u);
+    g_look_pitch = (g_invert || (opt && *opt) ? dy : -dy) * speed;
     if (g_look_idle < 1000) g_look_idle++;
     g_game_time += guest_f32(ctx, g_player + 0x210u) / 60.0f;
 }
@@ -542,6 +546,19 @@ static void add_look(EEContext *ctx, uint32_t ret, float *pending) {
 }
 void hle_look_yaw(EEContext *ctx) { add_look(ctx, 0x001DC494u, &g_look_yaw); }
 void hle_look_pitch(EEContext *ctx) { add_look(ctx, 0x001DC4A0u, &g_look_pitch); }
+
+/* Entry hook of the parachute update 0x001E94B8: $a0 = player, $f14 = look x, $f15 = look y. It adds
+ * look * 0.75 * frame time to the view angles (0x001E97B8, 0x001E9824). */
+void hle_chute_update(EEContext *ctx) {
+    if (ctx->r[4].u32[0] != g_player) return;
+    float dt = guest_f32(ctx, g_player + 0x210u) / 60.0f * 0.75f;
+    g_look_idle = 0;
+    if (dt > 0.0f) {
+        ctx->f[14].f += g_look_yaw / dt;
+        ctx->f[15].f += g_look_pitch / dt;
+    }
+    g_look_yaw = g_look_pitch = 0.0f;
+}
 
 /* Entry hook of the movement update 0x001DB5F0: $a0 = player, $f12 = forward, $f13 = strafe. While
  * aiming, the PS2 game roots the player and the left stick leans (flag 0x40000, set when the sights go
