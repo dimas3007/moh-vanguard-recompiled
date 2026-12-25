@@ -99,6 +99,14 @@ static DWORD WINAPI prof_main(LPVOID p) {
     return 0;
 }
 
+static void prof_write(const char *path) {
+    if (!path) return;
+    g_prof_stop = 1;
+    FILE *o = fopen(path, "w");
+    for (uint32_t i = 0; o && i < g_prof_len; i++) if (g_prof_hist[i]) fprintf(o, "%x %u\n", i, g_prof_hist[i]);
+    if (o) fclose(o);
+}
+
 static double cpu_ms_thread(void) { FILETIME c, e, k, u; return GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u) ? ft_ms(k, u) : 0; }
 static double cpu_ms_proc(void) { FILETIME c, e, k, u; return GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) ? ft_ms(k, u) : 0; }
 
@@ -157,7 +165,7 @@ int main(int argc, char **argv) {
 #endif
     if (prof) {
         g_prof_base = (uint64_t)GetModuleHandle(NULL);
-        g_prof_len = 1u << 20;
+        g_prof_len = 8u << 20;
         g_prof_hist = (uint32_t *)calloc(g_prof_len, 4);
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_prof_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
         timeBeginPeriod(1);
@@ -210,6 +218,7 @@ int main(int argc, char **argv) {
                 if (hw) {
                     if (flips + 1 == skip) { moh_hw_finish(); t_gs = 0; feeds = 0; hw_cpu0 = cpu_ms_thread(); hw_proc0 = cpu_ms_proc(); hw_wall0 = now_ms(); }
                     int want = in_list(dump_list, flips) || in_list(shot_list, flips);
+                    if (flips + 1 == skip && prof) memset(g_prof_hist, 0, g_prof_len * 4u);
                     if (!want && quiet) { flips++; if (flips >= stop) break; continue; }
                     moh_hw_finish();
                     if (!quiet) { char st[400]; moh_hw_stats(st, sizeof st); printf("flip %u 3d=%d %s\n", flips, gs_frame_is_3d(), st); }
@@ -262,10 +271,12 @@ int main(int argc, char **argv) {
         char st[400];
         moh_hw_finish();
         moh_hw_stats(st, sizeof st);
+        printf("texture memo: %u hits, %u misses\n", g_hw_memo_hit, g_hw_memo_miss);
         unsigned n = flips > skip ? flips - skip : 1;
         printf("hw %s\nhw per flip: gs_thread_cpu_ms=%.2f process_cpu_ms=%.2f wall_ms=%.2f (%u flips)\n", st,
                (cpu_ms_thread() - hw_cpu0) / n, (cpu_ms_proc() - hw_proc0) / n, (now_ms() - hw_wall0) / n, n);
         fflush(stdout);
+        prof_write(prof);
         TerminateProcess(GetCurrentProcess(), 0);
     }
 #endif
@@ -273,12 +284,7 @@ int main(int argc, char **argv) {
     printf("batches=%llu serial=%llu\n", (unsigned long long)g_q_stat_barrier, (unsigned long long)g_q_stat_serial);
     { double t0 = now_ms(); gs_shutdown(); t_gs += now_ms() - t0; }
 #endif
-    if (prof) {
-        g_prof_stop = 1;
-        FILE *o = fopen(prof, "w");
-        for (uint32_t i = 0; o && i < g_prof_len; i++) if (g_prof_hist[i]) fprintf(o, "%x %u\n", i, g_prof_hist[i]);
-        if (o) fclose(o);
-    }
+    prof_write(prof);
     FILETIME c, e, k, u;
     double main_cpu = 0, proc_cpu = 0;
     if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) main_cpu = ft_ms(k, u);

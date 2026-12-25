@@ -80,6 +80,7 @@ static void hw_close(void) {
 /* Who draws a primitive on a small target? The software rasterizer (2) if everything it reads is in
  * GS memory: the used texels (u0..v1, inclusive; u0 > u1: untextured) and, when it blends or writes
  * only some bits, the target. */
+static int32_t g_hw_st[4]; /* texels u0, v0, u1, v1 (exclusive) found by hw_small */
 static int hw_small(uint32_t ep, int32_t x0, int32_t y0, int32_t x1, int32_t y1, float ua, float va, float ub, float vb) {
     if (g_hw_open == 2) hw_flush(); /* its pixels must count as GS memory below */
     gs_setup_draw(ep);
@@ -96,7 +97,13 @@ static int hw_small(uint32_t ep, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
         if (v1 > d->th || d->wmt == 3u) v1 = d->th;
         if (u0 >= u1) { u0 = 0; u1 = d->tw; }
         if (v0 >= v1) { v0 = 0; v1 = d->th; }
-        if (moh_hw_gpu_owned(d->tbp, d->tbw, d->tpsm, u0, v0, u1 - u0, v1 - v0)) return 1;
+        g_hw_st[0] = u0; g_hw_st[1] = v0; g_hw_st[2] = u1; g_hw_st[3] = v1;
+        if (moh_hw_gpu_owned(d->tbp, d->tbw, d->tpsm, u0, v0, u1 - u0, v1 - v0)) {
+            /* Uploaded textures can be shorter than the sprite reads (3/4 of the height): old bloom
+             * pixels lie behind them and end up in rows nobody samples. Not worth a readback, so the
+             * first texel decides whose texture it is. */
+            if (moh_hw_gpu_owned(d->tbp, d->tbw, d->tpsm, u0, v0, 1, 1)) return 1;
+        }
     }
     if ((d->abe || d->ate || d->date || c->fbmsk) &&
         moh_hw_gpu_owned(c->fbp * 32u, c->fbw, c->fpsm, x0, y0, x1 - x0, y1 - y0)) return 1;
@@ -348,6 +355,94 @@ static void hw_push_sprite(const GsHwSpr *s) {
     g_hw_s[b->nspr++] = *s;
 }
 
+/* The game unpacks the same textures with the same two sprites every frame, at changing addresses.
+ * Keep the pixels such a sprite produced, keyed by everything it depends on: state, coordinates and the
+ * contents of the texels (and of the target, when it matters). Returns 1 if it drew the sprite. */
+#define HW_MEMO 4096u
+#define HW_MEMO_MAX (96u << 20)
+typedef struct { uint64_t key, key2; uint32_t n, cap; uint8_t *px; } HwMemo;
+static uint32_t g_hw_memo_hit, g_hw_memo_miss;
+
+static void hw_hash_blocks(uint64_t h[4], const uint16_t *blk, uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) {
+        const uint8_t *p = g_vram + (size_t)blk[k] * 256u;
+        for (int j = 0; j < 8; j++, p += 32)
+            for (int i = 0; i < 4; i++) {
+                uint64_t v;
+                memcpy(&v, p + i * 8, 8);
+                h[i] = (h[i] ^ v) * 0x9E3779B97F4A7C15ull;
+                h[i] ^= h[i] >> 29;
+            }
+    }
+}
+
+static int hw_memo(const GsVtx *v0, const GsVtx *v1, const GsHwSpr *s) {
+    static HwMemo *tab;
+    static uint32_t total, hand;
+    static int on = -1;
+    static uint16_t sb[4096], db[4096];
+    if (on < 0) {
+        const char *e = getenv("MOH_HW_MEMO");
+        on = !(e && *e == '0') && (tab = (HwMemo *)calloc(HW_MEMO, sizeof *tab)) != NULL;
+    }
+    const GsDraw *d = &g_d;
+    const GsCtx *c = g_cx;
+    if (!on || !g_gs_raster || !d->textured) return 0;
+    int32_t X0 = v0->x < v1->x ? v0->x : v1->x, X1 = v0->x > v1->x ? v0->x : v1->x;
+    int32_t Y0 = v0->y < v1->y ? v0->y : v1->y, Y1 = v0->y > v1->y ? v0->y : v1->y;
+    int32_t x0 = (X0 + 15) >> 4, x1 = (X1 + 15) >> 4, y0 = (Y0 + 15) >> 4, y1 = (Y1 + 15) >> 4;
+    if (x0 < c->sc_x0) x0 = c->sc_x0;
+    if (x1 > c->sc_x1 + 1) x1 = c->sc_x1 + 1;
+    if (y0 < c->sc_y0) y0 = c->sc_y0;
+    if (y1 > c->sc_y1 + 1) y1 = c->sc_y1 + 1;
+    if (x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) < 256) return 0;
+    uint32_t ns = gs_hw_blocks(d->tbp, d->tbw, d->tpsm, g_hw_st[0], g_hw_st[1], g_hw_st[2] - g_hw_st[0], g_hw_st[3] - g_hw_st[1], sb, 4096);
+    uint32_t nd = gs_hw_blocks(c->fbp * 32u, c->fbw, c->fpsm, x0, y0, x1 - x0, y1 - y0, db, 4096);
+    if (ns >= 4096 || nd >= 4096) return 0;
+    uint32_t slo = 16384, shi = 0, dlo = 16384, dhi = 0;
+    for (uint32_t i = 0; i < ns; i++) { if (sb[i] < slo) slo = sb[i]; if (sb[i] > shi) shi = sb[i]; }
+    for (uint32_t i = 0; i < nd; i++) { if (db[i] < dlo) dlo = db[i]; if (db[i] > dhi) dhi = db[i]; }
+    if (slo <= dhi && dlo <= shi) return 0; /* may read its own output */
+
+    struct { GsHwSpr s; int32_t st[4]; uint32_t csr, pad; uint8_t state[HW_STATE_BYTES]; } k;
+    memset(&k, 0, sizeof k);
+    k.s = *s;
+    memcpy(k.st, g_hw_st, sizeof k.st);
+    k.csr = _mm_getcsr() & 0x6000u;
+    memcpy(k.state, &g_hw_b, HW_STATE_BYTES);
+    GsHwDraw *ks = (GsHwDraw *)(void *)k.state; /* only the state part exists */
+    ks->fbp = 0; ks->tbp = 0; ks->palver = 0; ks->pal = NULL;
+    uint64_t h[4] = { hw_hash(&k, sizeof k & ~7u), 1, 2, 3 };
+    hw_hash_blocks(h, sb, ns);
+    int whole = !((x0 | x1 | y0 | y1) & 7) && (c->fpsm & 0xFu) == 0;
+    if (!whole || d->abe || d->ate || d->date || c->fbmsk) hw_hash_blocks(h, db, nd);
+    uint64_t key = (h[0] * 0xC2B2AE3D27D4EB4Full ^ h[1]) * 0x9E3779B97F4A7C15ull ^ (h[2] >> 7), key2 = h[3] * 0xC2B2AE3D27D4EB4Full ^ h[2] ^ (h[0] >> 11);
+    HwMemo *m = &tab[(key >> 40) % HW_MEMO];
+    if (m->key != key || m->key2 != key2 || m->n != nd) {
+        gs_draw_sprite(*v0, *v1);
+        g_hw_memo_miss++;
+        while (total > HW_MEMO_MAX) {
+            HwMemo *o = &tab[hand++ % HW_MEMO];
+            total -= o->cap * 256u;
+            free(o->px);
+            memset(o, 0, sizeof *o);
+        }
+        if (m->cap < nd) {
+            total += (nd - m->cap) * 256u;
+            free(m->px);
+            m->px = (uint8_t *)malloc((size_t)nd * 256u);
+            m->cap = nd;
+            if (!m->px) { total -= nd * 256u; memset(m, 0, sizeof *m); return 1; }
+        }
+        for (uint32_t i = 0; i < nd; i++) memcpy(m->px + (size_t)i * 256u, g_vram + (size_t)db[i] * 256u, 256);
+        m->key = key; m->key2 = key2; m->n = nd;
+        return 1;
+    }
+    g_hw_memo_hit++;
+    for (uint32_t i = 0; i < nd; i++) memcpy(g_vram + (size_t)db[i] * 256u, m->px + (size_t)i * 256u, 256);
+    return 1;
+}
+
 static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     uint32_t ep = gs_eff_prim();
     if (g_hw_pend.on) hw_pend_emit();
@@ -371,7 +466,11 @@ static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     int k = hw_begin(ep, 1, c->fbw <= 2u ? hw_small(ep, x0, y0, x1, y1, s.u0, s.v0, s.u1, s.v1) : 1);
     if (k == 1 && g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 1, 1); }
     hw_bb(x0, y0, x1, y1);
-    if (k == 2) return 0;
+    if (k == 2) {
+        s.x0 = (float)v0->x; s.y0 = (float)v0->y; s.x1 = (float)v1->x; s.y1 = (float)v1->y;
+        s.rgba = v1->rgba; s.fog = v1->f;
+        return hw_memo(v0, v1, &s);
+    }
     s.x0 = (float)v0->x * 0.0625f; s.y0 = (float)v0->y * 0.0625f;
     s.x1 = (float)v1->x * 0.0625f; s.y1 = (float)v1->y * 0.0625f;
     uint32_t z = v1->z > g_d.zmax ? g_d.zmax : v1->z;
@@ -491,11 +590,27 @@ uint32_t gs_hw_blocks(uint32_t bp, uint32_t bw, uint32_t psm, int32_t x, int32_t
     uint32_t bwd = (l <= LAY_32Z) ? 8u : (l == LAY_4) ? 32u : 16u, bht = (l >= LAY_8) ? 16u : 8u, sh = (l == LAY_4) ? 9u : 8u;
     uint32_t n = 0;
     if (w <= 0 || h <= 0) return 0;
+    /* the same few hundred rectangles are asked for again and again */
+    enum { CACHED = 512, MAXN = 256 };
+    static struct { uint32_t k[8], n; uint16_t b[MAXN]; } cache[CACHED];
+    const uint32_t k[8] = { bp + 1u, bw, psm, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, 0 };
+    uint32_t hh = 0;
+    for (int i = 0; i < 7; i++) hh = (hh ^ k[i]) * 0x9E3779B1u, hh ^= hh >> 15;
+    hh %= CACHED;
+    if (memcmp(cache[hh].k, k, sizeof k) == 0 && cache[hh].n <= cap) {
+        memcpy(out, cache[hh].b, cache[hh].n * sizeof *out);
+        return cache[hh].n;
+    }
     for (uint32_t yy = (uint32_t)y & ~(bht - 1u); (int32_t)yy < y + h; yy += bht)
         for (uint32_t xx = (uint32_t)x & ~(bwd - 1u); (int32_t)xx < x + w; xx += bwd) {
             if (n >= cap) return n;
             out[n++] = (uint16_t)(gs_lay_addr(L, base, bwe, xx, yy) >> sh);
         }
+    if (n <= MAXN) {
+        memcpy(cache[hh].k, k, sizeof k);
+        memcpy(cache[hh].b, out, n * sizeof *out);
+        cache[hh].n = n;
+    }
     return n;
 }
 

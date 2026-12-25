@@ -335,11 +335,19 @@ impl ApplicationHandler for MohApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // Cap the presenter at ~60 Hz: some drivers ignore FIFO when the swapchain is
+                // Cap the presenter at the refresh rate of the screen: some drivers ignore FIFO when the swapchain is
                 // not composited, and an uncapped loop steals a core from the game thread.
                 {
                     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-                    let frame = std::time::Duration::from_micros(16_667);
+                    static HZ: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 60_000)); // frame count, refresh rate in mHz
+                    let mut hz = HZ.lock().unwrap();
+                    if hz.0 % 256 == 0 {
+                        hz.1 = self.gpu.as_ref().and_then(|g| g.window.current_monitor()).and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000).clamp(30_000, 360_000);
+                    }
+                    hz.0 = hz.0.wrapping_add(1);
+                    let hz = hz.1;
+                    // a little shorter than one refresh: vsync does the exact timing
+                    let frame = std::time::Duration::from_micros(980_000_000 / hz as u64);
                     let mut last = LAST.lock().unwrap();
                     if let Some(t) = *last {
                         let el = t.elapsed();

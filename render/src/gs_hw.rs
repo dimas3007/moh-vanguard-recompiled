@@ -20,6 +20,20 @@ use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Fast hasher for the small integer keys looked up on every draw.
+#[derive(Default)]
+struct KeyHash(u64);
+impl std::hash::Hasher for KeyHash {
+    fn finish(&self) -> u64 { self.0 ^ self.0 >> 29 }
+    fn write(&mut self, b: &[u8]) { for &c in b { self.write_u64(c as u64); } }
+    fn write_u8(&mut self, v: u8) { self.write_u64(v as u64); }
+    fn write_u32(&mut self, v: u32) { self.write_u64(v as u64); }
+    fn write_i32(&mut self, v: i32) { self.write_u64(v as u32 as u64); }
+    fn write_u64(&mut self, v: u64) { self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+    fn write_usize(&mut self, v: usize) { self.write_u64(v as u64); }
+}
+type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<KeyHash>>;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct GsHwVtx { x: f32, y: f32, z: f32, rgba: u32, s: f32, t: f32, q: f32, fog: u32 }
@@ -76,7 +90,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// The newest displayed frame.
 #[derive(Clone)]
-pub struct Shown { pub tex: wgpu::Texture, pub view: wgpu::TextureView, pub serial: u64 }
+pub struct Shown { pub tex: wgpu::Texture, pub view: wgpu::TextureView }
 pub static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 #[repr(C)]
@@ -93,7 +107,7 @@ struct U {
     fix: f32, bout: u32, fbmsk: u32, datm: u32,
     ta: [f32; 4],
     page: [i32; 4],
-    pad: [u32; 4],
+    org: [f32; 4],
 }
 const U_STRIDE: usize = 256;
 
@@ -102,6 +116,7 @@ const F_SPRITE: u32 = 16; const F_TCC: u32 = 32; const F_HWSAMPLE: u32 = 64; con
 const F_ATEST: u32 = 256; const F_ATFAIL: u32 = 512; const F_DATE: u32 = 1024; const F_DSTRGB24: u32 = 2048;
 const F_COLCLAMP: u32 = 4096; const F_PABE: u32 = 8192; const F_ABE: u32 = 16384; const F_MASK: u32 = 32768;
 const F_LOD0: u32 = 1 << 18; const F_BLOCKY: u32 = 1 << 19;
+const F_COPY: u32 = 1 << 20; const F_FREE: u32 = 1 << 21;
 
 const SMP_REPX: u32 = 1; const SMP_REPY: u32 = 2; const SMP_MIPS: u32 = 4;
 
@@ -159,7 +174,7 @@ struct Surf {
 struct Depth { zbp: u32, w: u32, h: u32, samples: u32, view: wgpu::TextureView, fresh: bool }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
-struct PipeKey { bout: u8, blend: u8, mask: u8, zcmp: u8, zwrite: bool, depth: bool, samples: u8, spr: bool, test: bool }
+struct PipeKey { bout: u8, blend: u8, mask: u8, zcmp: u8, zwrite: bool, depth: bool, samples: u8, spr: bool, test: u8 } // test: 0 none, 1 discard, 2 sample coverage
 
 struct Tables {
     ubl: wgpu::BindGroupLayout, tbl: wgpu::BindGroupLayout, abl: wgpu::BindGroupLayout,
@@ -232,7 +247,7 @@ impl Tables {
             }),
             multisample: wgpu::MultisampleState { count: k.samples as u32, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
-                module: &self.module, entry_point: Some(match (k.test, matches!(k.blend, 1 | 4 | 6..=9)) { (false, false) => "fs_plain", (false, true) => "fs_plain2", (true, false) => "fs_test", (true, true) => "fs_test2" }), compilation_options: Default::default(),
+                module: &self.module, entry_point: Some(match (k.test, matches!(k.blend, 1 | 4 | 6..=9)) { (0, false) => "fs_plain", (0, true) => "fs_plain2", (1, false) => "fs_test", (1, true) => "fs_test2", (_, false) => "fs_cover", (_, true) => "fs_cover2" }), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: RGBA8, blend, write_mask: wgpu::ColorWrites::from_bits_truncate(k.mask as u32) })],
             }),
             multiview: None, cache: None,
@@ -308,8 +323,9 @@ impl Exec {
         while let Ok(f) = rx.recv() {
             if f.quit { break; }
             let t0 = Instant::now();
+            let whole = f.ops.iter().any(|o| matches!(o, Op::Shown(_)));
             self.frame(f);
-            ENC_US.store(t0.elapsed().as_micros() as u64, Relaxed);
+            if whole { ENC_US.store(t0.elapsed().as_micros() as u64, Relaxed); }
         }
     }
 
@@ -492,13 +508,13 @@ pub struct Hw {
     gen: u64,
     bits32: [[u32; 8]; 4],
     bits16: [[u32; 4]; 8],
-    refs: HashMap<TexKey, TexRef>,
-    contents: HashMap<u64, Content>,
+    refs: Map<TexKey, TexRef>,
+    contents: Map<u64, Content>,
     tex_bytes: usize,
-    pals: HashMap<u64, (Rc<Img>, u64)>,
-    aux: HashMap<u64, wgpu::BindGroup>,  // palette hash -> group 2 without a target copy
-    pipes: HashMap<PipeKey, wgpu::RenderPipeline>,
-    blits: HashMap<(bool, u32), wgpu::RenderPipeline>,
+    pals: Map<u64, (Rc<Img>, u64)>,
+    aux: Map<u64, wgpu::BindGroup>,  // palette hash -> group 2 without a target copy
+    pipes: Map<PipeKey, wgpu::RenderPipeline>,
+    blits: Map<(bool, u32), wgpu::RenderPipeline>,
     samplers: Vec<Option<wgpu::Sampler>>,
     black: Rc<Img>,
     lut: wgpu::TextureView,
@@ -508,7 +524,7 @@ pub struct Hw {
     last_pipe: Option<PipeKey>,
     last_bind: [u64; 3],
     last_sc: [u32; 4],
-    frame: u64, serial: u64,
+    frame: u64,
     out_w: u32, out_h: u32, pend: (u32, u32, u32),
     scale_set: i32, aa: u32, aniso: u16,
     blk: Vec<u16>,
@@ -562,10 +578,10 @@ impl Hw {
         let black = Rc::new(Img { tex: btex, view: bview, w: 1, h: 1, bgs: Default::default() });
         let mut h = Hw {
             tx, fr, vram: std::ptr::null(), surfs: Vec::new(), depths: Vec::new(), own_s: [0; 512], own_m: [0; 512],
-            gens: vec![1; 16384], gen: 1, bits32, bits16, refs: HashMap::new(), contents: HashMap::new(), tex_bytes: 0,
-            pals: HashMap::new(), aux: HashMap::new(), pipes: HashMap::new(), blits: HashMap::new(), samplers: vec![None; 8],
+            gens: vec![1; 16384], gen: 1, bits32, bits16, refs: Map::default(), contents: Map::default(), tex_bytes: 0,
+            pals: Map::default(), aux: Map::default(), pipes: Map::default(), blits: Map::default(), samplers: vec![None; 8],
             black, lut: lview, snap: None, ring: Vec::new(), ring_i: 0, pass: None, last_pipe: None, last_bind: [0; 3], last_sc: [0; 4],
-            frame: 0, serial: 0, out_w: 640, out_h: 448, pend: (0, 0, 0), scale_set, aa, aniso, blk: vec![0; 16384],
+            frame: 0, out_w: 640, out_h: 448, pend: (0, 0, 0), scale_set, aa, aniso, blk: vec![0; 16384],
             n_draw: 0, n_pass: 0, n_read: 0, n_tex: 0, stats: String::new(), warned: 0, trace: std::env::var("MOH_HW_TRACE").is_ok(), t, gpu,
         };
         h.warm_up();
@@ -581,7 +597,8 @@ impl Hw {
             let v: Vec<u8> = l.split_whitespace().filter_map(|s| s.parse().ok()).collect();
             if v.len() != 9 { continue; }
             let samples = if v[6] > 1 { if self.aa == 1 { continue; } self.aa as u8 } else { 1 };
-            let k = PipeKey { bout: v[0], blend: v[1], mask: v[2], zcmp: v[3], zwrite: v[4] != 0, depth: v[5] != 0, samples, spr: v[7] != 0, test: v[8] != 0 };
+            let k = PipeKey { bout: v[0], blend: v[1], mask: v[2], zcmp: v[3], zwrite: v[4] != 0, depth: v[5] != 0, samples, spr: v[7] != 0, test: v[8] };
+            if self.aa == 1 && k.test == 2 { continue; }
             let p = self.t.pipeline(&self.gpu.device, PipeKey { bout: 0, ..k });
             self.pipes.insert(PipeKey { bout: 0, ..k }, p);
         }
@@ -910,7 +927,7 @@ impl Hw {
         pages.dedup();
         if pages.is_empty() { return; }
         self.n_read += 1;
-        let mut by_surf: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_surf: Map<usize, Vec<usize>> = Map::default();
         for p in pages { by_surf.entry(self.own_s[p] as usize - 1).or_default().push(p); }
         let mut waits = Vec::new();
         for (s, pages) in by_surf {
@@ -1127,6 +1144,21 @@ impl Hw {
 
     // ------------------------------------------------------------ drawing
 
+    /// A small target that lies inside a larger surface of the same width (the game splits bloom
+    /// targets into single pages): draw into that surface instead of moving its pages back and forth.
+    fn host(&self, fbp: u32, fbw: u32, c16: u32, bb: [i32; 4]) -> (u32, i32, i32) {
+        let o = self.own_s[fbp as usize & 511] as usize;
+        if o != 0 && fbw != 0 && fbw < 8 {
+            let s = &self.surfs[o - 1];
+            if s.fbp < fbp && s.fbw == fbw && s.c16 == c16 {
+                let k = fbp - s.fbp;
+                let (x, y) = ((k % fbw * 64) as i32, (k / fbw * Self::page_h(c16)) as i32);
+                if x + bb[2] <= s.gw as i32 && y + bb[3] <= s.gh as i32 { return (s.fbp, x, y); }
+            }
+        }
+        (fbp, 0, 0)
+    }
+
     fn depth(&mut self, zbp: u32, s: usize) -> usize {
         let (w, h, n) = (self.surfs[s].img.w, self.surfs[s].img.h, if self.surfs[s].ms.is_some() { self.aa } else { 1 });
         if let Some(i) = self.depths.iter().position(|z| z.zbp == zbp && z.w == w && z.h == h && z.samples == n) { return i; }
@@ -1173,12 +1205,15 @@ impl Hw {
             if !none && !all { partial = true; }
         }
         if rgb24 { cmask &= 7; }
-        let zwrite = d.flags & ZWRITE != 0;
+        // Post-processing sprites on small targets leave Z writes on without ever testing that depth.
+        let zwrite = d.flags & ZWRITE != 0 && !(spr && d.fbw < 8 && d.ztst == 1);
         let zuse = d.ztst != 1 || zwrite;
         if cmask == 0 && !zwrite { return; }
         if d.ztst == 0 { return; }
 
-        let target = self.surface(d.fbp, d.fbw, c16, bb[3] as u32);
+        let (fbp, ox, oy) = if zuse { (d.fbp, 0, 0) } else { self.host(d.fbp, d.fbw, c16, bb) };
+        let sbb = [bb[0] + ox, bb[1] + oy, bb[2] + ox, bb[3] + oy]; // in the surface
+        let target = self.surface(fbp, d.fbw, c16, sbb[3] as u32);
         if !spr && zuse && d.fbw >= 8 { self.promote(target); }
         let mut src = if d.flags & TEX != 0 { Some(self.source(d, target)) } else { None };
 
@@ -1239,7 +1274,7 @@ impl Hw {
                 if (a, b, dd) == (0, 2, 1) { bout = 6; blend = 10; twice = true; } else { bout = 7; }
             } else {
                 (bout, blend) = match (a, b, dd) {
-                    (0, 1, 1) => (1, 1), (0, 2, 1) => (1, 2), (0, 2, 2) => (1, 0), (2, 0, 1) => (1, 3),
+                    (0, 1, 1) => (8, 1), (0, 2, 1) => (1, 2), (0, 2, 2) => (1, 0), (2, 0, 1) => (1, 3),
                     (1, 2, 2) => (2, 4), (1, 2, 1) => (3, 5), (1, 2, 0) => (0, 6), (0, 1, 2) => (1, 7), (0, 1, 0) => (5, 7),
                     (1, 0, 0) => (4, 6), (1, 0, 2) => (1, 8), (0, 2, 0) => (5, 0), (2, 0, 0) => (4, 0),
                     (2, 1, 1) => (0, 9), (2, 1, 0) => (0, 7), (2, 1, 2) => (0, 9), (2, 0, 2) => (2, 0),
@@ -1248,6 +1283,8 @@ impl Hw {
                 if (a, b, dd) == (0, 1, 1) && c == 0 && alo >= 128 && ahi == 128 { bout = 0; blend = 0; }
             }
         }
+        // Blur chains add up dozens of samples: 8-bit rounding of each blend would show, so blend exactly.
+        if spr && d.fbw < 8 && blend == 1 && !twice { bout = 7; blend = 0; }
         if color_off { for p in passes.iter_mut() { p.1 &= 8; } passes.retain(|p| p.1 != 0 || p.2); if passes.is_empty() { return; } }
         let need_dst = bout == 7 || date;
 
@@ -1259,9 +1296,9 @@ impl Hw {
                 let area: f32 = s.iter().map(|s| ((s.r[2].abs().min(bb[2] as f32) - s.r[0].max(bb[0] as f32)) * (s.r[3].min(bb[3] as f32) - s.r[1].max(bb[1] as f32))).max(0.0)).sum();
                 area >= ((bb[2] - bb[0]) * (bb[3] - bb[1])) as f32
             };
-            self.load(target, bb, over);
+            self.load(target, sbb, over);
         }
-        let dst = if need_dst { Some(self.snapshot(target, bb)) } else { None };
+        let dst = if need_dst { Some(self.snapshot(target, sbb)) } else { None };
         if let (Some(s), Some(n)) = (&mut src, &dst) {
             // the only snapshot texture was reused for the target copy
             if Rc::ptr_eq(&s.img, n) { let r = [0, 0, self.surfs[target].gw as i32, self.surfs[target].gh as i32]; let keep = self.snapshot(target, r); s.img = keep; }
@@ -1297,7 +1334,7 @@ impl Hw {
             inv: [2.0 / s.gw as f32, 2.0 / s.gh as f32], scale: [s.sx, s.sy], shift: [0.46875; 2],
             atst, aref: aref as f32, fix: fix as f32, bout, fbmsk: m | if rgb24 { 0xFF00_0000 } else { 0 }, datm, ablend: [a, b, c, dd],
             fog: [(d.fogcol & 255) as f32, (d.fogcol >> 8 & 255) as f32, (d.fogcol >> 16 & 255) as f32, 0.0],
-            tdim: [1.0; 2], tscale: [1.0; 2], ..Default::default()
+            tdim: [1.0; 2], tscale: [1.0; 2], org: [ox as f32, oy as f32, 0.0, 0.0], ta: [0.0, 0.0, 0.0, samples as f32], ..Default::default()
         };
         let mut f = d.tfx << 16;
         let mut set = |on: bool, bit: u32| if on { f |= bit; };
@@ -1320,6 +1357,11 @@ impl Hw {
             let one_to_one = spr && unsafe { let q = &*d.spr; ((q.uv[2] - q.uv[0]).abs() - (q.r[2] - q.r[0]).abs()).abs() < 0.51 && ((q.uv[3] - q.uv[1]).abs() - (q.r[3] - q.r[1]).abs()).abs() < 0.51 };
             let smooth = !linear && scaled && s.cpu && spr && one_to_one;
             linear |= smooth;
+            // Copies between surfaces (scene to display buffer) keep every pixel of the render size.
+            let from_surf = spr && scaled && !s.cpu && s.mode % 5 == 0 && d.wms != 3 && d.wmt != 3;
+            let copy = from_surf && !linear && one_to_one;
+            set(copy, F_COPY);
+            set(copy || (from_surf && linear), F_FREE);
             set(linear, F_LINEAR);
             set(!linear, F_BLOCKY);
             // small targets (bloom, blur chains) add up many samples: filter them exactly like the GS
@@ -1335,7 +1377,7 @@ impl Hw {
             u.region = [d.minu, d.maxu, d.minv, d.maxv];
             u.src = if s.mode == 5 { 0 } else { s.mode };
             u.page = s.page;
-            u.ta = [(d.texa & 255) as f32, (d.texa >> 8 & 255) as f32, (d.texa >> 16 & 1) as f32, 0.0];
+            u.ta = [(d.texa & 255) as f32, (d.texa >> 8 & 255) as f32, (d.texa >> 16 & 1) as f32, samples as f32];
         }
 
         // ---- geometry ----
@@ -1381,11 +1423,12 @@ impl Hw {
         }
         let s = &self.surfs[target];
         let px = |v: i32, k: f32, lim: u32| ((v.max(0) as f32 * k).round() as u32).min(lim);
-        let (x0, y0, x1, y1) = (px(d.sc[0], s.sx, iw), px(d.sc[1], s.sy, ih), px(d.sc[2], s.sx, iw), px(d.sc[3], s.sy, ih));
+        let (x0, y0, x1, y1) = (px(d.sc[0] + ox, s.sx, iw), px(d.sc[1] + oy, s.sy, ih), px(d.sc[2] + ox, s.sx, iw), px(d.sc[3] + oy, s.sy, ih));
         if x0 >= x1 || y0 >= y1 { return; }
         let sc = [x0, y0, x1 - x0, y1 - y0];
         if sc != self.last_sc { self.fr.ops.push(Op::Scissor(sc)); self.last_sc = sc; }
 
+        let cover = samples > 1 && !spr && !date && f & F_HWSAMPLE != 0 && src.as_ref().map_or(false, |s| s.cpu) && (atst == 5 || atst == 6);
         for (test, cm, zw) in passes {
             // Cs * Ad / 128 as twice Cs * Ad / 256
             let rep = if twice && cm & 7 != 0 { 2 } else { 1 };
@@ -1396,13 +1439,13 @@ impl Hw {
                 u.flags = f | match test { 1 => F_ATEST, 2 => F_ATFAIL, _ => 0 };
                 let k = PipeKey {
                     bout: 0, blend: if cm & 7 == 0 { 0 } else { blend }, mask: cm as u8,
-                    zcmp: if zuse { d.ztst as u8 } else { 1 }, zwrite: zw && last, depth: with_z, samples: samples as u8, spr, test: test != 0 || date,
+                    zcmp: if zuse { d.ztst as u8 } else { 1 }, zwrite: zw && last, depth: with_z, samples: samples as u8, spr, test: if test != 0 && cover { 2 } else { (test != 0 || date) as u8 },
                 };
                 if self.last_pipe != Some(k) {
                     if !self.pipes.contains_key(&k) {
                         let p = self.t.pipeline(&self.gpu.device, k);
                         if gpu::cfg_int("hw_pipelog", 0) != 0 {
-                            println!("[GS-PIPE] 0 {} {} {} {} {} {} {} {}", k.blend, k.mask, k.zcmp, k.zwrite as u8, k.depth as u8, k.samples, k.spr as u8, k.test as u8);
+                            println!("[GS-PIPE] 0 {} {} {} {} {} {} {} {}", k.blend, k.mask, k.zcmp, k.zwrite as u8, k.depth as u8, k.samples, k.spr as u8, k.test);
                         }
                         self.pipes.insert(k, p);
                     }
@@ -1433,8 +1476,7 @@ impl Hw {
         let r = self.ring[self.ring_i].clone();
         self.end_pass();
         self.fr.ops.push(Op::Copy { src: img.tex.clone(), dst: r.tex.clone(), r: [0, 0, pw, ph] });
-        self.serial += 1;
-        self.fr.ops.push(Op::Shown(Shown { tex: r.tex.clone(), view: r.view.clone(), serial: self.serial }));
+        self.fr.ops.push(Op::Shown(Shown { tex: r.tex.clone(), view: r.view.clone() }));
         self.stats = format!("draws={} passes={} readbacks={} new_tex={} tex_mb={} surfaces={} pipes={} enc_ms={:.2} gpu_ms={:.2}",
             self.n_draw, self.n_pass, self.n_read, self.n_tex, self.tex_bytes >> 20, self.surfs.len(), self.pipes.len(),
             ENC_US.load(Relaxed) as f64 / 1000.0, GPU_US.load(Relaxed) as f64 / 1000.0);
@@ -1481,7 +1523,7 @@ pub extern "C" fn moh_hw_ready() -> i32 { gpu::get().map_or(0, |g| g.gs_capable 
 
 #[no_mangle]
 pub extern "C" fn moh_hw_init_offscreen() -> i32 {
-    if gpu::get().is_none() { gpu::create(None); }
+    if gpu::get().is_none() { if let Err(e) = gpu::create(None) { println!("[RENDER] {e}"); } }
     moh_hw_ready()
 }
 

@@ -21,8 +21,9 @@ struct U {
     bout: u32,            // blend output form, see blend_out()
     fbmsk: u32,
     datm: u32,
-    ta: vec4<f32>,        // TA0, TA1, AEM, dither
+    ta: vec4<f32>,        // TA0, TA1, AEM, MSAA samples
     page: vec4<i32>,      // PSMT8 on a 32-bit surface: page offset, texture bw, surface bw
+    org: vec4<f32>,       // xy: position of the target inside its surface, GS pixels
 };
 
 const F_TEX: u32 = 1u;
@@ -44,6 +45,8 @@ const F_MASK: u32 = 32768u;    // partial FBMSK
 const F_TFX: u32 = 16u;        // TFX in bits 16..17
 const F_LOD0: u32 = 262144u;
 const F_BLOCKY: u32 = 524288u; // nearest sampling
+const F_COPY: u32 = 1048576u;  // 1:1 sprite from a surface of the same scale: copy its pixels
+const F_FREE: u32 = 2097152u;  // sprite from a surface: no clamping at the sprite edges
 
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -62,7 +65,7 @@ struct V {
 };
 
 fn place(p: vec2<f32>, z: f32) -> vec4<f32> {
-    let q = p + u.shift / u.scale;
+    let q = p + u.org.xy + u.shift / u.scale;
     return vec4<f32>(q.x * u.inv.x - 1.0, 1.0 - q.y * u.inv.y, z, 1.0);
 }
 
@@ -133,6 +136,7 @@ fn texel(c: vec2<i32>) -> vec4<f32> {
 }
 
 fn sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    if ((u.flags & F_COPY) != 0u) { return ct24(round(textureLoad(tex, vec2<i32>((uv + u.torg) * u.tscale), 0) * 255.0)); }
     if ((u.flags & F_LINEAR) == 0u) { return texel(vec2<i32>(floor(uv))); }
     if ((u.flags & F_HWSAMPLE) != 0u) {
         var t = uv;
@@ -178,15 +182,21 @@ const E: f32 = 0.004;
 
 fn shade(v: V) -> vec4<f32> {
     var stq = v.stq;
-    let frag = v.pos.xy / u.scale;
+    let frag = v.pos.xy / u.scale - u.org.xy;
     var uv = stq.xy / stq.z;
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     if ((u.flags & F_SPRITE) != 0u) {
-        var g = frag;
-        if ((u.flags & F_BLOCKY) == 0u) { g = clamp(frag - 0.5, v.sprd.zw, v.spre); }
+        var g = frag - 0.5;
+        if ((u.flags & F_FREE) != 0u) {}
+        else if ((u.flags & F_BLOCKY) == 0u) { g = clamp(frag - 0.5, v.sprd.zw, v.spre); }
         else { g = clamp(floor(frag + E), v.sprd.zw, v.spre); }
         uv = v.spr.zw + (g - v.spr.xy) * v.sprd.xy;
+        if ((u.flags & F_COPY) != 0u) {
+            let base = floor(v.spr.zw + (v.sprd.zw - v.spr.xy) * v.sprd.xy + E);
+            let o = frag - v.sprd.zw;
+            uv = select(base + o, base + 1.0 - o, v.sprd.xy < vec2<f32>(0.0));
+        }
     }
     var c = floor(clamp(v.col, vec4<f32>(0.0), vec4<f32>(255.0)) + E);
     if ((u.flags & F_TEX) != 0u) {
@@ -227,6 +237,9 @@ fn blend_out(v: V, cs: vec4<f32>) -> O {
         case 3u: { c = vec3<f32>(f * 255.0); }
         case 4u: { c = max(c * (1.0 - f), vec3<f32>(0.0)); }
         case 5u: { c = c * (1.0 + f); }
+        // The GS truncates the finished sum, the GPU rounds source and sum. Truncating the source darkens
+        // stacks of fog layers by 2 of 255, rounding it brightens them as much: go halfway.
+        case 8u: { c = floor(c * f + 0.25); }
         case 6u: { c = min(c * 255.0 / 256.0, vec3<f32>(255.0)); }
         default: {
             // everything the fixed function cannot express: blend with a copy of the target
@@ -283,6 +296,43 @@ fn fs_test2(v: V) -> O {
     let c = shade(v);
     if (!tested(v, c)) { discard; }
     return blend_out(v, c);
+}
+
+// Alpha test with MSAA: cover as many samples as the edge covers of the pixel, so that leaves and
+// fences get smooth edges. The pass for failing pixels takes the other samples.
+fn coverage(a: f32) -> u32 {
+    let n = u.ta.w;
+    let edge = u.aref + select(0.0, 1.0, u.atst == 6u) - 0.5;
+    let k = u32(round(clamp((a - edge) / max(fwidth(a), 1.0) + 0.5, 0.0, 1.0) * n));
+    let m = (1u << k) - 1u;
+    return select(m, ((1u << u32(n)) - 1u) ^ m, (u.flags & F_ATFAIL) != 0u);
+}
+
+struct C1 { @location(0) c: vec4<f32>, @builtin(sample_mask) m: u32 };
+struct C2 {
+    @location(0) c: vec4<f32>,
+    @location(0) @second_blend_source f: vec4<f32>,
+    @builtin(sample_mask) m: u32,
+};
+
+@fragment
+fn fs_cover(v: V) -> C1 {
+    let c = shade(v);
+    var o: C1;
+    o.m = coverage(c.a);
+    o.c = blend_out(v, c).c;
+    return o;
+}
+
+@fragment
+fn fs_cover2(v: V) -> C2 {
+    let c = shade(v);
+    let b = blend_out(v, c);
+    var o: C2;
+    o.m = coverage(c.a);
+    o.c = b.c;
+    o.f = b.f;
+    return o;
 }
 
 // ---- copies between surfaces: rectangles in target pixels, texture coordinates normalised ----

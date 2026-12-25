@@ -133,7 +133,7 @@ def main():
         res = subprocess.run(cmd, capture_output=True, text=True)
         return src, obj, res.returncode, res.stderr
 
-    workers = max(1, min(os.cpu_count() or 4, 8))
+    workers = max(1, int(os.environ.get("MOH_JOBS", 0)) or min(os.cpu_count() or 4, 8))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(compile_one, s) for s in unique_sources]
         done = 0
