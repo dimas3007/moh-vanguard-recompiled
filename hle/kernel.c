@@ -315,6 +315,44 @@ uint64_t moh_vblank_index(void) {
     return last;
 }
 
+/* Script commands `vb` and `gameplay`: the script thread names a VBLANK; the game thread stops
+ * there and goes on when the script asks for the next one. Input changes and memory dumps in
+ * between happen at an exact guest time, so runs with different frame rates can be compared. */
+static uint32_t g_gameplay_frames;       /* frames with a player in control (hle_player_input_tick) */
+uint32_t g_gameplay_player;              /* that player's guest address */
+void moh_gameplay_frame(uint32_t player) { g_gameplay_frames++; g_gameplay_player = player; }
+static volatile LONG64 g_script_vb = 0;  /* VBLANK to stop at, 0 = none, -1 = first gameplay frame */
+static uint64_t g_script_vb_last;
+static HANDLE g_script_reached, g_script_go;
+
+static void script_vblank_stop(void) {
+    static uint32_t frames0;
+    LONG64 t = g_script_vb;
+    if (t == 0) { frames0 = g_gameplay_frames; return; }
+    if (t < 0 ? g_gameplay_frames == frames0 : g_pump_vblanks < (uint64_t)t) return;
+    g_script_vb = 0;
+    g_script_vb_last = g_pump_vblanks;
+    frames0 = g_gameplay_frames;
+    SetEvent(g_script_reached);
+    WaitForSingleObject(g_script_go, INFINITE);
+}
+
+/* n > 0: run n VBLANKs on from the last stop; n = 0: let go; n < 0: to the first gameplay frame. */
+void moh_script_run_vblanks(int n) {
+    static int held;
+    if (!g_script_reached) {
+        g_script_reached = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_script_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    }
+    uint64_t from = held ? g_script_vb_last : g_pump_vblanks;
+    g_script_vb = n > 0 ? (LONG64)(from + (uint64_t)n) : n;
+    if (held) SetEvent(g_script_go);
+    held = 0;
+    if (n == 0) return;
+    WaitForSingleObject(g_script_reached, INFINITE);
+    held = 1;
+}
+
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
@@ -331,6 +369,7 @@ static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
         }
         g_pump_vblanks++;
         g_vb_delivered_at = moh_clock_now();
+        script_vblank_stop();
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
@@ -473,6 +512,7 @@ static DWORD WINAPI moh_irq_timer_thread(LPVOID param) {
  * the running thread, then preempts it if a handler readied a higher-priority thread. */
 void moh_irq_poll(EEContext *ctx) {
     g_moh_irq_pending = 0;
+    if (moh_clock_virtual()) moh_clock_advance(moh_clock_freq() / 20000); /* loops nobody waits in must end too */
     if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) return;
     g_polls++;
     moh_deliver_interrupts(ctx, 0);
@@ -549,12 +589,14 @@ void moh_spin_wait(EEContext *ctx) {
  * The frame limiter (0x0012EC68) waits until 0x4EDB34 VBLANKs have passed since the last frame
  * and returns how many did; that number times 0x4EDB14 is the frame's time step (0x4F0458, in
  * 1/60 s), which the whole simulation is scaled by. The game asks for 2 (30 fps). */
+int g_moh_fps = -1;
 void hle_frame_limiter(EEContext *ctx) {
-    static int fps = -1;
+    int fps = g_moh_fps;
     if (fps < 0) {
         const char *v = moh_cfg_str("FPS", "60");
         fps = !_stricmp(v, "display") ? 60 : atoi(v);
         if (fps != 30) fps = 60;
+        g_moh_fps = fps;
         printf("[KERNEL] frame rate: %d\n", fps);
     }
     uint32_t want = ee_rd32(ctx, 0x004EDB34u);
@@ -801,6 +843,10 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
     uint32_t a3 = ctx->r[7].u32[0];
     (void)pc;
     ctx->syscall_count++;
+    if (moh_clock_virtual()) { /* polling loops with a system call in them */
+        LONGLONG now = moh_clock_now();
+        if (now >= g_next_vb.QuadPart || now >= g_next_t1.QuadPart) g_moh_irq_pending = 1;
+    }
     if (g_sc_stats < 0) g_sc_stats = getenv("MOH_SYSCALL_STATS") ? 1 : 0;
     if (g_sc_stats && num >= -256 && num < 256) {
         if (!g_sc_count[num + 256]++) g_sc_first_ra[num + 256] = ctx->r[31].u32[0];
