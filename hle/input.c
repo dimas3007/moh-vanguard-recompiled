@@ -56,12 +56,15 @@ static float guest_f32(EEContext *ctx, uint32_t addr) {
 
 /* Entry hook of the player input update 0x001EE670 (tools/recomp.py ENTRY_HOOKS).
  * $a0 = controller object with its port at +4, $a1 = player. */
+extern void moh_gameplay_frame(uint32_t player); /* hle/kernel.c */
+
 void hle_player_input_tick(EEContext *ctx) {
     const uint8_t *port = ee_ptr(ctx, ctx->r[4].u32[0] + 4u);
     if (!port || *port != 0) return;
     g_last_player_tick = GetTickCount64();
     g_menu_polled = 0;
     g_look_player = ctx->r[5].u32[0];
+    moh_gameplay_frame(g_look_player);
     float dx = g_moh_fps_input.mouse_dx, dy = g_moh_fps_input.mouse_dy;
     g_moh_fps_input.mouse_dx -= dx; /* the window thread may add between the read and here */
     g_moh_fps_input.mouse_dy -= dy;

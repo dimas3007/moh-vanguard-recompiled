@@ -61,10 +61,7 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 3. Speed. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses bands, and
    VU1 programs are recompiled (see "VU1 recompiler"). CPU time of the VU1 thread per frame in level 1_1,
    interpreter -> recompiler: plane 56 -> 5 ms, standing on the ground 124 -> 10 ms, walking 136 -> 13 ms.
-   The game thread needs 35-40 cpu-ms per kick; it now waits for the GS thread, the slowest stage.
-   Before the recompiler an idle host reached 8 kicks/s on the ground, 10-14 in the plane and 27 in
-   the menus; not measured on an idle host since. Measure with the `perf` script command and
-   `MOH_GS_ASYNC_LOG=1` (busy and CPU time of both worker threads for every flip).
+   The game thread is no longer the slowest stage; see "Speed and frame rate" below.
    Movies are on by default (`MOH_FMV=0` skips them) and play at 30 fps with sound. The old
    coloured speckle was a bit-reversed coded block pattern in the IPU's BDEC (residual blocks
    landed in the wrong place). Check with `MOH_IPU_DUMP=<file>.rgb` and `tools/moviecmp.py`:
@@ -138,6 +135,87 @@ found; whether the console does the same is unknown.
 
 Other test aids: `MOH_CRASH_RAM=<file>` writes guest RAM on a crash; script commands `poke` and
 `mouse`.
+## Speed and frame rate
+
+### Recompiler
+
+`tools/recomp.py` keeps guest registers in C locals. A whole-program data-flow analysis decides what
+goes through EEContext at each call (IN/CLOB/MUST/OUT, explained at the top of the file); a
+callee-saved register that a function saves and restores on every exit becomes a plain local.
+Loops that only wait for memory or a register to change (frame limiter, buffer swap, DMA waits) call
+`moh_spin_wait`, which sleeps until the next hardware event instead of using a whole core.
+Instructions that run in a C helper on EEContext (`mfc0`, some MMI) must leave the caller's saved
+registers there unchanged; when they did not, the EA logo movie hung.
+
+- `MOH_RECOMP_MODE=ctx` (all) or `MOH_RECOMP_CTX=0x...,0x...` (some functions) while running
+  `recomp.py` keeps every register in EEContext. If a fault goes away, the analysis is wrong for one
+  of these functions: halve the list.
+- Checks: `tools/test/ee_difftest.py`, `mmi_difftest.py`, `vu0_difftest.py`. They compare single
+  instructions and do not see faults at calls; for those, run the menu (with movies) and a level.
+
+CPU time per frame in ms. Times were taken at idle priority while the PC was in use, so an idle host
+is likely faster. "before" is r4/base at 30 fps, its only frame rate.
+
+| Scene | Build | Game | VU1 | GS | Raster workers | fps |
+|---|---|---|---|---|---|---|
+| Main menu | before | 30.9 | 0.3 | 1.5 | 8.6 | 27.0 |
+| | now, 30 | 5.1 | 0.2 | 1.1 | 8.0 | 29.9 |
+| | now, 60 | 2.3 | 0.2 | 1.2 | 9.0 | 59.9 |
+| 1_1 beach | before | 29.6 | 10.3 | 15.3 | 97.5 | 26.3 |
+| | now, 30 | 9.0 | 9.9 | 13.6 | 84.7 | 29.9 |
+| | now, 60 | 9.3 | 10.3 | 16.4 | 91.8 | 38.6 |
+| 1_2 | before | 25.9 | 10.5 | 29.3 | 113.7 | 17.7 |
+| | now, 30 | 8.7 | 10.1 | 25.3 | 100.8 | 28.8 |
+| | now, 60 | 10.0 | 10.3 | 26.8 | 108.7 | 27.7 |
+| 1_1 beach, rasterizer off | before | 30.5 | 10.4 | 8.1 | 0 | 27.0 |
+| | now, 30 | 7.8 | 7.7 | 7.1 | 0 | 29.9 |
+| | now, 60 | 5.5 | 7.7 | 7.0 | 0 | 59.8 |
+| 1_2, rasterizer off | before | 29.4 | 11.8 | 9.1 | 0 | 26.3 |
+| | now, 30 | 8.2 | 8.6 | 7.5 | 0 | 30.0 |
+| | now, 60 | 6.1 | 8.5 | 7.6 | 0 | 60.0 |
+
+The software rasterizer is what keeps levels below 60 fps. "Rasterizer off" (script command
+`raster 0`) shows what is left once the picture is drawn on the GPU.
+
+### Frame rate setting
+
+`fps = 30 | 60 | display` in `moh.ini`, or `MOH_FPS`. Default 60. The engine counts whole VBLANKs of
+59.94 Hz, so `display` means 60 for now. The limiter (`0x0012EC68`) waits `[0x4EDB34]` VBLANKs and
+returns how many passed; that is the time step (`0x4F0458`, 1/60 s) of the whole simulation. A host
+that misses 60 gets longer steps, not slow motion: in 1_1 at 41.9 fps, 2629 of 2629 VBLANKs of game
+time went by.
+
+Parts that counted frames, corrected in `hle/kernel.c`:
+
+- One AI character per frame refreshes its path (`0x001CB104`): one per 1/30 s.
+- Voice requests repeated on every frame (`0x00231770`): one per 1/30 s; a request held back counts as
+  busy, so that its caller asks again.
+- Jump height (`0x001E7328`): gravity is added in whole steps, so a jump rose 5 cm (6 %) higher at 60.
+
+Compared at 30 and 60 fps in virtual time: walking positions (equal), rounds left after each shot
+(equal), jump curve (peak 18.7189 and 18.7194), grenade flight (within 2 cm), the 1_1 intro at the
+same VBLANKs (same shots), 1_1 sound envelope (correlation 0.96). The title movie and its
+texts match VBLANK for VBLANK. Menus wait for a few frames before they change the screen, so at 60 they
+react about 0.2 s sooner, and the memory card message at boot stays 0.9 s instead of 1.6 s. AI choices,
+and what follows from them, differ between the two rates. Levels other than 1_1, 1_2, 1_4 and 2_1 were not compared.
+
+### Frame pacing
+
+- At most one finished frame is in flight between the game thread and the GS thread, so no queue
+  builds up (`MOH_GS_MAX_FLIPS`).
+- The game clears CSR.VSINT 0.2 ms after the limiter's VBLANK and waits for the next one. A short host
+  pause there cost a whole VBLANK, in about 1 frame of 30. `moh_vsint_cleared` closes that gap. In 1_2
+  (rasterizer off) the frame interval is now 33.4 ms, p99 34.0, at 30 fps and 16.7 ms, p99 17.5, at 60.
+- File reads run on a host thread (`MOH_ASYNC_IO=0` turns this off); the game thread sleeps on its
+  semaphore as on the console.
+
+### Tests in virtual time
+
+`MOH_VIRTUAL_TIME=1` moves the guest clock only when the game waits, so a run does not depend on the
+host's speed and two frame rates can be compared. Script commands: `gameplay` (stop at the first frame
+with a player in control), `vb N` (go on for N VBLANKs and stop there), `peekf`, `raster 0|1`,
+`calls` (with code recompiled under `MOH_RECOMP_COUNT`). `perf` prints CPU time per stage, frame interval,
+input to finished frame and VBLANK rate since the last `perf`.
 
 ## VU0
 

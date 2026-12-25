@@ -4,9 +4,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <immintrin.h>
 #include "ee_ctx.h"
 #include "ee_mem.h"
 #include "recomp_decls.h"
+#include "moh_clock.h"
+#include "moh_config.h"
+#include "gs.h"
 
 extern void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va);
 
@@ -208,8 +212,8 @@ static LARGE_INTEGER g_alarm_freq;
 
 static int moh_set_alarm(uint32_t time_hblank, uint32_t handler, uint32_t common) {
     LARGE_INTEGER now;
-    if (g_alarm_freq.QuadPart == 0) QueryPerformanceFrequency(&g_alarm_freq);
-    QueryPerformanceCounter(&now);
+    g_alarm_freq.QuadPart = moh_clock_freq();
+    now.QuadPart = moh_clock_now();
     for (int i = 0; i < MAX_EE_ALARMS; i++) {
         if (!g_alarms[i].active) {
             g_alarms[i].active  = 1;
@@ -235,7 +239,7 @@ static int g_in_alarm = 0;
 void moh_fire_alarms(EEContext *ctx) {
     if (g_in_alarm || ctx->in_intc || g_alarm_freq.QuadPart == 0) return;
     LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    now.QuadPart = moh_clock_now();
     for (int i = 0; i < MAX_EE_ALARMS; i++) {
         if (!g_alarms[i].active || now.QuadPart < g_alarms[i].due) continue;
         g_alarms[i].active = 0; /* one-shot; the handler re-arms if it wants */
@@ -269,9 +273,9 @@ extern void hle_pad_refresh(EEContext *ctx);
 static LARGE_INTEGER g_qpf, g_next_vb, g_next_t1;
 
 static void moh_hw_timebase(LARGE_INTEGER *now) {
-    QueryPerformanceCounter(now);
+    now->QuadPart = moh_clock_now();
     if (g_qpf.QuadPart == 0) {
-        QueryPerformanceFrequency(&g_qpf);
+        g_qpf.QuadPart = moh_clock_freq();
         g_next_vb.QuadPart = now->QuadPart;
         g_next_t1.QuadPart = now->QuadPart;
     }
@@ -311,6 +315,58 @@ uint64_t moh_vblank_index(void) {
     return last;
 }
 
+/* The game clears CSR.VSINT: the VSINT that counts as seen from now on. The limiter's own buffer swap
+ * (0x003250D0) clears it and waits for the next one. On the PS2 that is the VSINT 3.5 HBLANKs after
+ * the VBLANK the limiter waited for. Here the host can stop the thread for longer than that between
+ * the two, or the frame came late and the limiter did not wait: both cost a whole extra VBLANK (every
+ * 30th frame). So for this swap the VSINT of the last delivered VBLANK always counts as still to come. */
+static int g_limiter_swap;
+uint64_t moh_vsint_cleared(void) {
+    uint64_t n = moh_vblank_index(), delivered = g_pump_vblanks + g_vb_dropped;
+    if (g_limiter_swap && delivered && n >= delivered) n = delivered - 1u;
+    g_limiter_swap = 0;
+    return n;
+}
+
+/* Script commands `vb` and `gameplay`: the script thread names a VBLANK; the game thread stops
+ * there and goes on when the script asks for the next one. Input changes and memory dumps in
+ * between happen at an exact guest time, so runs with different frame rates can be compared. */
+static uint32_t g_gameplay_frames;       /* frames with a player in control (hle_player_input_tick) */
+uint32_t g_gameplay_player;              /* that player's guest address */
+uint64_t moh_vblanks(uint64_t *dropped) { *dropped = g_vb_dropped; return g_pump_vblanks; }
+void moh_gameplay_frame(uint32_t player) { gs_async_note_input(); g_gameplay_frames++; g_gameplay_player = player; }
+static volatile LONG64 g_script_vb = 0;  /* VBLANK to stop at, 0 = none, -1 = first gameplay frame */
+static uint64_t g_script_vb_last;
+static HANDLE g_script_reached, g_script_go;
+
+static void script_vblank_stop(void) {
+    static uint32_t frames0;
+    LONG64 t = g_script_vb;
+    if (t == 0) { frames0 = g_gameplay_frames; return; }
+    if (t < 0 ? g_gameplay_frames == frames0 : g_pump_vblanks < (uint64_t)t) return;
+    g_script_vb = 0;
+    g_script_vb_last = g_pump_vblanks;
+    frames0 = g_gameplay_frames;
+    SetEvent(g_script_reached);
+    WaitForSingleObject(g_script_go, INFINITE);
+}
+
+/* n > 0: run n VBLANKs on from the last stop; n = 0: let go; n < 0: to the first gameplay frame. */
+void moh_script_run_vblanks(int n) {
+    static int held;
+    if (!g_script_reached) {
+        g_script_reached = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_script_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    }
+    uint64_t from = held ? g_script_vb_last : g_pump_vblanks;
+    g_script_vb = n > 0 ? (LONG64)(from + (uint64_t)n) : n;
+    if (held) SetEvent(g_script_go);
+    held = 0;
+    if (n == 0) return;
+    WaitForSingleObject(g_script_reached, INFINITE);
+    held = 1;
+}
+
 static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
     for (int n = 0; n < 8 && now.QuadPart >= g_next_vb.QuadPart; n++) {
         /* Advance from the due time, not from now: a late delivery (long GS raster or DMA
@@ -326,11 +382,8 @@ static void moh_vblank_due(EEContext *ctx, LARGE_INTEGER now) {
             g_next_vb.QuadPart = now.QuadPart + period;
         }
         g_pump_vblanks++;
-        {
-            LARGE_INTEGER t;
-            QueryPerformanceCounter(&t);
-            g_vb_delivered_at = t.QuadPart;
-        }
+        g_vb_delivered_at = moh_clock_now();
+        script_vblank_stop();
         hle_pad_refresh(ctx);
         moh_fire_intc(ctx, 2u); /* VBLANK_START */
         moh_fire_intc(ctx, 3u); /* VBLANK_END */
@@ -367,6 +420,9 @@ void moh_hw_poll(EEContext *ctx, int what) {
     else if (what == 2) moh_t1_due(ctx, now);
 }
 
+extern int hle_file_reads_pending(void);
+extern void hle_file_reads_deliver(EEContext *ctx);
+
 static void moh_deliver_interrupts(EEContext *ctx, int idle) {
     LARGE_INTEGER now;
     moh_hw_timebase(&now);
@@ -377,6 +433,7 @@ static void moh_deliver_interrupts(EEContext *ctx, int idle) {
         extern void hle_sif_pump_iop(EEContext *ctx);
         hle_sif_pump_iop(ctx);
     }
+    hle_file_reads_deliver(ctx);
     moh_t1_due(ctx, now);
     /* Overflow interrupts of Timers 0, 2, 3 (causes 9, 11, 12) when MODE has CUE|OVFE. The game
      * counts HBLANKs on T0 and extends the 16-bit count in its overflow handler (0x004E9920);
@@ -474,6 +531,7 @@ static DWORD WINAPI moh_irq_timer_thread(LPVOID param) {
  * the running thread, then preempts it if a handler readied a higher-priority thread. */
 void moh_irq_poll(EEContext *ctx) {
     g_moh_irq_pending = 0;
+    if (moh_clock_virtual()) moh_clock_advance(moh_clock_freq() / 20000); /* loops nobody waits in must end too */
     if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) return;
     g_polls++;
     moh_deliver_interrupts(ctx, 0);
@@ -487,6 +545,157 @@ void moh_irq_poll(EEContext *ctx) {
         if (round >= 6 || !iop_tick_due()) break;
         hle_sif_pump_iop(ctx);
     }
+}
+
+/* ---- Waiting for the next hardware event ---- */
+static HANDLE g_wake_event;
+static HANDLE g_wait_timer;
+
+void moh_wake_game_thread(void) { if (g_wake_event) SetEvent(g_wake_event); }
+
+/* Clock ticks until the next VBLANK, VSINT, Timer 1 tick or alarm; 1 ms at most, because the
+ * IOP's sound ticks are produced by polling. */
+static LONGLONG moh_until_next_event(void) {
+    LARGE_INTEGER now;
+    moh_hw_timebase(&now);
+    LONGLONG d = g_qpf.QuadPart / 1000;
+#define NEXT(t) do { LONGLONG _d = (t) - now.QuadPart; if (_d < d) d = _d; } while (0)
+    NEXT(g_next_vb.QuadPart);
+    NEXT(g_next_t1.QuadPart);
+    LONGLONG vsint = g_vb_delivered_at + g_qpf.QuadPart * 7 / (2 * 15734) + 1;
+    if (vsint > now.QuadPart) NEXT(vsint);
+    for (int i = 0; i < MAX_EE_ALARMS; i++) if (g_alarms[i].active) NEXT(g_alarms[i].due);
+#undef NEXT
+    return d > 0 ? d : 0;
+}
+
+/* Let `ticks` of clock time pass, or less if the GS thread reports an event. The timer is only
+ * good to about 0.5 ms, so the last part is a pause loop: it decides how even frames are. */
+static void moh_wait_ticks(LONGLONG ticks) {
+    if (moh_clock_virtual()) {
+        gs_async_sync(); /* the clock jumps: whatever was sent to the GS has to be done by then */
+        moh_clock_advance(ticks);
+        return;
+    }
+    if (!g_wait_timer) {
+        g_wait_timer = moh_hr_timer_create();
+        g_wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    }
+    LONGLONG us = ticks * 1000000 / g_qpf.QuadPart;
+    if (us > 700 && g_wait_timer) {
+        LARGE_INTEGER due;
+        HANDLE h[2] = { g_wait_timer, g_wake_event };
+        due.QuadPart = -(us - 600) * 10;
+        if (SetWaitableTimer(g_wait_timer, &due, 0, NULL, NULL, FALSE)) { WaitForMultipleObjects(2, h, FALSE, 5); return; }
+    }
+    for (int i = 0; i < 64; i++) _mm_pause();
+}
+
+/* Recompiled code calls this on every turn of a loop that only waits for memory or a hardware
+ * register to change (tools/recomp.py is_spin): the frame limiter, buffer swaps, DMA waits. */
+void moh_spin_wait(EEContext *ctx) {
+    if (!g_main_ctx || ctx->in_intc || g_in_alarm || !g_moh_ei) {
+        if (moh_clock_virtual()) moh_wait_ticks(g_qpf.QuadPart / 10000);
+        else _mm_pause();
+        return;
+    }
+    LONGLONG d = moh_until_next_event();
+    if (d > 0 && !g_moh_irq_pending) moh_wait_ticks(d);
+    if (g_moh_irq_pending || moh_until_next_event() == 0) moh_irq_poll(ctx);
+}
+
+/* ---- Frame rate setting: fps = 30 | 60 | display (moh.ini, MOH_FPS) ----
+ * The frame limiter (0x0012EC68) waits until 0x4EDB34 VBLANKs have passed since the last frame
+ * and returns how many did; that number times 0x4EDB14 is the frame's time step (0x4F0458, in
+ * 1/60 s), which the whole simulation is scaled by. The game asks for 2 (30 fps). */
+int g_moh_fps = -1;
+static uint32_t g_frame30;    /* number of the current 1/30 s step ... */
+static int g_new_step30 = 1;  /* ... and whether this frame is the first one in it */
+
+/* Frame number. One AI character per frame refreshes its path (frame % characters, 0x001CB104).
+ * That is meant for 30 frames a second: keep the pace when there are more. */
+void hle_frame_number(EEContext *ctx) {
+    uint32_t n = ee_rd32(ctx, 0x004F04CCu);
+    if (ctx->r[31].u32[0] == 0x001CB10Cu && g_moh_fps > 30) n = g_new_step30 ? g_frame30 : 0xFFFFFFFFu;
+    ctx->r[2].u64[0] = (uint64_t)(int64_t)(int32_t)n;
+}
+
+/* Voice request (type $a0, soldier $a1): the function lets a set percentage of the requests of each
+ * type through. Several callers repeat a request on every frame while its reason lasts, so more
+ * frames would mean more talk. A request that repeats the one of the frame before waits for the next
+ * 1/30 s step; new ones are taken at once. */
+int hle_voice_request(EEContext *ctx) {
+    static struct { uint32_t type, who, frame; } seen[64];
+    if (g_moh_fps <= 30) return 0;
+    uint32_t type = ctx->r[4].u32[0], who = ctx->r[5].u32[0], frame = ee_rd32(ctx, 0x004F04CCu);
+    unsigned h = (type * 31u + (who >> 4) * 7u) & 63u;
+    int repeat = seen[h].type == type && seen[h].who == who && frame - seen[h].frame == 1u;
+    seen[h].type = type; seen[h].who = who; seen[h].frame = frame;
+    if (!repeat || g_new_step30) return 0;
+    ctx->r[2].u64[0] = 0; /* 0 and -1 mean busy: the callers that look at it keep the line and ask again */
+    return 1;
+}
+
+/* Player movement for one frame of $f12 VBLANKs. Gravity is added to the velocity first and the
+ * position moves by the result, so a jump falls short of the exact curve by half a frame of gravity:
+ * at 60 fps it would rise 5 cm (6 %) higher than at 30. Take the difference off the height to go to
+ * (0x1B8) once, when the player leaves the ground. The next velocity comes from the way covered, so
+ * from there on both frame rates follow the same curve. */
+void hle_player_move(EEContext *ctx) {
+    static struct { uint32_t player, flags; } last[4];
+    static unsigned next;
+    uint32_t p = ctx->r[4].u32[0], flags = ee_rd32(ctx, p + 0x200u), u;
+    float dt = ctx->f[12].f, z;
+    unsigned i = 0;
+    while (i < 4 && last[i].player != p) i++;
+    if (i == 4) { i = next++ & 3u; last[i].player = p; last[i].flags = 0; }
+    if ((last[i].flags & 4u) && !(flags & (4u | 0x2400u)) && dt < 2.0f) { /* 4: on the ground, 0x2400: no gravity */
+        u = ee_rd32(ctx, p + 0x1B8u);
+        memcpy(&z, &u, 4);
+        z -= 0.5f * 0.0054553f * (2.0f - dt) * dt; /* gravity in m per VBLANK^2 */
+        memcpy(&u, &z, 4);
+        ee_wr32(ctx, p + 0x1B8u, u);
+    }
+    last[i].flags = flags;
+}
+
+/* Test aid: calls per (function, return address), see MOH_RECOMP_COUNT in tools/recomp.py. */
+static struct { uint32_t fn, ra, n; } g_calls[8192];
+void moh_count_call(uint32_t fn, uint32_t ra) {
+    unsigned h = (fn * 2654435761u ^ ra * 40503u) >> 19 & 8191u;
+    while (g_calls[h].n && (g_calls[h].fn != fn || g_calls[h].ra != ra)) h = (h + 1u) & 8191u;
+    g_calls[h].fn = fn; g_calls[h].ra = ra; g_calls[h].n++;
+}
+void moh_dump_calls(const char *path) {
+    FILE *f = fopen(path, "w");
+    for (int i = 0; f && i < 8192; i++) if (g_calls[i].n) fprintf(f, "%08X %08X %u\n", g_calls[i].fn, g_calls[i].ra, g_calls[i].n);
+    if (f) fclose(f);
+    memset(g_calls, 0, sizeof(g_calls));
+}
+
+void hle_frame_limiter(EEContext *ctx) {
+    g_limiter_swap = 1;
+    static float steps;
+    float dt = 0;
+    uint32_t dt_bits = ee_rd32(ctx, 0x004F0458u);
+    int fps = g_moh_fps;
+    memcpy(&dt, &dt_bits, 4);
+    steps += dt; /* in 1/60 s */
+    g_new_step30 = steps >= 1.99f;
+    if (g_new_step30) {
+        g_frame30++;
+        steps = steps < 4.0f ? steps - 2.0f : 0.0f;
+        if (steps < 0) steps = 0;
+    }
+    if (fps < 0) {
+        const char *v = moh_cfg_str("FPS", "60");
+        fps = !_stricmp(v, "display") ? 60 : atoi(v);
+        if (fps != 30) fps = 60;
+        g_moh_fps = fps;
+        printf("[KERNEL] frame rate: %d\n", fps);
+    }
+    uint32_t want = ee_rd32(ctx, 0x004EDB34u);
+    if (want == (fps == 30 ? 1u : 2u)) ee_wr32(ctx, 0x004EDB34u, fps == 30 ? 2u : 1u);
 }
 
 static VOID WINAPI moh_fiber_entry(LPVOID param) {
@@ -522,15 +731,13 @@ static void moh_schedule(EEContext *cur_ctx) {
         int cur_state = g_threads[g_cur_tid].state;
         int cur_blocked = (cur_state == TH_WAIT_SEMA || cur_state == TH_SLEEP);
         if (!cur_ctx->stop_requested) {
-            if (idle_since == 0) idle_since = now;
+            if (idle_since == 0 || hle_file_reads_pending()) idle_since = now;
             if (!cur_blocked || now - idle_since < 2000u) {
-                static HANDLE idle_timer;
-                static int idle_timer_init;
                 LARGE_INTEGER t0, t1;
-                if (!idle_timer_init) { idle_timer_init = 1; idle_timer = moh_hr_timer_create(); }
                 moh_idle_pump(cur_ctx);
+                if (moh_pick_next() >= 0) continue;
                 QueryPerformanceCounter(&t0);
-                moh_hr_wait_1ms(idle_timer); /* game thread only (fibers share it) */
+                moh_wait_ticks(moh_until_next_event());
                 QueryPerformanceCounter(&t1);
                 g_idle_us += (uint64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / (g_qpf.QuadPart ? g_qpf.QuadPart : 1));
                 g_idle_ms = g_idle_us / 1000u;
@@ -731,6 +938,10 @@ void moh_syscall(EEContext *ctx, uint32_t pc) {
     uint32_t a3 = ctx->r[7].u32[0];
     (void)pc;
     ctx->syscall_count++;
+    if (moh_clock_virtual()) { /* polling loops with a system call in them */
+        LONGLONG now = moh_clock_now();
+        if (now >= g_next_vb.QuadPart || now >= g_next_t1.QuadPart) g_moh_irq_pending = 1;
+    }
     if (g_sc_stats < 0) g_sc_stats = getenv("MOH_SYSCALL_STATS") ? 1 : 0;
     if (g_sc_stats && num >= -256 && num < 256) {
         if (!g_sc_count[num + 256]++) g_sc_first_ra[num + 256] = ctx->r[31].u32[0];

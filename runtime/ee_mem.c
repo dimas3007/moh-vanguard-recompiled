@@ -7,10 +7,7 @@
 #include "vif1.h"
 #include "vu0.h"
 #include "ipu.h"
-
-/* Guest EE RAM (32 MB) and scratchpad (16 KB); main() points ctx->ram / ctx->spr here. */
-__attribute__((aligned(4096))) uint8_t g_ee_ram[EE_RAM_SIZE];
-__attribute__((aligned(4096))) uint8_t g_ee_spr[EE_SPR_SIZE];
+#include "moh_clock.h"
 
 /* DMAC channel registers (VIF1 = 0x10009000, GIF = 0x1000A000) */
 typedef struct {
@@ -145,19 +142,7 @@ typedef struct {
 } EETimer;
 
 static EETimer g_timers[4];
-static int64_t g_qpc_freq = 0;
 static uint32_t g_gs_csr_reads = 0;
-
-static int64_t now_qpc(void) {
-    LARGE_INTEGER li;
-    if (g_qpc_freq == 0) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        g_qpc_freq = f.QuadPart;
-    }
-    QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
 
 static uint32_t timer_current_count(int idx) {
     EETimer *t = &g_timers[idx];
@@ -166,7 +151,7 @@ static uint32_t timer_current_count(int idx) {
     }
     /* CLKS bits 0..1: 0=BUSCLK (147.456MHz), 1=BUSCLK/16, 2=BUSCLK/256, 3=HBLNK (~15734Hz) */
     static const double rates[4] = { 147456000.0, 9216000.0, 576000.0, 15734.26 };
-    double dt = (double)(now_qpc() - t->start_qpc) / (double)g_qpc_freq;
+    double dt = (double)(moh_clock_now() - t->start_qpc) / (double)moh_clock_freq();
     uint64_t ticks = t->base_count + (uint64_t)(dt * rates[t->mode & 3u]);
     if ((t->mode & 0x40u) && t->comp > 0) { /* ZRET: zero on compare */
         ticks %= (uint64_t)t->comp;
@@ -297,13 +282,13 @@ void ee_mmio_wr32(EEContext *ctx, uint32_t addr, uint32_t val) {
     if (phys <= 0x10001830u && (phys & 0xFFFF0000u) == 0x10000000u) {
         int idx = (phys >> 11) & 3;
         uint32_t reg = phys & 0xFFu;
-        if (reg == 0x00u) { g_timers[idx].base_count = val & 0xFFFFu; g_timers[idx].start_qpc = now_qpc(); return; }
+        if (reg == 0x00u) { g_timers[idx].base_count = val & 0xFFFFu; g_timers[idx].start_qpc = moh_clock_now(); return; }
         if (reg == 0x10u) {
             /* A MODE write does not reset COUNT (writing OVFF/EQUF only clears those flags):
              * latch the count under the old mode and keep counting from there. */
             g_timers[idx].base_count = timer_current_count(idx);
             g_timers[idx].mode = val & 0x3FFu;
-            g_timers[idx].start_qpc = now_qpc();
+            g_timers[idx].start_qpc = moh_clock_now();
             return;
         }
         if (reg == 0x20u) { g_timers[idx].comp = val & 0xFFFFu; return; }
@@ -436,11 +421,20 @@ void ee_lq_mmio(EEContext *ctx, int rt, uint32_t addr) {
 }
 
 void ee_sq_mmio(EEContext *ctx, int rt, uint32_t addr) {
+    ee_sq_mmio_v(ctx, addr, ctx->r[rt].u64[0], ctx->r[rt].u64[1]);
+}
+void ee_sq_mmio_v(EEContext *ctx, uint32_t addr, uint64_t lo, uint64_t hi) {
     uint32_t phys = addr & 0x1FFFF000u;
-    if (phys == 0x10004000u) { vif0_fifo_write(ctx, ctx->r[rt].u32); return; }
-    if (phys == 0x10005000u) { vif1_fifo_write(ctx, ctx->r[rt].u32); return; }
-    ee_mmio_wr64(ctx, addr, ctx->r[rt].u64[0]);
-    ee_mmio_wr64(ctx, addr + 8u, ctx->r[rt].u64[1]);
+    if (phys == 0x10004000u || phys == 0x10005000u) {
+        EEU128 q;
+        q.u64[0] = lo;
+        q.u64[1] = hi;
+        if (phys == 0x10004000u) vif0_fifo_write(ctx, q.u32);
+        else vif1_fifo_write(ctx, q.u32);
+        return;
+    }
+    ee_mmio_wr64(ctx, addr, lo);
+    ee_mmio_wr64(ctx, addr + 8u, hi);
 }
 
 /* LQC2/SQC2 outside RAM and scratchpad */

@@ -242,6 +242,7 @@ def main():
 
     # 3c. Code-loaded function pointers / callbacks (lui + addiu/ori into .text)
     lui_ptrs = set()
+    code_addrs = set()  # every text address some code computes, whatever it looks like
     for i in range(0, len(text) - 4, 4):
         w = struct.unpack_from("<I", text, i)[0]
         if (w >> 26) == 0x0F:  # lui
@@ -261,12 +262,14 @@ def main():
                     if lo >= 0x8000:
                         lo -= 0x10000
                     addr = (hi + lo) & 0xFFFFFFFF
+                    code_addrs.add(addr)
                     if (addr & 3) == 0 and text_base <= addr < text_end and not inside_branch_span(addr) and looks_like_func_start(addr):
                         lui_ptrs.add(addr)
                     if rt2 == rt:
                         break
                 elif op2 == 0x0D and rs2 == rt:
                     addr = hi | (w2 & 0xFFFF)
+                    code_addrs.add(addr)
                     if (addr & 3) == 0 and text_base <= addr < text_end and not inside_branch_span(addr) and looks_like_func_start(addr):
                         lui_ptrs.add(addr)
                     if rt2 == rt:
@@ -376,16 +379,30 @@ def main():
                     return struct.unpack_from("<I", data, s["offset"] + a - s["addr"])[0]
             return None
 
+        found, unresolved = [], []
+        starts = sorted(jal_targets)
         for pc in range(text_base, text_end, 4):
             w = word_at(pc)
             if not ((w >> 26) == 0 and (w & 0x3F) == 8) or ((w >> 21) & 31) == 31:
                 continue
             rs = (w >> 21) & 31
+            i = bisect.bisect_right(starts, pc)
+            fs = starts[i - 1] if i else text_base
             consts, tbl, bound = {}, None, None
             for q in range(max(text_base, pc - 96), pc, 4):
                 x = word_at(q)
                 op, xs, xt, xd = x >> 26, (x >> 21) & 31, (x >> 16) & 31, (x >> 11) & 31
                 lo = (x & 0xFFFF) - 0x10000 if x & 0x8000 else x & 0xFFFF
+                if op == 0x09 and xs not in consts and xs != 29:
+                    # The compiler moves the lui of a table address out of loops: the last lui of
+                    # this register since the start of the function will do, if the result is a table.
+                    for b in range(q - 4, fs - 4, -4):
+                        y = word_at(b)
+                        if (y >> 26) == 0x0F and ((y >> 16) & 31) == xs:
+                            t = rd_data((((y & 0xFFFF) << 16) + lo) & 0xFFFFFFFF)
+                            if t is not None and not (t & 3) and fs <= t < fs + 0x10000:
+                                consts[xs] = (y & 0xFFFF) << 16
+                            break
                 if op == 0x0F:  # lui
                     consts[xt] = (x & 0xFFFF) << 16
                 elif op == 0x09 and xs in consts:  # addiu on a constant or on (index + constant)
@@ -404,12 +421,28 @@ def main():
                     elif op in (0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x18, 0x19, 0x1A, 0x1B, 0x1E,
                                 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37):
                         consts.pop(xt, None)
-            if tbl is None:
-                continue
+            if tbl is not None:
+                found.append((pc, tbl, bound if bound and bound <= 4096 else 0))
+            else:
+                unresolved.append(pc)
+        # The sltiu found above may belong to another test (the compiler can put the bound check in
+        # an earlier block). So a table goes on past `bound` while its words still point into the
+        # function around the jump, up to the next table.
+        if unresolved:
+            print(f"  Computed jumps without a table : {len(unresolved):,} (" + " ".join(f"{a:X}" for a in unresolved[:60]) + ")")
+        bases = {t for _, t, _ in found}
+        for pc, tbl, bound in found:
+            i = bisect.bisect_right(starts, pc)
+            fs = starts[i - 1] if i else text_base
+            fe = starts[i] if i < len(starts) else text_end
             tgts = []
-            for k in range(bound if bound and bound <= 4096 else 4096):
+            for k in range(4096):
+                if k and tbl + 4 * k in bases:
+                    break
                 v = rd_data(tbl + 4 * k)
                 if v is None or (v & 3) or not (text_base <= v < text_end) or abs(v - pc) > 0x40000:
+                    break
+                if k >= bound and bound and not fs <= v < fe:
                     break
                 tgts.append(v)
             if tgts:
@@ -454,6 +487,19 @@ def main():
     print(f"  Jump tables found              : {len(tables):,}")
     print(f"  Out-of-function jump targets   : {len(closure_added):,}")
 
+    addressed = data_fptrs | lui_ptrs | extra | set(syscall_addrs) | {entry} | (code_addrs & func_starts)
+    for name in (".rodata", ".data"):
+        rodata = sections.get(name)
+        if not rodata:
+            continue
+        blob = data[rodata["offset"] : rodata["offset"] + rodata["size"]]
+        in_tables = {t for _, tg in tables for t in tg}
+        for o in range(0, len(blob) - 3, 4):
+            val = struct.unpack_from("<I", blob, o)[0]
+            if val in func_starts and val not in in_tables:
+                addressed.add(val)
+    addressed |= tail_j  # reached by j: keep them as entries
+
     sorted_starts = sorted(func_starts)
     functions = []
     for idx, start in enumerate(sorted_starts):
@@ -466,6 +512,11 @@ def main():
             "size": end - start,
             "name": name,
             "is_indirect": start in data_fptrs or start == entry,
+            # direct: target of a jal. addressed: its address is stored or loaded somewhere, so it
+            # can be called through a pointer. Neither: a guess (recomp.py emits it only when no
+            # other function runs through it).
+            "direct": start in jal_targets,
+            "addressed": start in addressed,
         })
 
     print(f"Total functions partitioned      : {len(functions):,}")
@@ -476,6 +527,7 @@ def main():
         "gp": gp_val,
         "sections": sections,
         "functions": functions,
+        "jump_tables": {f"0x{jr:08X}": tg for jr, tg in tables},
     }
     out_path = os.path.join(OUT_DIR, "functions.json")
     with open(out_path, "w", encoding="utf-8") as f:

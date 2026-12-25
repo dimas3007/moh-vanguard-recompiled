@@ -136,3 +136,15 @@ gamepad, set `MOH_PAD_PLAYER=2`. The multitap (players 3 and 4) is not emulated.
 Example: `$env:MOH_MOUSE_SENS = "1.5"; .\build\moh_vanguard.exe`
 
 Test aids (start level, scripts, logs) are described in `docs/STATUS.md`.
+## Controls (Mouse & Keyboard)
+- **W / A / S / D**: Move (Left Analog Stick)
+- **Mouse Motion**: Look / Aim (Right Analog Stick + raw delta accumulator)
+- **Left Click / Right Click**: Fire (`R1`) / Aim Down Sights (`L1`)
+- **Space / R / E / C**: Jump (`Cross`) / Reload (`Square`) / Use (`Triangle`) / Crouch (`Circle`)
+- **Enter / Esc**: `Start` / `Select`
+
+## Settings
+Put `name = value` lines in `moh.ini` next to the exe, or set `MOH_<NAME>` in the environment.
+
+- `fps`: `60` (default), `30` (the original frame rate) or `display` (60 for now). The game runs at the same
+  speed at each value, also when the PC cannot hold it.

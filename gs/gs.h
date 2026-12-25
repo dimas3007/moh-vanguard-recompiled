@@ -51,6 +51,7 @@ void vu1_async_sync(void);
 void gs_async_wait_stats(uint64_t *us, uint64_t *count);
 /* VBLANKs since boot by the guest clock, delivered or not yet (hle/kernel.c); drives CSR.VSINT/FIELD */
 uint64_t moh_vblank_index(void);
+uint64_t moh_vsint_cleared(void); /* the same when CSR.VSINT is cleared: the index that counts as seen */
 
 /* GIF DMA kick (normal or chain mode from EE RAM) */
 uint32_t gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io);
@@ -84,5 +85,7 @@ void     gs_record_request(const char *path, int flips);
 /* CPU time (ms, cumulative) of the rasterizer workers, the GS thread and the VU1 thread */
 double   gs_worker_cpu_ms(void);
 void     gs_async_cpu_ms(double *gs_ms, double *vu_ms);
+void     gs_async_note_input(void);  /* game thread: the pad state for this frame is read now */
+void     gs_async_pace_report(void); /* print frame interval and input latency percentiles */
 int      gs_dump_ppm(const char *path);
 int      gs_dump_fbp_ppm(const char *path, uint32_t fbp, uint32_t fbw);

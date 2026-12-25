@@ -138,6 +138,10 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  * One command per line, '#' starts a comment:
  *   wait <ms>                 sleep
  *   frames <n>                wait for n game frames (GIF kicks)
+ *   vb <n>                    run until n VBLANKs (1/59.94 s) after the last stop, and stop the
+ *                             game there until the next vb (vb 0: let it run on)
+ *   gameplay                  run until a player is in control, and stop there like vb
+ *   calls <file>              write and clear the call counts (MOH_RECOMP_COUNT, tools/recomp.py)
  *   press <button> [hold_ms]  tap a pad button (default hold 200 ms)
  *   hold <button>             press and keep a pad button down
  *   release <button>|all      let go of a held button (all: every button, sticks centred)
@@ -242,6 +246,10 @@ static int script_button_bit(const char *name) {
     return -1;
 }
 
+extern void moh_script_run_vblanks(int n); /* hle/kernel.c */
+extern uint32_t g_gameplay_player;
+extern void moh_dump_calls(const char *path);
+
 static DWORD WINAPI script_driver(LPVOID param) {
     EEContext *ctx = (EEContext *)param;
     FILE *f = fopen(g_script_path, "r");
@@ -274,6 +282,13 @@ static DWORD WINAPI script_driver(LPVOID param) {
             DWORD limit = (n >= 3 && hold > 0) ? (DWORD)hold : 120000u;
             DWORD ts = GetTickCount();
             while (gs_get_kick_count() < target && GetTickCount() - ts < limit) Sleep(5);
+        } else if (strcmp(cmd, "vb") == 0) {
+            moh_script_run_vblanks(atoi(arg));
+        } else if (strcmp(cmd, "gameplay") == 0) {
+            moh_script_run_vblanks(-1);
+            printf("[GAMEPLAY] player=0x%08X vblank=%u\n", g_gameplay_player, ee_rd32(ctx, 0x004EDB10u));
+        } else if (strcmp(cmd, "calls") == 0) {
+            moh_dump_calls(arg);
         } else if (strcmp(cmd, "press") == 0) {
             int bit = script_button_bit(arg);
             if (bit < 0) { fprintf(stderr, "[SCRIPT] unknown button %s\n", arg); continue; }
@@ -379,6 +394,13 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 printf("[PERF] flips=%u (%.2f/s), cpu-ms/flip: game %.1f, VU1 %.1f, GS %.1f, raster workers %.1f\n",
                        df, df * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
                        (double)(cpu - last_cpu) / n, (vu_ms - last_vu) / n, (gs_ms - last_gs) / n, (wk_ms - last_wk) / n);
+                gs_async_pace_report();
+                extern uint64_t moh_vblanks(uint64_t *dropped);
+                static uint64_t last_vb, last_drop;
+                uint64_t drop, vb = moh_vblanks(&drop);
+                printf("[PERF] VBLANKs %.2f/s, dropped %llu\n", (double)(vb - last_vb) * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
+                       (unsigned long long)(drop - last_drop));
+                last_vb = vb; last_drop = drop;
             }
             last_cpu = cpu; last_kicks = kicks; last_wall = wall; last_gs_wait = gs_wait; last_gs_waits = gs_waits;
             last_flips = flips; last_gs = gs_ms; last_vu = vu_ms; last_wk = wk_ms;
@@ -605,7 +627,7 @@ int main(int argc, char **argv) {
     EEContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     g_crash_ctx = &ctx;
-    /* Fixed arrays: the inline accessors in ee_mem.h address them without loading ctx->ram. */
+    ee_window_init(); /* on failure the pointers stay NULL */
     ctx.ram = g_ee_ram;
     ctx.spr = g_ee_spr;
     if (!ctx.ram || !ctx.spr) {

@@ -45,6 +45,8 @@ def main():
         os.path.join(ROOT, "runtime", "ee_ops.c"),
         os.path.join(ROOT, "runtime", "ee_mmi.c"),
         os.path.join(ROOT, "runtime", "moh_config.c"),
+        os.path.join(ROOT, "runtime", "moh_clock.c"),
+        os.path.join(ROOT, "runtime", "ee_window.c"),
         os.path.join(ROOT, "hle", "kernel.c"),
         os.path.join(ROOT, "hle", "iso9660.c"),
         os.path.join(ROOT, "hle", "sif.c"),
@@ -89,7 +91,8 @@ def main():
     # MOH_OPT overrides the level (e.g. MOH_OPT=-O1 for a faster debug build) and
     # MOH_EXTRA_CFLAGS appends flags (keep -ffp-contract=off with -march=native: FMA changes floats).
     opt = os.environ.get("MOH_OPT", "-O2")
-    cflags = ["-std=c11", opt, "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow"] + includes
+    # x86-64-v2 = SSE4.1/4.2 (every x64 CPU since about 2009); no FMA, which would change floats.
+    cflags = ["-std=c11", opt, "-march=x86-64-v2", "-ffp-contract=off", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow"] + includes
     cflags += os.environ.get("MOH_EXTRA_CFLAGS", "").split()
     if has_render:
         cflags.append("-DMOH_HAS_WGPU_RENDER=1")
@@ -120,10 +123,14 @@ def main():
                 and os.path.getmtime(obj) >= header_mtime):
             return src, obj, 0, ""
         cmd = [clang, "-c", src, "-o", obj] + cflags
+        if base.startswith("recomp_"):
+            # Guest floats round toward zero (ee_fpu_set_host_mode): no folding in nearest mode.
+            cmd.append("-frounding-math")
         res = subprocess.run(cmd, capture_output=True, text=True)
         return src, obj, res.returncode, res.stderr
 
-    workers = max(1, min(os.cpu_count() or 4, 8))
+    # MOH_JOBS limits the number of compilers running at once.
+    workers = max(1, int(os.environ.get("MOH_JOBS") or min(os.cpu_count() or 4, 8)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(compile_one, s) for s in unique_sources]
         done = 0

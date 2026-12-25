@@ -40,6 +40,7 @@
 #include "ee_mem.h"
 #include "iso9660.h"
 #include "iop.h"
+#include "moh_clock.h"
 #include "spu2.h"
 #include "audio.h"
 
@@ -824,7 +825,7 @@ void iop_ee_set_dma(EEContext *ctx, uint32_t list, uint32_t count) {
         g_n_setdma++;
         if (g_wait_ee) {
             LARGE_INTEGER f, n;
-            QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
+            f.QuadPart = moh_clock_freq(); n.QuadPart = moh_clock_now();
             double ms = (double)(n.QuadPart - g_wait_since.QuadPart) * 1000.0 / (double)f.QuadPart;
             g_ee_wait_sum_ms += ms; g_n_ee_wait++;
             if (ms > g_ee_wait_max_ms) g_ee_wait_max_ms = ms;
@@ -862,14 +863,14 @@ static LARGE_INTEGER g_clk_freq, g_clk_base;
 static uint64_t g_frames_done = 0;
 
 static uint64_t audio_target(LARGE_INTEGER now) {
-    if (g_clk_freq.QuadPart == 0) { QueryPerformanceFrequency(&g_clk_freq); g_clk_base = now; }
+    if (g_clk_freq.QuadPart == 0) { g_clk_freq.QuadPart = moh_clock_freq(); g_clk_base = now; }
     return (uint64_t)((now.QuadPart - g_clk_base.QuadPart) * (double)SPU2_RATE / (double)g_clk_freq.QuadPart) + AUDIO_LEAD;
 }
 
 int iop_tick_due(void) {
     if (!g_loaded || g_wait_ee || g_ee_pkt_count) return 0;
     LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    now.QuadPart = moh_clock_now();
     return g_frames_done + 512u <= audio_target(now);
 }
 
@@ -878,7 +879,7 @@ int iop_advance(EEContext *ctx, int max_chunks) {
     if (!g_loaded) return 0;
     g_ee = ctx;
     LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    now.QuadPart = moh_clock_now();
     uint64_t target = audio_target(now);
     freq = g_clk_freq;
     {   /* debug: gaps between pump calls (host time spent without servicing the IOP) */
@@ -899,7 +900,7 @@ int iop_advance(EEContext *ctx, int max_chunks) {
     int16_t buf[2048 * 2];
     if (g_wait_ee) {
         static LARGE_INTEGER wfreq;
-        if (!wfreq.QuadPart) QueryPerformanceFrequency(&wfreq);
+        if (!wfreq.QuadPart) wfreq.QuadPart = moh_clock_freq();
         if ((now.QuadPart - g_wait_since.QuadPart) * 1000 < (LONGLONG)EE_WAIT_MS * wfreq.QuadPart) return 0;
         g_wait_ee = 0;   /* EE too slow: carry on rather than stall the audio clock */
         g_n_ee_timeout++;

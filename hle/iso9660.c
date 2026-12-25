@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "iso9660.h"
 
 #define MAX_ISO_FILES 1024
@@ -22,6 +24,7 @@ typedef struct {
 } IsoFd;
 
 static FILE    *g_iso = NULL;
+static SRWLOCK  g_iso_lock = SRWLOCK_INIT; /* file position: the game thread and the reader thread (hle/sif.c) */
 static IsoEntry g_entries[MAX_ISO_FILES];
 static int      g_entry_count = 0;
 static IsoFd    g_fds[MAX_OPEN_FDS];
@@ -137,18 +140,23 @@ int iso_find(const char *ps2_path, uint32_t *out_lba, uint32_t *out_size) {
     return -1;
 }
 
+static size_t read_at(int64_t pos, void *dst, size_t len) {
+    AcquireSRWLockExclusive(&g_iso_lock);
+    _fseeki64(g_iso, pos, SEEK_SET);
+    size_t got = fread(dst, 1, len, g_iso);
+    ReleaseSRWLockExclusive(&g_iso_lock);
+    return got;
+}
+
 int iso_read_sectors(uint32_t lba, uint32_t count, void *dst) {
     if (!g_iso) return -1;
-    _fseeki64(g_iso, (int64_t)lba * 2048LL, SEEK_SET);
     size_t want = (size_t)count * 2048u;
-    size_t got = fread(dst, 1, want, g_iso);
-    return (got == want) ? 0 : -1;
+    return read_at((int64_t)lba * 2048LL, dst, want) == want ? 0 : -1;
 }
 
 int iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst) {
     if (!g_iso) return -1;
-    _fseeki64(g_iso, (int64_t)lba * 2048LL + (int64_t)offset, SEEK_SET);
-    return (int)fread(dst, 1, len, g_iso);
+    return (int)read_at((int64_t)lba * 2048LL + (int64_t)offset, dst, len);
 }
 
 /* Test aid: MOH_START_LEVEL=<name> (e.g. 1_5) changes startLevel="1_99" in DATA/GAME.XML, the game's
@@ -193,17 +201,30 @@ int iso_fd_close(int fd) {
     return 0;
 }
 
-int iso_fd_read(int fd, void *dst, uint32_t len) {
+int iso_fd_read_begin(int fd, uint32_t len, uint32_t *lba, uint32_t *offset) {
     if (fd <= 0 || fd >= MAX_OPEN_FDS || !g_fds[fd].in_use) return -1;
     IsoFd *f = &g_fds[fd];
-    if (f->pos >= f->size) return 0;
-    uint32_t avail = f->size - f->pos;
+    uint32_t avail = f->pos < f->size ? f->size - f->pos : 0;
     if (len > avail) len = avail;
-    int got = iso_read_bytes(f->lba, f->pos, len, dst);
-    if (got > 0) {
-        f->pos += (uint32_t)got;
-        patch_start_level(f->path, (char *)dst, got);
-    }
+    *lba = f->lba;
+    *offset = f->pos;
+    f->pos += len;
+    return (int)len;
+}
+
+void iso_fd_read_end(uint32_t lba, void *dst, int got) {
+    if (got <= 0) return;
+    for (int i = 0; i < g_entry_count; i++)
+        if (g_entries[i].lba == lba) { patch_start_level(g_entries[i].path, (char *)dst, got); return; }
+}
+
+int iso_fd_read(int fd, void *dst, uint32_t len) {
+    uint32_t lba = 0, offset = 0;
+    int want = iso_fd_read_begin(fd, len, &lba, &offset);
+    if (want <= 0) return want;
+    int got = iso_read_bytes(lba, offset, (uint32_t)want, dst);
+    if (got < want) g_fds[fd].pos = offset + (uint32_t)(got > 0 ? got : 0);
+    iso_fd_read_end(lba, dst, got);
     return got;
 }
 

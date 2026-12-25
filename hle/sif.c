@@ -11,6 +11,7 @@
 #include "memcard.h"
 #include "recomp_decls.h"
 #include "iop.h"
+#include "moh_clock.h"
 #include "spu2.h"
 #include "ipu.h"
 
@@ -173,8 +174,8 @@ void hle_sif_pump_iop(EEContext *ctx) {
         return;
     }
     if (!g_sif_cmd[1].handler) return;
-    QueryPerformanceCounter(&now);
-    if (freq.QuadPart == 0) { QueryPerformanceFrequency(&freq); next = now; }
+    now.QuadPart = moh_clock_now();
+    if (freq.QuadPart == 0) { freq.QuadPart = moh_clock_freq(); next = now; }
     if (now.QuadPart < next.QuadPart) return;
     next.QuadPart = now.QuadPart + freq.QuadPart / 94; /* SNDDRV tick rate (0x5E) */
     /* Packet in the free 256 bytes above the main thread's stack (top of EE RAM). */
@@ -259,6 +260,65 @@ void hle_snd_dma_enqueue(EEContext *ctx) {
 void hle_snd_dma_complete(EEContext *ctx) {
     (void)ctx;
     ctx->r[2].s64[0] = 1; /* EA Sound 9 async IOP->SPU2 transfer complete */
+}
+
+/* ---- FILEIO reads on a host thread ----
+ * As on the console, the IOP accepts sceRead at once and the calling EE thread sleeps on its
+ * semaphore (0x0049EEE8) until the data has arrived; the other EE threads run on. Reading inside
+ * the RPC stopped the whole game for as long as the disk took. Reads are done in the order they
+ * were asked for. Virtual time reads inside the call, so that runs stay repeatable. */
+typedef struct { uint32_t lba, offset, len, result_va, sema; uint8_t *dst; int got; } FileRead;
+#define FILE_READS 32u
+static FileRead g_reads[FILE_READS];
+static volatile LONG g_rd_asked, g_rd_done; /* g_rd_done: written by the reader thread */
+static LONG g_rd_told;                      /* completions the game has seen */
+static HANDLE g_rd_event;
+
+static DWORD WINAPI file_read_thread(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        while (g_rd_done == g_rd_asked) WaitForSingleObject(g_rd_event, INFINITE);
+        FileRead *r = &g_reads[(uint32_t)g_rd_done % FILE_READS];
+        r->got = iso_read_bytes(r->lba, r->offset, r->len, r->dst);
+        InterlockedIncrement(&g_rd_done);
+        extern void moh_wake_game_thread(void);
+        g_moh_irq_pending = 1;
+        moh_wake_game_thread();
+    }
+}
+
+static int file_read_async(int fd, uint8_t *dst, uint32_t len, uint32_t result_va, uint32_t sema) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MOH_ASYNC_IO");
+        on = (!e || atoi(e) != 0) && !moh_clock_virtual();
+        if (on) {
+            g_rd_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+            HANDLE t = CreateThread(NULL, 0, file_read_thread, NULL, 0, NULL);
+            if (t) CloseHandle(t); else on = 0;
+        }
+    }
+    if (!on || (int32_t)sema <= 0 || !result_va || (uint32_t)(g_rd_asked - g_rd_told) >= FILE_READS) return 0;
+    FileRead *r = &g_reads[(uint32_t)g_rd_asked % FILE_READS];
+    int n = iso_fd_read_begin(fd, len, &r->lba, &r->offset);
+    if (n <= 0) return 0;
+    r->len = (uint32_t)n; r->dst = dst; r->result_va = result_va; r->sema = sema;
+    InterlockedIncrement(&g_rd_asked);
+    SetEvent(g_rd_event);
+    return 1;
+}
+
+int hle_file_reads_pending(void) { return g_rd_asked != g_rd_told; }
+
+/* Interrupt pump: hand finished reads to the EE threads that wait for them. */
+void hle_file_reads_deliver(EEContext *ctx) {
+    while (g_rd_told != g_rd_done) {
+        FileRead *r = &g_reads[(uint32_t)g_rd_told % FILE_READS];
+        iso_fd_read_end(r->lba, r->dst, r->got);
+        ee_wr32(ctx, r->result_va, (uint32_t)r->got);
+        g_rd_told++;
+        moh_signal_sema(ctx, (int)r->sema);
+    }
 }
 
 /* RPC call statistics per (client data, server id, function), printed with the syscall stats
@@ -454,7 +514,13 @@ void hle_sceSifCallRpc(EEContext *ctx) {
                 ret = iso_fd_close((int)w3);
             } else if (rpc_num == 2 && send_ptr) { /* sceRead: fd=w3, buf=w4, len=w5 */
                 uint8_t *dst = ee_ptr(ctx, w4);
-                ret = dst ? iso_fd_read((int)w3, dst, w5) : -1;
+                if (dst && file_read_async((int)w3, dst, w5, w1, w0)) {
+                    write_ret = 0;
+                    ret = 1;
+                    if (recv_ptr) ee_wr32(ctx, recv_ptr, 1u); /* accepted */
+                } else {
+                    ret = dst ? iso_fd_read((int)w3, dst, w5) : -1;
+                }
             } else if (rpc_num == 4 && send_ptr) { /* sceLseek: fd=w3, off=w4, whence=w5 */
                 ret = iso_fd_lseek((int)w3, (int32_t)w4, (int)w5);
             } else if (rpc_num == 0xFFu) { /* sceFsInit / version check -> "2800" */
@@ -610,5 +676,5 @@ void hle_debug_printf(EEContext *ctx) {
         }
     }
     out[o] = 0;
-    printf("[GAME] %s%s", out, (o && out[o - 1] == '\n') ? "" : "\n");
+    printf("[GAME %u] %s%s", ee_rd32(ctx, 0x004EDB10u), out, (o && out[o - 1] == '\n') ? "" : "\n");
 }
