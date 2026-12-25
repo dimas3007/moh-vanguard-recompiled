@@ -671,6 +671,16 @@ int hle_may_fire(EEContext *ctx) { /* 0x002EA298: the trigger is held, may weapo
     return 1;
 }
 
+/* Clock of the Flash menus and movies: whole VBLANKs of the frame's step ($f20) times 16 ms. That is no
+ * time at all for steps shorter than a VBLANK: carry the fraction on. $s1: ms for this frame. */
+void hle_menu_clock(EEContext *ctx) {
+    static float rest;
+    float ms = ctx->f[20].f * (float)(int32_t)ee_rd32(ctx, 0x00630EC0u) + rest;
+    int32_t whole = (int32_t)(ms + 0.001f);
+    rest = ms - (float)whole;
+    ctx->r[17].u64[0] = (uint64_t)(int64_t)whole;
+}
+
 /* Player movement for one frame of $f12 VBLANKs. Gravity is added to the velocity first and the
  * position moves by the result, so a jump falls short of the exact curve by half a frame of gravity:
  * at 60 fps it would rise 5 cm (6 %) higher than at 30. Take the difference off the height to go to
