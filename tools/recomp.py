@@ -76,6 +76,7 @@ MID_HOOKS = {
     0x002A5DC8: "hle_ws_letterbox",
     # Sniper scope: texture coordinates of the scope picture.
     0x0015B0DC: "hle_ws_scope",
+    0x0028DC80: "hle_ws_scope_frame",
     # Loading screen: before the emblem and the progress bar are drawn.
     0x002BF6D4: "hle_ws_load_emblem",
     0x002BF87C: "hle_ws_load_bar",

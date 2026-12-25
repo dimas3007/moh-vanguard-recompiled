@@ -166,6 +166,15 @@ void hle_ws_scope(EEContext *ctx) {
     ctx->f[18].f = 0.5f + half;
 }
 
+/* The scope's dark frame (0x0028DA60): 4 vertices of 0x18 bytes at $a1 = texture U, V, X, Y; $s2 = weapon,
+ * +0x12AC its picture. Same treatment; the picture's EAGL texture gets clamped wrap modes. */
+void hle_ws_scope_frame(EEContext *ctx) {
+    if (!ws_on()) return;
+    uint32_t v = ctx->r[5].u32[0], pic = rd32(ctx, ctx->r[18].u32[0] + 0x12ACu), tex = pic ? rd32(ctx, pic + 4u) : 0u;
+    if (tex) wr32(ctx, tex + 0x10u, (rd32(ctx, tex + 0x10u) & ~0x3Fu) | 0x15u);
+    for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u, 0.5f + (rdf(ctx, v + i * 0x18u) - 0.5f) / ws_scale());
+}
+
 /* Loading screen (0x002BF3E0): four vertices of 0x18 bytes at $a1, X at +8. The empty bar is painted
  * in the full-width background picture, so the red bar on top keeps the picture's scale; the emblem
  * keeps its shape around the same point of the picture. */
