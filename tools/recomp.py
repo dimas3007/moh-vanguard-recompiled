@@ -20,6 +20,11 @@ CHUNK_SIZE = 400
 # Sony SDK / low-level functions replaced by native HLE implementations (in hle/)
 HLE_OVERRIDES = {
     0x004A0208: "hle_InitSys",
+    # libkernel wrappers that hand the interrupted thread itself to a helper thread, which
+    # _InitSys creates (InitThread, 0x0049BE40). That thread does not exist here, and without it
+    # the wrappers drop the request.
+    0x0049BF18: "hle_iWakeupThread",
+    0x0049BFB0: "hle_iRotateThreadReadyQueue",
     0x0049D548: "hle_sceSifSendCmd",
     0x0049D348: "hle_sceSifAddCmdHandler",
     0x0049D7C0: "hle_sceSifInitRpc",

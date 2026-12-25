@@ -15,7 +15,7 @@ Static MIPS R5900 -> C11 recompiler and native Windows x64 runtime for **Medal o
 | **EE Kernel & Multithreading HLE** | `hle/kernel.c` | Cooperative Windows Fiber scheduler (`CreateThread`/`StartThread`/`SleepThread`/`SetAlarm`/`CreateSema`/`WaitSema`/`SignalSema`), INTC/DMAC dispatch, and 100 Hz Timer 1 + VBlank + EAGL VBlank tick thread. |
 | **IOP / SIF / ISO9660 / Audio HLE** | `hle/iso9660.c`, `hle/sif.c` | Direct ISO9660 reader (324 files indexed), PS2 SDK 2.8.0 `FILEIO` (`0x80000001`), `CDVD`, `IOPHEAP`, `LOADFILE`, `MTAPMAN`, `MCSERV`, `PADMAN`, and EA Sound 9 `SNDDRV` (`0x00534E44`) HLE. |
 | **VIF1 + VU1 + GS Pipeline** | `gs/vif1.c`, `gs/vu1.c`, `gs/gs.c` | Full VIF1 DMA chain + `UNPACK`/`MPG`/`DIRECT`/`MSCAL` decoder, 16 KB VU1 microcode interpreter with `XGKICK`, and 4 MB VRAM GS rasterizer (`TEX0_1` PSMCT32/16/PSMT8/PSMT4 + CLUT, `UV`/`ST`, 32-bit Z-buffer, `ALPHA_1` blending, barycentric triangles). |
-| **Native GPU Presenter & FPS Input** | `render/src/lib.rs`, `hle/input_fps.h` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with live 100 Hz PC **Mouse & Keyboard** FPS controls (`WASD`, mouse look, LMB/RMB, Space/R/E/Esc/Enter). |
+| **Native GPU Presenter & FPS Input** | `render/src/lib.rs`, `hle/input.c` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with keyboard and mouse input. `hle/input.c` adds XInput gamepads and direct mouse look. |
 
 ## Building & Running (Windows x64)
 
@@ -51,14 +51,24 @@ python tools\recomp.py
 python tools\build.py
 ```
 
-### Step 3 — Run
+### Step 3: Run
+Double-click `build\moh_vanguard.exe`, or from a terminal in the repository folder:
 ```powershell
-# Native GPU Window (Vulkan / Direct3D 12) with Mouse & Keyboard FPS controls:
+# ISO found as "Medal of Honor - Vanguard (USA).iso" next to the repository folder:
 .\build\moh_vanguard.exe
 
-# Headless verification mode (dumps build/frame.ppm):
+# ISO somewhere else:
+.\build\moh_vanguard.exe "D:\Games\Medal of Honor - Vanguard (USA).iso"
+
+# No window (dumps build/frame.ppm):
 .\build\moh_vanguard.exe --headless
 ```
+Sound plays on the default Windows output device. Saved games are plain files in
+`build\memcard\slot0\`. Closing the window ends the game; a memory card write in progress is
+finished first.
+
+First start: press a key at the title, choose **New Profile**, confirm the name with OK, answer
+the save question, then **Single Player**.
 
 ## Controls
 
@@ -94,7 +104,30 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 
 At `sensitivity = 1` one mouse count turns 0.0012 radian (0.069 degrees) in both directions, whatever the frame rate, times the look speed option of the game and, when aiming, times the zoom.
 
+Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games elsewhere, `MOH_AUDIO_DEVICE=0` turns the sound off, `MOH_FMV=0` skips the movies.
+
+### Gamepads and two players
+
+| Action | XInput gamepad | PS2 button |
+|---|---|---|
+| Move / look | left / right stick | left / right stick |
+| Fire, throw the grenade in hand | RB | R1 |
+| Aim | LB | L1 |
+| Take a grenade | RT | R2 |
+| Sprint | LT or left stick click | L2 / L3 |
+| Reload, use, confirm | A | Cross |
+| Jump, stand up, back | Y | Triangle |
+| Crouch | X | Square |
+| Change weapon | B | Circle |
+| Melee | right stick click | R3 |
+| Pause | Start | Start |
+
+`pad_triggers = 1` puts fire and aim on RT and LT, grenade and sprint on RB and LB.
+
+Multiplayer is split screen and starts with two or more players. Two gamepads are controllers 1 and 2; keyboard and mouse always belong to player 1. To play keyboard and mouse against one gamepad, set `pad_player = 2`. The multitap (players 3 and 4) is not emulated.
+
 ### Input tests
 
 `--script <file>` accepts `key <name> down|up|<ms>`, `wheel <n>`, `motion <dx> <dy>`, `focuslost` and `player` (prints position, view angles, stance, weapon). They use the entry points the window uses. Add `--window` to keep the window; `MOH_WINDOW_BACKGROUND=1` opens it without taking the focus or the pointer.
 
+Other test aids (start level, logs) are described in `docs/STATUS.md`.
