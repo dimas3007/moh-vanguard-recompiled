@@ -14,6 +14,8 @@
 
 #ifdef MOH_HAS_WGPU_RENDER
 typedef void (*MohFbCallback)(uint32_t *out_rgba, int *out_w, int *out_h);
+#include "gs_hw.h"
+extern int  moh_render_shot(const char *path, unsigned w, unsigned h);
 extern void moh_render_run_window(MohFbCallback fb_cb, MohFpsInput *input);
 #endif
 
@@ -306,6 +308,20 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "dump") == 0) {
             gs_async_sync();
             gs_dump_ppm(arg);
+#ifdef MOH_HAS_WGPU_RENDER
+        } else if (strcmp(cmd, "shot") == 0) { /* shot <file.ppm> [w h]: the picture as the window shows it (hardware renderer) */
+            char path[512] = {0};
+            unsigned w = 1920, h = 1080;
+            if (sscanf(line, "%*s %511s %u %u", path, &w, &h) >= 1) {
+                gs_async_sync();
+                moh_hw_finish();
+                if (!moh_render_shot(path, w, h)) printf("[SCRIPT] shot: the hardware renderer is not active\n");
+            }
+        } else if (strcmp(cmd, "hwstats") == 0) {
+            char st[400] = "";
+            moh_hw_stats(st, sizeof st);
+            printf("[SCRIPT] hw %s\n", st);
+#endif
         } else if (strcmp(cmd, "dumpfb") == 0) { /* dumpfb <fbp hex> <path> [fbw]: raw PSMCT32 buffer, 640x448 */
             char path[512] = {0};
             unsigned fbp = 0;
@@ -627,6 +643,11 @@ int main(int argc, char **argv) {
     ctx.r[31].u64[0] = 0x00000000u;           /* $ra */
 
 #ifdef MOH_HAS_WGPU_RENDER
+    /* Headless runs use the software renderer unless MOH_RENDERER=hw asks for the GPU. */
+    if (headless && getenv("MOH_RENDERER") && !strcmp(getenv("MOH_RENDERER"), "hw")) {
+        if (moh_hw_init_offscreen()) gs_hw_enable(1);
+        else printf("[BOOT] no usable GPU: software renderer\n");
+    }
     if (!headless) {
         if (g_test_yes || g_test_campaign) {
             CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);

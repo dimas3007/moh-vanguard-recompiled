@@ -15,7 +15,8 @@ Static MIPS R5900 -> C11 recompiler and native Windows x64 runtime for **Medal o
 | **EE Kernel & Multithreading HLE** | `hle/kernel.c` | Cooperative Windows Fiber scheduler (`CreateThread`/`StartThread`/`SleepThread`/`SetAlarm`/`CreateSema`/`WaitSema`/`SignalSema`), INTC/DMAC dispatch, and 100 Hz Timer 1 + VBlank + EAGL VBlank tick thread. |
 | **IOP / SIF / ISO9660 / Audio HLE** | `hle/iso9660.c`, `hle/sif.c` | Direct ISO9660 reader (324 files indexed), PS2 SDK 2.8.0 `FILEIO` (`0x80000001`), `CDVD`, `IOPHEAP`, `LOADFILE`, `MTAPMAN`, `MCSERV`, `PADMAN`, and EA Sound 9 `SNDDRV` (`0x00534E44`) HLE. |
 | **VIF1 + VU1 + GS Pipeline** | `gs/vif1.c`, `gs/vu1.c`, `gs/gs.c` | Full VIF1 DMA chain + `UNPACK`/`MPG`/`DIRECT`/`MSCAL` decoder, 16 KB VU1 microcode interpreter with `XGKICK`, and 4 MB VRAM GS rasterizer (`TEX0_1` PSMCT32/16/PSMT8/PSMT4 + CLUT, `UV`/`ST`, 32-bit Z-buffer, `ALPHA_1` blending, barycentric triangles). |
-| **Native GPU Presenter & FPS Input** | `render/src/lib.rs`, `hle/input_fps.h` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with live 100 Hz PC **Mouse & Keyboard** FPS controls (`WASD`, mouse look, LMB/RMB, Space/R/E/Esc/Enter). |
+| **Hardware GS renderer** | `gs/gs_hw_front.h`, `render/src/gs_hw.rs`, `render/src/gs_hw.wgsl` | Default in window mode: draws the GS primitives on the GPU at window resolution with MSAA and anisotropic filtering. The software rasterizer in `gs/gs.c` is the reference and the fallback. |
+| **Window, Presenter & FPS Input** | `render/src/lib.rs`, `render/src/present.rs`, `hle/input_fps.h` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with live 100 Hz PC **Mouse & Keyboard** FPS controls (`WASD`, mouse look, LMB/RMB, Space/R/E/Esc/Enter). |
 
 ## Building & Running (Windows x64)
 
@@ -59,6 +60,20 @@ python tools\build.py
 # Headless verification mode (dumps build/frame.ppm):
 .\build\moh_vanguard.exe --headless
 ```
+
+### Graphics settings
+In `moh.ini` next to the exe (`name = value`), or as environment variables `MOH_<NAME>`:
+
+| Setting | Values (default first) | Meaning |
+|---|---|---|
+| `renderer` | `hw`, `sw` | GPU renderer, or the software rasterizer (640x448) |
+| `scale` | `window`, `1` .. `8` | internal resolution: the picture size in the window, or a multiple of 640x448 |
+| `aa` | `4`, `2`, `8`, `off` | MSAA samples of the 3D scene (as far as the GPU supports them) |
+| `anisotropy` | `8`, `1` .. `16` | anisotropic filtering with generated mipmaps; `1` = plain bilinear without mipmaps as on the PS2 |
+| `aspect` | `16:9`, `4:3`, `21:9`, `window`, a number | shape of the 3D picture; movies, loading art and flat menus stay 4:3 |
+| `sides` | `blur`, `black` | what fills the sides of a 4:3 picture |
+| `vsync` | `1`, `0` | |
+| `backend` | `auto`, `vulkan`, `dx12` | graphics API |
 
 ## Controls (Mouse & Keyboard)
 - **W / A / S / D**: Move (Left Analog Stick)

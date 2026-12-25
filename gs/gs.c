@@ -3078,7 +3078,7 @@ void gs_get_framebuffer(uint32_t *out_rgba, int *out_w, int *out_h) {
     if (!out_rgba) return;
 
 #ifdef GS_HAVE_HW
-    { uint32_t cw, ch; if (g_hw_on && moh_hw_capture(out_rgba, 640u * 448u, &cw, &ch, 0)) return; }
+    { uint32_t cw, ch; if (g_hw_on) moh_hw_finish(); if (g_hw_on && moh_hw_capture(out_rgba, 640u * 448u, &cw, &ch, 0)) return; }
 #endif
     if (g_present_valid) {
         AcquireSRWLockShared(&g_present_lock); /* the GS thread may be taking the next snapshot */
@@ -3111,6 +3111,7 @@ double gs_worker_cpu_ms(void) {
 }
 
 int gs_dump_fbp_ppm(const char *path, uint32_t fbp, uint32_t fbw) {
+    if (g_hw_on) hw_before_read(fbp * 32u, fbw ? fbw : 10u, 0u, 0u, 0u, 640u, 448u);
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     fprintf(f, "P6\n640 448\n255\n");

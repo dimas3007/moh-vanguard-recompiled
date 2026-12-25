@@ -515,6 +515,7 @@ pub struct Hw {
     n_draw: u32, n_pass: u32, n_read: u32, n_tex: u32,
     stats: String,
     warned: u32,
+    trace: bool,
 }
 unsafe impl Send for Hw {}
 
@@ -565,7 +566,7 @@ impl Hw {
             pals: HashMap::new(), aux: HashMap::new(), pipes: HashMap::new(), blits: HashMap::new(), samplers: vec![None; 8],
             black, lut: lview, snap: None, ring: Vec::new(), ring_i: 0, pass: None, last_pipe: None, last_bind: [0; 3], last_sc: [0; 4],
             frame: 0, serial: 0, out_w: 640, out_h: 448, pend: (0, 0, 0), scale_set, aa, aniso, blk: vec![0; 16384],
-            n_draw: 0, n_pass: 0, n_read: 0, n_tex: 0, stats: String::new(), warned: 0, t, gpu,
+            n_draw: 0, n_pass: 0, n_read: 0, n_tex: 0, stats: String::new(), warned: 0, trace: std::env::var("MOH_HW_TRACE").is_ok(), t, gpu,
         };
         h.warm_up();
         let (w, hh) = h.wanted();
@@ -602,7 +603,6 @@ impl Hw {
 
     fn send(&mut self) {
         self.end_pass();
-        self.n_draw = 0;
         let f = std::mem::take(&mut self.fr);
         self.fr.vtx.reserve(f.vtx.len()); self.fr.idx.reserve(f.idx.len()); self.fr.ops.reserve(f.ops.len());
         self.fr.uni.reserve(f.uni.len()); self.fr.spr.reserve(f.spr.len());
@@ -1038,8 +1038,9 @@ impl Hw {
         let (w, h) = (size(d.wms, d.tw, d.minu, d.maxu), size(d.wmt, d.th, d.minv, d.maxv));
         let used = |wm: u32, lo: f32, hi: f32, n: i32| -> (i32, i32) {
             if wm == 3 || (wm == 0 && (lo < 0.0 || hi > n as f32)) || !lo.is_finite() || !hi.is_finite() { return (0, n); }
-            let a = ((lo - 1.0).max(0.0) as i32).min(n - 1);
-            (a, ((hi + 1.0).max(1.0) as i32).clamp(a + 1, n))
+            let m = if d.flags & BILINEAR != 0 { 0.5 } else { 0.0 };
+            let a = ((lo - m).floor().max(0.0) as i32).min(n - 1);
+            (a, ((hi + m).ceil().max(1.0) as i32).clamp(a + 1, n))
         };
         let (x0, x1) = used(d.wms, d.uvb[0], d.uvb[2], w);
         let (y0, y1) = used(d.wmt, d.uvb[1], d.uvb[3], h);
@@ -1136,9 +1137,29 @@ impl Hw {
 
     fn draw(&mut self, d: &GsHwDraw) {
         let bb = d.bb;
+        let own = self.trace && d.flags & TEX != 0 && self.gpu_owned(d.tbp, d.tbw, d.tpsm, 0, 0, d.tw, d.th);
+        if self.trace && (d.fbw < 8 || own) {
+            println!("[T] f{} #{} fb={:X}/{} psm{:X} m={:08X} bb={:?} T={:X}/{}/{:X} {}x{} wm{}{} r={:?} uv={:?} fx{}{} al={:02X}/{:02X} test={:X} zt{} fl={:X} nv{} ns{} a{}..{} own={}", self.frame, self.n_draw, d.fbp, d.fbw, d.fpsm, d.fbmsk, bb,
+                d.tbp, d.tbw, d.tpsm, d.tw, d.th, d.wms, d.wmt, [d.minu, d.maxu, d.minv, d.maxv], d.uvb, d.tfx, d.tcc, d.alpha, d.fix, d.test, d.ztst, d.flags, d.nv, d.nspr, d.amin, d.amax, own);
+        }
         if bb[0] >= bb[2] || bb[1] >= bb[3] { return; }
-        self.n_draw += 1;
         let spr = d.flags & SPRITE != 0;
+        // Sprites that sample their own target read what the previous ones wrote (the game averages
+        // its sun visibility probe that way): draw them one by one.
+        if spr && d.nspr > 1 && d.flags & TEX != 0 && d.tbp == d.fbp * 32 && d.tbw == d.fbw {
+            for i in 0..d.nspr as usize {
+                let s = unsafe { &*d.spr.add(i) };
+                let mut e = unsafe { std::ptr::read(d) };
+                let (r, t) = (s.r, s.uv);
+                e.bb = [bb[0].max(r[0].min(r[2]).floor() as i32), bb[1].max(r[1].min(r[3]).floor() as i32), bb[2].min(r[0].max(r[2]).ceil() as i32), bb[3].min(r[1].max(r[3]).ceil() as i32)];
+                e.uvb = [t[0].min(t[2]), t[1].min(t[3]), t[0].max(t[2]), t[1].max(t[3])];
+                e.spr = s;
+                e.nspr = 1;
+                self.draw(&e);
+            }
+            return;
+        }
+        self.n_draw += 1;
         let c16 = match d.fpsm { 2 | 0xA => d.fpsm, 0x32 | 0x3A => d.fpsm, _ => 0 };
         let rgb24 = d.fpsm & 0xF == 1;
         // which channels are written
@@ -1301,7 +1322,8 @@ impl Hw {
             linear |= smooth;
             set(linear, F_LINEAR);
             set(!linear, F_BLOCKY);
-            set(linear && s.mode % 5 == 0 && d.wms != 3 && d.wmt != 3, F_HWSAMPLE);
+            // small targets (bloom, blur chains) add up many samples: filter them exactly like the GS
+            set(linear && d.fbw >= 8 && s.mode % 5 == 0 && d.wms != 3 && d.wmt != 3, F_HWSAMPLE);
             set(!s.mips || spr, F_LOD0);
             set(d.tpsm == 1 && !s.cpu, F_CT24);
             if s.cpu { if d.wms == 0 { smp |= SMP_REPX; } if d.wmt == 0 { smp |= SMP_REPY; } if s.mips && !spr { smp |= SMP_MIPS; } }
@@ -1416,7 +1438,7 @@ impl Hw {
         self.stats = format!("draws={} passes={} readbacks={} new_tex={} tex_mb={} surfaces={} pipes={} enc_ms={:.2} gpu_ms={:.2}",
             self.n_draw, self.n_pass, self.n_read, self.n_tex, self.tex_bytes >> 20, self.surfs.len(), self.pipes.len(),
             ENC_US.load(Relaxed) as f64 / 1000.0, GPU_US.load(Relaxed) as f64 / 1000.0);
-        self.n_pass = 0; self.n_read = 0; self.n_tex = 0;
+        self.n_draw = 0; self.n_pass = 0; self.n_read = 0; self.n_tex = 0;
         self.send();
         self.frame += 1;
         self.evict();

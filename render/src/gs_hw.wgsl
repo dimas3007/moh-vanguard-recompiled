@@ -146,7 +146,7 @@ fn sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     }
     let c = uv - 0.5;
     let b = floor(c);
-    let f = c - b;
+    let f = floor((c - b) * 16.0) / 16.0; // the GS has 4 bits of weight
     let i = vec2<i32>(b);
     return mix(mix(texel(i), texel(i + vec2<i32>(1, 0)), f.x),
                mix(texel(i + vec2<i32>(0, 1)), texel(i + vec2<i32>(1, 1)), f.x), f.y);

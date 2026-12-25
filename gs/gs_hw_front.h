@@ -27,6 +27,8 @@ static float    g_hw_zscale = 1.0f / 16777216.0f;
 typedef struct { uint64_t hash; uint32_t n, ver; uint32_t e[256]; } HwPal;
 static HwPal   *g_hw_pal;
 static uint32_t g_hw_pal_ver = 0;
+static void hw_open(int kind);
+static void hw_close(void);
 
 static uint64_t hw_hash(const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
@@ -50,7 +52,16 @@ static const HwPal *hw_palette(const uint32_t *pal, uint32_t n) {
     return p;
 }
 
+/* The first half of what may be a screen-aligned rectangle (text, HUD): see hw_quad. */
+static struct { int on; GsHwVtx v[3]; int32_t bb[4]; } g_hw_pend;
+static void hw_pend_emit(void);
+
 static void hw_flush(void) {
+    if (g_hw_pend.on) hw_pend_emit();
+    hw_close();
+}
+
+static void hw_close(void) {
     if (!g_hw_open) return;
     GsHwDraw *b = &g_hw_b;
     if (g_hw_open == 1) {
@@ -66,12 +77,38 @@ static void hw_flush(void) {
     g_hw_serial++;
 }
 
-/* Continue the open batch, or start one, for a primitive with the current registers.
- * Returns 1 (GPU) or 2 (draw it with the software rasterizer). */
-static int hw_begin(uint32_t ep, int sprite) {
+/* Who draws a primitive on a small target? The software rasterizer (2) if everything it reads is in
+ * GS memory: the used texels (u0..v1, inclusive; u0 > u1: untextured) and, when it blends or writes
+ * only some bits, the target. */
+static int hw_small(uint32_t ep, int32_t x0, int32_t y0, int32_t x1, int32_t y1, float ua, float va, float ub, float vb) {
+    if (g_hw_open == 2) hw_flush(); /* its pixels must count as GS memory below */
     gs_setup_draw(ep);
-    if (g_hw_open && g_hw_ver == g_d_ver &&
-        (g_hw_open == 2 || (sprite ? !g_hw_b.ni : !g_hw_b.nspr))) return g_hw_open;
+    const GsDraw *d = &g_d;
+    const GsCtx *c = g_cx;
+    if (d->zte && (d->ztst != 1u || d->zwrite)) return 1;
+    if (d->textured) {
+        float m = d->bilinear ? 0.5f : 0.0f;
+        int32_t u0 = gs_floor_i((ua < ub ? ua : ub) - m), u1 = -gs_floor_i(-((ua < ub ? ub : ua) + m));
+        int32_t v0 = gs_floor_i((va < vb ? va : vb) - m), v1 = -gs_floor_i(-((va < vb ? vb : va) + m));
+        if (u0 < 0 || d->wms == 3u) u0 = 0;
+        if (v0 < 0 || d->wmt == 3u) v0 = 0;
+        if (u1 > d->tw || d->wms == 3u) u1 = d->tw;
+        if (v1 > d->th || d->wmt == 3u) v1 = d->th;
+        if (u0 >= u1) { u0 = 0; u1 = d->tw; }
+        if (v0 >= v1) { v0 = 0; v1 = d->th; }
+        if (moh_hw_gpu_owned(d->tbp, d->tbw, d->tpsm, u0, v0, u1 - u0, v1 - v0)) return 1;
+    }
+    if ((d->abe || d->ate || d->date || c->fbmsk) &&
+        moh_hw_gpu_owned(c->fbp * 32u, c->fbw, c->fpsm, x0, y0, x1 - x0, y1 - y0)) return 1;
+    return 2;
+}
+
+/* Continue the open batch, or start one, for a primitive with the current registers.
+ * want: 1 GPU, 2 software rasterizer (see hw_small). Returns want. */
+static int hw_begin(uint32_t ep, int sprite, int want) {
+    gs_setup_draw(ep);
+    if (g_hw_open == want && g_hw_ver == g_d_ver &&
+        (want == 2 || (sprite ? !g_hw_b.ni : !g_hw_b.nspr))) return g_hw_open;
     const GsDraw *d = &g_d;
     const GsCtx *c = g_cx;
     GsHwDraw s;
@@ -97,27 +134,19 @@ static int hw_begin(uint32_t ep, int sprite) {
         }
         if ((d->tpsm & 0xFu) != 0u && !d->pal) s.texa = d->ta0 | (d->ta1 << 8) | (d->aem << 16);
     }
-    if (g_hw_open == 1 && memcmp(&s, &g_hw_b, HW_STATE_BYTES) == 0 && (sprite ? !g_hw_b.ni : !g_hw_b.nspr)) {
+    if (want == 1 && g_hw_open == 1 && memcmp(&s, &g_hw_b, HW_STATE_BYTES) == 0 && (sprite ? !g_hw_b.ni : !g_hw_b.nspr)) {
         g_hw_ver = g_d_ver;
         return 1;
     }
-    if (g_hw_open == 2 && s.fbp == g_hw_b.fbp && s.fbw == g_hw_b.fbw && s.fpsm == g_hw_b.fpsm && !d->textured) {
+    if (want == 2 && g_hw_open == 2 && s.fbp == g_hw_b.fbp && s.fbw == g_hw_b.fbw && s.fpsm == g_hw_b.fpsm && !d->textured) {
         g_hw_ver = g_d_ver; /* untextured continuation of a software target (shadow maps) */
         return 2;
     }
     hw_flush();
     g_hw_b = s;
-    g_hw_b.bb[0] = g_hw_b.bb[1] = 0x7FFFFFFF; g_hw_b.bb[2] = g_hw_b.bb[3] = -0x7FFFFFFF;
-    g_hw_b.uvb[0] = g_hw_b.uvb[1] = 1e30f; g_hw_b.uvb[2] = g_hw_b.uvb[3] = -1e30f;
-    g_hw_b.amin = 255u;
+    hw_open(want);
     g_hw_zscale = d->z_fmt == FB_32 ? 1.0f / 4294967296.0f : d->z_fmt == FB_24 ? 1.0f / 16777216.0f : 1.0f / 65536.0f;
     g_hw_ver = g_d_ver;
-    g_hw_open = 1;
-    if (c->fbw <= 2u && s.ztst == 1u && !d->zwrite) {
-        int32_t tw = d->textured && d->wms == 2u && d->maxu < d->tw ? d->maxu + 1 : d->tw;
-        int32_t th = d->textured && d->wmt == 2u && d->maxv < d->th ? d->maxv + 1 : d->th;
-        if (!d->textured || !moh_hw_gpu_owned(d->tbp, d->tbw, d->tpsm, 0, 0, tw, th)) g_hw_open = 2;
-    }
     return g_hw_open;
 }
 
@@ -129,36 +158,134 @@ static inline void hw_bb(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     if (y1 > b[3]) b[3] = y1;
 }
 
-static inline uint32_t hw_vertex(GsVtx *v, uint32_t rgba, int reuse) {
-    if (reuse && v->hwser == g_hw_serial) return v->hwidx;
+static void hw_open(int kind) {
+    GsHwDraw *b = &g_hw_b;
+    b->bb[0] = b->bb[1] = 0x7FFFFFFF; b->bb[2] = b->bb[3] = -0x7FFFFFFF;
+    b->uvb[0] = b->uvb[1] = 1e30f; b->uvb[2] = b->uvb[3] = -1e30f;
+    b->amin = 255u;
+    g_hw_open = kind;
+}
+
+static inline void hw_uvb(float u, float v) {
+    float *b = g_hw_b.uvb;
+    if (u < b[0]) b[0] = u;
+    if (v < b[1]) b[1] = v;
+    if (u > b[2]) b[2] = u;
+    if (v > b[3]) b[3] = v;
+}
+
+/* Append a converted vertex and widen the batch bounds. */
+static inline uint32_t hw_append(const GsHwVtx *o) {
     GsHwDraw *b = &g_hw_b;
     uint32_t i = b->nv++;
-    GsHwVtx *o = &g_hw_v[i];
+    g_hw_v[i] = *o;
+    if (b->flags & GSHW_TEX) {
+        float iq = 1.0f / (o->q != 0.0f ? o->q : 1.0f);
+        if (o->q != g_hw_v[0].q) b->flags |= GSHW_PERSP;
+        hw_uvb(o->s * iq, o->t * iq);
+    }
+    uint32_t a = o->rgba >> 24;
+    if (a < b->amin) b->amin = a;
+    if (a > b->amax) b->amax = a;
+    return i;
+}
+
+static inline void hw_convert(const GsVtx *v, uint32_t rgba, GsHwVtx *o) {
     o->x = (float)v->x * 0.0625f; o->y = (float)v->y * 0.0625f;
     uint32_t z = v->z > g_d.zmax ? g_d.zmax : v->z;
     o->z = (float)z * g_hw_zscale;
     if (o->z > 1.0f) o->z = 1.0f;
     o->rgba = rgba;
     o->fog = v->f;
-    if (b->flags & GSHW_TEX) {
-        float u, t;
-        if (g_d.use_uv) { u = v->u; t = v->v; o->s = u; o->t = t; o->q = 1.0f; }
-        else {
-            float q = v->q != 0.0f ? v->q : 1.0f, iq = 1.0f / q;
-            o->s = v->s * (float)g_d.tw; o->t = v->t * (float)g_d.th; o->q = v->q;
-            u = o->s * iq; t = o->t * iq;
-            if (b->nv > 1u && o->q != g_hw_v[0].q) b->flags |= GSHW_PERSP;
-        }
-        if (u < b->uvb[0]) b->uvb[0] = u;
-        if (t < b->uvb[1]) b->uvb[1] = t;
-        if (u > b->uvb[2]) b->uvb[2] = u;
-        if (t > b->uvb[3]) b->uvb[3] = t;
-    } else { o->s = o->t = 0.0f; o->q = 1.0f; }
-    uint32_t a = rgba >> 24;
-    if (a < b->amin) b->amin = a;
-    if (a > b->amax) b->amax = a;
+    if (!g_d.textured) { o->s = o->t = 0.0f; o->q = 1.0f; }
+    else if (g_d.use_uv) { o->s = v->u; o->t = v->v; o->q = 1.0f; }
+    else { o->s = v->s * (float)g_d.tw; o->t = v->t * (float)g_d.th; o->q = v->q; }
+}
+
+static inline uint32_t hw_vertex(GsVtx *v, uint32_t rgba, int reuse) {
+    if (reuse && v->hwser == g_hw_serial) return v->hwidx;
+    GsHwVtx o;
+    hw_convert(v, rgba, &o);
+    uint32_t i = hw_append(&o);
     if (reuse) { v->hwser = g_hw_serial; v->hwidx = i; }
     return i;
+}
+
+/* The pending triangle has no partner: draw it as it is, with the state of the open batch. */
+static void hw_pend_emit(void) {
+    g_hw_pend.on = 0;
+    if (g_hw_b.nspr || g_hw_b.nv + 3u > HW_MAX_V) {
+        GsHwDraw s = g_hw_b;
+        hw_close();
+        memset((uint8_t *)&s + HW_STATE_BYTES, 0, sizeof s - HW_STATE_BYTES);
+        s.flags &= ~(uint32_t)(GSHW_SPRITE | GSHW_PERSP);
+        g_hw_b = s;
+        hw_open(1);
+    }
+    hw_bb(g_hw_pend.bb[0], g_hw_pend.bb[1], g_hw_pend.bb[2], g_hw_pend.bb[3]);
+    for (int k = 0; k < 3; k++) g_hw_i[g_hw_b.ni++] = hw_append(&g_hw_pend.v[k]);
+}
+
+/* Two triangles that form a screen-aligned rectangle with a plain texture mapping are drawn as a
+ * sprite: above 1x only sprites sample exactly the texels they cover on the GS, triangles would mix
+ * in the neighbours at the edges of letters and icons. Returns 1 if it took the triangle. */
+static inline int hw_quad_shape(const GsVtx *v0, const GsVtx *v1, const GsVtx *v2, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if ((v0->x != x0 && v0->x != x1) || (v0->y != y0 && v0->y != y1) || (v1->x != x0 && v1->x != x1) || (v1->y != y0 && v1->y != y1) ||
+        (v2->x != x0 && v2->x != x1) || (v2->y != y0 && v2->y != y1)) return 0;
+    return v0->z == v2->z && v1->z == v2->z && v0->q == v2->q && v1->q == v2->q && v0->f == v2->f && v1->f == v2->f;
+}
+static void hw_push_sprite(const GsHwSpr *s);
+static int hw_begin(uint32_t ep, int sprite, int want);
+static int hw_quad(uint32_t ep, const GsVtx *v0, const GsVtx *v1, const GsVtx *v2, const int32_t bb[4]) {
+    if (!g_d.textured || (g_d.gouraud && (v0->rgba != v2->rgba || v1->rgba != v2->rgba))) return 0;
+    GsHwVtx n[3];
+    hw_begin(ep, g_hw_open == 1 && g_hw_b.nspr, 1); /* flushes a pending triangle of another state */
+    hw_convert(v0, v2->rgba, &n[0]);
+    hw_convert(v1, v2->rgba, &n[1]);
+    hw_convert(v2, v2->rgba, &n[2]);
+    if (g_hw_pend.on) {
+        const GsHwVtx *a = g_hw_pend.v, *c[4] = { 0, 0, 0, 0 };
+        float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+        for (int k = 0; k < 3; k++) {
+            if (n[k].x < x0) x0 = n[k].x;
+            if (n[k].x > x1) x1 = n[k].x;
+            if (n[k].y < y0) y0 = n[k].y;
+            if (n[k].y > y1) y1 = n[k].y;
+        }
+        int ok = a[0].z == n[0].z && a[0].rgba == n[0].rgba && a[0].fog == n[0].fog && a[0].q == n[0].q, ma = 0, mb = 0;
+        for (int k = 0; k < 3 && ok; k++) {
+            if ((a[k].x != x0 && a[k].x != x1) || (a[k].y != y0 && a[k].y != y1)) ok = 0;
+            int i = (a[k].x == x1) | (a[k].y == y1) << 1, j = (n[k].x == x1) | (n[k].y == y1) << 1;
+            ma |= 1 << i; mb |= 1 << j;
+            c[i] = &a[k];
+        }
+        for (int k = 0; k < 3 && ok; k++) {
+            int j = (n[k].x == x1) | (n[k].y == y1) << 1;
+            if (c[j] && (c[j]->s != n[k].s || c[j]->t != n[k].t)) ok = 0;
+            c[j] = &n[k];
+        }
+        /* each has three corners and the missing ones are diagonally opposite */
+        if (ok && (ma | mb) == 15 && ((ma & mb) == 6 || (ma & mb) == 9) &&
+            c[0]->s == c[2]->s && c[1]->s == c[3]->s && c[0]->t == c[1]->t && c[2]->t == c[3]->t) {
+            float iq = 1.0f / (n[0].q != 0.0f ? n[0].q : 1.0f);
+            GsHwSpr s;
+            memset(&s, 0, sizeof s);
+            s.x0 = x0; s.y0 = y0; s.x1 = x1; s.y1 = y1;
+            s.u0 = c[0]->s * iq; s.v0 = c[0]->t * iq; s.u1 = c[3]->s * iq; s.v1 = c[3]->t * iq;
+            s.z = n[0].z; s.rgba = n[0].rgba; s.fog = n[0].fog;
+            g_hw_pend.on = 0;
+            hw_begin(ep, 1, 1);
+            if (g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; hw_begin(ep, 1, 1); }
+            hw_bb(bb[0], bb[1], bb[2], bb[3]);
+            hw_push_sprite(&s);
+            return 1;
+        }
+        hw_pend_emit();
+    }
+    g_hw_pend.on = 1;
+    memcpy(g_hw_pend.v, n, sizeof n);
+    memcpy(g_hw_pend.bb, bb, sizeof g_hw_pend.bb);
+    return 1;
 }
 
 /* 1: drawn (or nothing to draw); 0: the caller draws it in software */
@@ -180,8 +307,21 @@ static int hw_tri(GsVtx *v0, GsVtx *v1, GsVtx *v2) {
     if (y0 < c->sc_y0) y0 = c->sc_y0;
     if (y1 > c->sc_y1 + 1) y1 = c->sc_y1 + 1;
     if (x0 >= x1 || y0 >= y1) return 1;
-    int k = hw_begin(ep, 0);
-    if (k == 1 && g_hw_b.nv + 3u > HW_MAX_V) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 0); }
+    int k = 1;
+    if (c->fbw <= 2u) {
+        /* triangles of one batch stay together (shadow maps: hundreds of small ones) */
+        gs_setup_draw(ep);
+        if (g_hw_open && g_hw_ver == g_d_ver && !g_hw_b.nspr) k = g_hw_open;
+        else k = g_d.textured ? 1 : hw_small(ep, c->sc_x0, c->sc_y0, c->sc_x1 + 1, c->sc_y1 + 1, 0, 0, 0, 0);
+    }
+    if (c->fbw >= 8u && hw_quad_shape(v0, v1, v2, mnx, mny, mxx, mxy)) {
+        int32_t bb[4] = { x0, y0, x1, y1 };
+        gs_setup_draw(ep);
+        if (hw_quad(ep, v0, v1, v2, bb)) return 1;
+    }
+    k = hw_begin(ep, 0, k);
+    if (g_hw_pend.on) hw_pend_emit();
+    if (k == 1 && g_hw_b.nv + 3u > HW_MAX_V) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 0, 1); }
     hw_bb(x0, y0, x1, y1);
     if (k == 2) return 0;
     uint32_t n = g_hw_b.ni;
@@ -201,14 +341,7 @@ static int hw_tri(GsVtx *v0, GsVtx *v1, GsVtx *v2) {
 
 static void hw_push_sprite(const GsHwSpr *s) {
     GsHwDraw *b = &g_hw_b;
-    if (b->flags & GSHW_TEX) {
-        float ul = s->u0 < s->u1 ? s->u0 : s->u1, uh = s->u0 > s->u1 ? s->u0 : s->u1;
-        float vl = s->v0 < s->v1 ? s->v0 : s->v1, vh = s->v0 > s->v1 ? s->v0 : s->v1;
-        if (ul < b->uvb[0]) b->uvb[0] = ul;
-        if (vl < b->uvb[1]) b->uvb[1] = vl;
-        if (uh > b->uvb[2]) b->uvb[2] = uh;
-        if (vh > b->uvb[3]) b->uvb[3] = vh;
-    }
+    if (b->flags & GSHW_TEX) { hw_uvb(s->u0, s->v0); hw_uvb(s->u1, s->v1); }
     uint32_t a = s->rgba >> 24;
     if (a < b->amin) b->amin = a;
     if (a > b->amax) b->amax = a;
@@ -217,6 +350,7 @@ static void hw_push_sprite(const GsHwSpr *s) {
 
 static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     uint32_t ep = gs_eff_prim();
+    if (g_hw_pend.on) hw_pend_emit();
     int32_t X0 = v0->x < v1->x ? v0->x : v1->x, X1 = v0->x > v1->x ? v0->x : v1->x;
     int32_t Y0 = v0->y < v1->y ? v0->y : v1->y, Y1 = v0->y > v1->y ? v0->y : v1->y;
     if (X0 == X1 || Y0 == Y1) return 1;
@@ -227,18 +361,19 @@ static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     if (y0 < c->sc_y0) y0 = c->sc_y0;
     if (y1 > c->sc_y1 + 1) y1 = c->sc_y1 + 1;
     if (x0 >= x1 || y0 >= y1) return 1;
-    int k = hw_begin(ep, 1);
-    if (k == 1 && g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 1); }
-    hw_bb(x0, y0, x1, y1);
-    if (k == 2) return 0;
     GsHwSpr s;
     memset(&s, 0, sizeof s);
-    s.x0 = (float)v0->x * 0.0625f; s.y0 = (float)v0->y * 0.0625f;
-    s.x1 = (float)v1->x * 0.0625f; s.y1 = (float)v1->y * 0.0625f;
+    gs_setup_draw(ep);
     if (g_d.textured) {
         gs_vtx_tex(&g_d, v0, v1->q, &s.u0, &s.v0);
         gs_vtx_tex(&g_d, v1, v1->q, &s.u1, &s.v1);
     }
+    int k = hw_begin(ep, 1, c->fbw <= 2u ? hw_small(ep, x0, y0, x1, y1, s.u0, s.v0, s.u1, s.v1) : 1);
+    if (k == 1 && g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 1, 1); }
+    hw_bb(x0, y0, x1, y1);
+    if (k == 2) return 0;
+    s.x0 = (float)v0->x * 0.0625f; s.y0 = (float)v0->y * 0.0625f;
+    s.x1 = (float)v1->x * 0.0625f; s.y1 = (float)v1->y * 0.0625f;
     uint32_t z = v1->z > g_d.zmax ? g_d.zmax : v1->z;
     s.z = (float)z * g_hw_zscale;
     if (s.z > 1.0f) s.z = 1.0f;
@@ -251,9 +386,10 @@ static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
 static int hw_point(const GsVtx *v) {
     int32_t px = (v->x + 8) >> 4, py = (v->y + 8) >> 4;
     uint32_t ep = gs_eff_prim();
+    if (g_hw_pend.on) hw_pend_emit();
     if (!gs_in_scissor(px, py)) return 1;
-    int k = hw_begin(ep, 1);
-    if (k == 1 && g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 1); }
+    int k = hw_begin(ep, 1, 1);
+    if (k == 1 && g_hw_b.nspr >= sizeof g_hw_s / sizeof g_hw_s[0]) { hw_flush(); g_hw_ver = 0; k = hw_begin(ep, 1, 1); }
     hw_bb(px, py, px + 1, py + 1);
     if (k == 2) return 0;
     GsHwSpr s;
