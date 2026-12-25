@@ -60,6 +60,9 @@ into one of them: it replaces `startLevel="1_99"` (the menu shell) while GAME.XM
 rest is the game's own loading code. There is no profile then. "Window" means seen in the merged build in
 the 1080p window; the other results are from earlier headless runs.
 
+2026-12-26, merged build, window, `fps = display`, turning on the spot about 50 s after the start: 1_2 114 fps, 1_4 153,
+1_5 171, 1_6 87, 1_7 175 (still in the story text), 1_8 127, 1_9 130, 1_10 129, 1_11 122, 1_12 177 (closing scene); no errors.
+
 | Level | Operation | Result |
 |---|---|---|
 | 1_1 | Husky | Window. Also started from the menu: story text, plane, jump, landing, walk to the boat house, fire, reload, damage, pause, Quit to the title. No objective completed |
@@ -67,7 +70,7 @@ the 1080p window; the other results are from earlier headless runs.
 | 1_4 | Market Garden | Loads and renders |
 | 1_5 | Market Garden | Window. Loads and renders. Combat, death, restart |
 | 1_6 | Market Garden | Loads and renders. Death, restart |
-| 1_7 | Neptune | Loads. Seen up to the glider cutscene only |
+| 1_7 | Neptune | Window: story text, glider, crash landing, then combat ("Take Hill"), death and restart |
 | 1_8, 1_9 | Neptune | Load and render |
 | 1_10 | Varsity | Window: story text, jump, landing. The tower MG42s kill a player who stands still after the landing; the level then restarts from the plane |
 | 1_11 | Varsity | Window: walking, looking, aiming, firing |
