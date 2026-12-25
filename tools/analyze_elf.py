@@ -242,6 +242,7 @@ def main():
 
     # 3c. Code-loaded function pointers / callbacks (lui + addiu/ori into .text)
     lui_ptrs = set()
+    code_addrs = set()  # every text address some code computes, whatever it looks like
     for i in range(0, len(text) - 4, 4):
         w = struct.unpack_from("<I", text, i)[0]
         if (w >> 26) == 0x0F:  # lui
@@ -261,12 +262,14 @@ def main():
                     if lo >= 0x8000:
                         lo -= 0x10000
                     addr = (hi + lo) & 0xFFFFFFFF
+                    code_addrs.add(addr)
                     if (addr & 3) == 0 and text_base <= addr < text_end and not inside_branch_span(addr) and looks_like_func_start(addr):
                         lui_ptrs.add(addr)
                     if rt2 == rt:
                         break
                 elif op2 == 0x0D and rs2 == rt:
                     addr = hi | (w2 & 0xFFFF)
+                    code_addrs.add(addr)
                     if (addr & 3) == 0 and text_base <= addr < text_end and not inside_branch_span(addr) and looks_like_func_start(addr):
                         lui_ptrs.add(addr)
                     if rt2 == rt:
@@ -468,9 +471,11 @@ def main():
     print(f"  Jump tables found              : {len(tables):,}")
     print(f"  Out-of-function jump targets   : {len(closure_added):,}")
 
-    addressed = data_fptrs | lui_ptrs | extra | set(syscall_addrs) | {entry}
-    rodata = sections.get(".rodata")
-    if rodata:
+    addressed = data_fptrs | lui_ptrs | extra | set(syscall_addrs) | {entry} | (code_addrs & func_starts)
+    for name in (".rodata", ".data"):
+        rodata = sections.get(name)
+        if not rodata:
+            continue
         blob = data[rodata["offset"] : rodata["offset"] + rodata["size"]]
         in_tables = {t for _, tg in tables for t in tg}
         for o in range(0, len(blob) - 3, 4):

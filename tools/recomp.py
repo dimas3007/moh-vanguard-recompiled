@@ -1777,7 +1777,6 @@ def program_from_analysis(analysis, text, text_base):
             continue
         f = p.add(a)
         p.addressed.add(a)
-        covered |= f.covered
         extra += 1
     print(f"Functions: {len(real):,} real, {extra:,} guessed, {len(fns) - len(real) - extra:,} boundaries dropped")
     return p
