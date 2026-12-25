@@ -72,6 +72,9 @@ ENTRY_HOOKS = {
     # Frame limiter: the fps setting (hle/kernel.c).
     0x0012EC68: "hle_frame_limiter",
     0x003250D0: "hle_buffer_swap",
+    # A weapon starts its fire animation, from the hip or aimed (hle/kernel.c).
+    0x002EA6D0: "hle_shot",
+    0x002EA7C0: "hle_shot",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
     # The host uses it to capture the mouse and to hand over one frame of mouse motion.
     0x001EE670: "hle_player_input_tick",
@@ -133,6 +136,10 @@ SKIP_HOOKS = {
     0x00231770: "hle_voice_request",
     # Flash menus: draw one shape. Button pictures become key names (hle/menu_keys.c).
     0x002B1870: "hle_menu_shape",
+    # The trigger is held during a shot: next shot, from the hip or aimed (hle/kernel.c).
+    0x002E8C98: "hle_repeat_fire",
+    0x002E8D78: "hle_repeat_fire",
+    0x002EA298: "hle_may_fire",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest

@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -640,6 +641,36 @@ int hle_voice_request(EEContext *ctx) {
     return 1;
 }
 
+/* Automatic fire: a held trigger starts the next shot when the shot's animation says so, and that is
+ * noticed once per frame. At 30 the pause is rounded up to 1/30 s; with more frames a submachine gun
+ * fired 10 rounds a second at 30, 12 at 60 and 14 at 180. Look only every 1/30 s after a shot. */
+static double g_game_vb, g_game_vb_last; /* game time in 1/60 s, now and one frame ago */
+static struct { uint32_t state; double at; } g_shot[16];
+void hle_shot(EEContext *ctx) { /* 0x002EA6D0, 0x002EA7C0: the fire animation of weapon state $a0 starts */
+    static unsigned next;
+    unsigned i = 0;
+    while (i < 16 && g_shot[i].state != ctx->r[4].u32[0]) i++;
+    if (i == 16) i = next++ & 15u;
+    g_shot[i].state = ctx->r[4].u32[0];
+    g_shot[i].at = g_game_vb;
+}
+static int between_shots(uint32_t state) {
+    if (g_moh_fps <= 30) return 0;
+    for (unsigned i = 0; i < 16; i++) {
+        double past = g_game_vb - g_shot[i].at, last = g_game_vb_last - g_shot[i].at;
+        if (g_shot[i].state == state) return past < 16.0 && floor(past / 2.0 + 0.02) <= floor(last / 2.0 + 0.02);
+    }
+    return 0;
+}
+int hle_repeat_fire(EEContext *ctx) { /* 0x002E8C98, 0x002E8D78: the trigger is still held during a shot */
+    return between_shots(ctx->r[4].u32[0]);
+}
+int hle_may_fire(EEContext *ctx) { /* 0x002EA298: the trigger is held, may weapon state $a0 fire? */
+    if (!between_shots(ctx->r[4].u32[0])) return 0;
+    ctx->r[2].u64[0] = 0;
+    return 1;
+}
+
 /* Player movement for one frame of $f12 VBLANKs. Gravity is added to the velocity first and the
  * position moves by the result, so a jump falls short of the exact curve by half a frame of gravity:
  * at 60 fps it would rise 5 cm (6 %) higher than at 30. Take the difference off the height to go to
@@ -733,6 +764,8 @@ void hle_frame_limiter(EEContext *ctx) {
     int fps = g_moh_fps;
     memcpy(&dt, &dt_bits, 4);
     steps += dt; /* in 1/60 s */
+    g_game_vb_last = g_game_vb;
+    g_game_vb += dt;
     g_new_step30 = steps >= 1.99f;
     if (g_new_step30) {
         g_frame30++;
