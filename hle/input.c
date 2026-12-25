@@ -121,7 +121,7 @@ static uint32_t g_presses[K_COUNT];
 static float g_mouse_x, g_mouse_y;    /* counts since the last player input update */
 static float g_wheel;
 static int g_freed, g_kbm = 1;        /* pointer given back by the player; last used device */
-static uint32_t g_updates;            /* game input updates so far */
+static volatile uint32_t g_updates;            /* game input updates so far */
 static float g_sens, g_aim_sens;
 static int g_invert, g_aim_toggle, g_crouch_toggle, g_sprint_toggle, g_aim_move, g_grenade_quick;
 static INIT_ONCE g_cfg_once = INIT_ONCE_STATIC_INIT;
@@ -157,14 +157,15 @@ static void config(void) { InitOnceExecuteOnce(&g_cfg_once, load_config, NULL, N
 /* ---- Gameplay detection ---- */
 
 static volatile ULONGLONG g_last_player_tick = 0;
+static volatile uint32_t g_last_player_upd = 0;
 static volatile LONG g_menu_polled = 0; /* a menu took input after the last player update */
 static volatile ULONGLONG g_movie_tick = 0;
 
 int moh_input_in_gameplay(void) {
     ULONGLONG t = g_last_player_tick;
-    /* The time limit covers cutscenes and loading, which poll neither; it must be longer than one
-     * frame on a very slow host. */
-    return t != 0 && !g_menu_polled && GetTickCount64() - t < 2000u;
+    /* Cutscenes keep updating the input without the player. While loading nothing updates, which looks
+     * like a long hitch, so there only the time tells; keys must survive a hitch. */
+    return t != 0 && !g_menu_polled && (int32_t)(g_updates - g_last_player_upd) < 30 && GetTickCount64() - t < 5000u;
 }
 
 /* Entry hook of the menu input poll 0x002AB4E8. */
@@ -500,6 +501,7 @@ void hle_player_input_tick(EEContext *ctx) {
     if (!port || *port != 0) return;
     config();
     g_last_player_tick = GetTickCount64();
+    g_last_player_upd = g_updates;
     g_menu_polled = 0;
     g_player = ctx->r[5].u32[0];
     AcquireSRWLockExclusive(&g_lock);
