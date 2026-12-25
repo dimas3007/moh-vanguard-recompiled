@@ -66,3 +66,9 @@ python tools\build.py
 - **Left Click / Right Click**: Fire (`R1`) / Aim Down Sights (`L1`)
 - **Space / R / E / C**: Jump (`Cross`) / Reload (`Square`) / Use (`Triangle`) / Crouch (`Circle`)
 - **Enter / Esc**: `Start` / `Select`
+
+## Settings
+Put `name = value` lines in `moh.ini` next to the exe, or set `MOH_<NAME>` in the environment.
+
+- `fps`: `60` (default), `30` (the original frame rate) or `display` (60 for now). The game runs at the same
+  speed at each value, also when the PC cannot hold it.
