@@ -19,6 +19,10 @@
  *     -noraster  drop the draws: times parsing, uploads and vertex setup only
  *     -dump   write <dir>/f<flip>.ppm for the listed flips (presented frame)
  *     -vram   write <dir>/v<flip>.bin (raw 4 MB VRAM) for the listed flips
+ *     -hw [N]    (built with --hw) use the hardware renderer at N x 640x448 (default 1); -dump writes the
+ *             frame at 640x448, -shot the full-size frame; present hashes then depend on the GPU
+ *     -shot   write <dir>/s<flip>.ppm at render size for the listed flips
+ *     -skip K start timing after K flips
  * PATH2/PATH3 records run with the EE thread's MXCSR (round toward zero), PATH1 records with VU1's
  * (round to nearest), as in the game: texture coordinates depend on it.
  */
@@ -50,6 +54,7 @@ void ee_sq_mmio(EEContext *ctx, int rt, uint32_t a) { (void)ctx; (void)rt; (void
 void ee_cop2_warn_callms(uint32_t pc) { (void)pc; }
 void ee_cop2_warn_unimpl(uint32_t pc, uint32_t w) { (void)pc; (void)w; }
 uint32_t g_vu0_ctl[32];
+int moh_input_in_gameplay(void) { return 0; }
 
 static uint64_t hash64(const void *p, size_t n) {
     const uint64_t *q = (const uint64_t *)p;
@@ -94,6 +99,17 @@ static DWORD WINAPI prof_main(LPVOID p) {
     return 0;
 }
 
+static void prof_write(const char *path) {
+    if (!path) return;
+    g_prof_stop = 1;
+    FILE *o = fopen(path, "w");
+    for (uint32_t i = 0; o && i < g_prof_len; i++) if (g_prof_hist[i]) fprintf(o, "%x %u\n", i, g_prof_hist[i]);
+    if (o) fclose(o);
+}
+
+static double cpu_ms_thread(void) { FILETIME c, e, k, u; return GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u) ? ft_ms(k, u) : 0; }
+static double cpu_ms_proc(void) { FILETIME c, e, k, u; return GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) ? ft_ms(k, u) : 0; }
+
 static int in_list(const char *list, unsigned v) {
     if (!list) return 0;
     const char *p = list;
@@ -114,9 +130,14 @@ int main(int argc, char **argv) {
     unsigned restart = 0;
     unsigned stop = 0xFFFFFFFFu;
     const char *dump_dir = NULL, *dump_list = NULL, *vram_dir = NULL, *vram_list = NULL;
-    const char *prof = NULL;
+    const char *prof = NULL, *shot_dir = NULL, *shot_list = NULL;
+    int hw = 0;
+    unsigned skip = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-prof") && i + 1 < argc) { prof = argv[++i]; continue; }
+        if (!strcmp(argv[i], "-shot") && i + 2 < argc) { shot_dir = argv[i + 1]; shot_list = argv[i + 2]; i += 2; continue; }
+        if (!strcmp(argv[i], "-skip") && i + 1 < argc) { skip = (unsigned)strtoul(argv[++i], NULL, 10); continue; }
+        if (!strcmp(argv[i], "-hw")) { hw = 1; if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') hw = atoi(argv[++i]); continue; }
         if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-stop") && i + 1 < argc) stop = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-sim") && i + 1 < argc) sim = atoi(argv[++i]);
@@ -136,7 +157,7 @@ int main(int argc, char **argv) {
     uint32_t *fb = (uint32_t *)malloc(640 * 448 * 4);
     unsigned flips = 0;
     uint64_t combined = 0, feeds = 0, qw = 0;
-    double t_gs = 0;
+    double t_gs = 0, hw_cpu0 = 0, hw_proc0 = 0, hw_wall0 = 0;
 #ifdef GS_ACQ /* gs.c versions with the threaded rasterizer */
     g_q_sim = sim;
 #else
@@ -144,13 +165,26 @@ int main(int argc, char **argv) {
 #endif
     if (prof) {
         g_prof_base = (uint64_t)GetModuleHandle(NULL);
-        g_prof_len = 1u << 20;
+        g_prof_len = 8u << 20;
         g_prof_hist = (uint32_t *)calloc(g_prof_len, 4);
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_prof_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
         timeBeginPeriod(1);
         CreateThread(NULL, 0, prof_main, NULL, 0, NULL);
     }
     gs_init();
+#ifdef GS_HAVE_HW
+    if (hw) {
+        char v[16];
+        snprintf(v, sizeof v, "%d", hw);
+        if (!getenv("MOH_SCALE")) _putenv_s("MOH_SCALE", v);
+        if (hw == 1 && !getenv("MOH_AA")) _putenv_s("MOH_AA", "1"); /* comparable with the software renderer */
+        if (!moh_hw_init_offscreen()) { fprintf(stderr, "no usable GPU\n"); return 2; }
+        gs_hw_enable(1);
+        hw_switch();
+    }
+#else
+    if (hw) { fprintf(stderr, "built without --hw\n"); return 2; }
+#endif
     for (;;) {
         int type = fgetc(f);
         if (type == EOF) break;
@@ -180,6 +214,28 @@ int main(int argc, char **argv) {
             t_gs += now_ms() - t0;
             if (phys == 0x12000090u) {
                 int w, h;
+#ifdef GS_HAVE_HW
+                if (hw) {
+                    if (flips + 1 == skip) { moh_hw_finish(); t_gs = 0; feeds = 0; hw_cpu0 = cpu_ms_thread(); hw_proc0 = cpu_ms_proc(); hw_wall0 = now_ms(); }
+                    int want = in_list(dump_list, flips) || in_list(shot_list, flips);
+                    if (flips + 1 == skip && prof) memset(g_prof_hist, 0, g_prof_len * 4u);
+                    if (!want && quiet) { flips++; if (flips >= stop) break; continue; }
+                    moh_hw_finish();
+                    if (!quiet) { char st[400]; moh_hw_stats(st, sizeof st); printf("flip %u 3d=%d %s\n", flips, gs_frame_is_3d(), st); }
+                    if (in_list(shot_list, flips)) {
+                        uint32_t sw = 0, sh = 0;
+                        uint32_t *px = (uint32_t *)malloc(5120u * 3584u * 4u);
+                        char name[600]; snprintf(name, sizeof name, "%s/s%05u.ppm", shot_dir, flips);
+                        FILE *o = moh_hw_capture(px, 5120u * 3584u, &sw, &sh, 1) ? fopen(name, "wb") : NULL;
+                        if (o) {
+                            fprintf(o, "P6\n%u %u\n255\n", sw, sh);
+                            for (uint32_t i = 0; i < sw * sh; i++) fwrite(&px[i], 1, 3, o);
+                            fclose(o);
+                        }
+                        free(px);
+                    }
+                }
+#endif
                 gs_get_framebuffer(fb, &w, &h);
                 uint64_t hp = hash64(fb, 640 * 448 * 4);
                 uint64_t hv = hash64(g_vram, GS_VRAM_SIZE);
@@ -210,16 +266,25 @@ int main(int argc, char **argv) {
             return 3;
         }
     }
+#ifdef GS_HAVE_HW
+    if (hw) {
+        char st[400];
+        moh_hw_finish();
+        moh_hw_stats(st, sizeof st);
+        printf("texture memo: %u hits, %u misses\n", g_hw_memo_hit, g_hw_memo_miss);
+        unsigned n = flips > skip ? flips - skip : 1;
+        printf("hw %s\nhw per flip: gs_thread_cpu_ms=%.2f process_cpu_ms=%.2f wall_ms=%.2f (%u flips)\n", st,
+               (cpu_ms_thread() - hw_cpu0) / n, (cpu_ms_proc() - hw_proc0) / n, (now_ms() - hw_wall0) / n, n);
+        fflush(stdout);
+        prof_write(prof);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+#endif
 #ifdef GS_ACQ
     printf("batches=%llu serial=%llu\n", (unsigned long long)g_q_stat_barrier, (unsigned long long)g_q_stat_serial);
     { double t0 = now_ms(); gs_shutdown(); t_gs += now_ms() - t0; }
 #endif
-    if (prof) {
-        g_prof_stop = 1;
-        FILE *o = fopen(prof, "w");
-        for (uint32_t i = 0; o && i < g_prof_len; i++) if (g_prof_hist[i]) fprintf(o, "%x %u\n", i, g_prof_hist[i]);
-        if (o) fclose(o);
-    }
+    prof_write(prof);
     FILETIME c, e, k, u;
     double main_cpu = 0, proc_cpu = 0;
     if (GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) main_cpu = ft_ms(k, u);

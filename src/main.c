@@ -14,6 +14,8 @@
 
 #ifdef MOH_HAS_WGPU_RENDER
 typedef void (*MohFbCallback)(uint32_t *out_rgba, int *out_w, int *out_h);
+#include "gs_hw.h"
+extern int  moh_render_shot(const char *path, unsigned w, unsigned h);
 extern void moh_render_run_window(MohFbCallback fb_cb, MohFpsInput *input);
 #endif
 
@@ -321,6 +323,20 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "dump") == 0) {
             gs_async_sync();
             gs_dump_ppm(arg);
+#ifdef MOH_HAS_WGPU_RENDER
+        } else if (strcmp(cmd, "shot") == 0) { /* shot <file.ppm> [w h]: the picture as the window shows it (hardware renderer) */
+            char path[512] = {0};
+            unsigned w = 1920, h = 1080;
+            if (sscanf(line, "%*s %511s %u %u", path, &w, &h) >= 1) {
+                gs_async_sync();
+                moh_hw_finish();
+                if (!moh_render_shot(path, w, h)) printf("[SCRIPT] shot: the hardware renderer is not active\n");
+            }
+        } else if (strcmp(cmd, "hwstats") == 0) {
+            char st[400] = "";
+            moh_hw_stats(st, sizeof st);
+            printf("[SCRIPT] hw %s\n", st);
+#endif
         } else if (strcmp(cmd, "dumpfb") == 0) { /* dumpfb <fbp hex> <path> [fbw]: raw PSMCT32 buffer, 640x448 */
             char path[512] = {0};
             unsigned fbp = 0;
@@ -599,7 +615,7 @@ int main(int argc, char **argv) {
     }
     SetUnhandledExceptionFilter(moh_crash_handler);
 
-    int headless = 0;
+    int headless = 0, windowed = 0;
     char default_elf[MAX_PATH], default_iso[MAX_PATH];
     resolve_default_paths(default_elf, sizeof(default_elf), default_iso, sizeof(default_iso));
     const char *elf_path = default_elf;
@@ -609,10 +625,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--test-yes") == 0) g_test_yes = 1;
         else if (strcmp(argv[i], "--test-campaign") == 0) g_test_campaign = 1;
         else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) { g_script_path = argv[++i]; headless = 1; }
+        else if (strcmp(argv[i], "--window") == 0) windowed = 1; /* with --script: keep the window */
         else if (strstr(argv[i], ".ELF") || strstr(argv[i], ".elf")) elf_path = argv[i];
         else if (strstr(argv[i], ".iso") || strstr(argv[i], ".ISO")) iso_path = argv[i];
     }
 
+    if (windowed) headless = 0;
     gs_init();
     {
         extern void audio_set_device_default(int on);
@@ -649,11 +667,17 @@ int main(int argc, char **argv) {
     ctx.r[31].u64[0] = 0x00000000u;           /* $ra */
 
 #ifdef MOH_HAS_WGPU_RENDER
+    /* Headless runs use the software renderer unless MOH_RENDERER=hw asks for the GPU. */
+    if (headless && getenv("MOH_RENDERER") && !strcmp(getenv("MOH_RENDERER"), "hw")) {
+        if (moh_hw_init_offscreen()) gs_hw_enable(1);
+        else printf("[BOOT] no usable GPU: software renderer\n");
+    }
     if (!headless) {
         if (g_test_yes || g_test_campaign) {
             CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);
         }
         HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
+        if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
         /* Window closed. The game thread never returns, so end the process here, but let a memory
          * card save finish first. TerminateProcess instead of ExitProcess: the game, VU1, GS and
