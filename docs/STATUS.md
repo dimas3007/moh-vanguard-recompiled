@@ -100,7 +100,7 @@ is likely faster. "before" is r4/base at 30 fps, its only frame rate.
 |---|---|---|---|---|---|---|
 | Main menu | before | 30.9 | 0.3 | 1.5 | 8.6 | 27.0 |
 | | now, 30 | 5.1 | 0.2 | 1.1 | 8.0 | 29.9 |
-| | now, 60 | 5.2 | 0.2 | 2.0 | 10.5 | 59.9 |
+| | now, 60 | 2.3 | 0.2 | 1.2 | 9.0 | 59.9 |
 | 1_1 beach | before | 29.6 | 10.3 | 15.3 | 97.5 | 26.3 |
 | | now, 30 | 9.0 | 9.9 | 13.6 | 84.7 | 29.9 |
 | | now, 60 | 9.3 | 10.3 | 16.4 | 91.8 | 38.6 |
@@ -134,8 +134,10 @@ Parts that counted frames, corrected in `hle/kernel.c`:
 
 Compared at 30 and 60 fps in virtual time: walking positions (equal), rounds left after each shot
 (equal), jump curve (peak 18.7189 and 18.7194), grenade flight (within 2 cm), the 1_1 intro at the
-same VBLANKs (same shots), 1_1 sound envelope (correlation 0.96). AI choices, and what follows from
-them, differ between two runs. Levels other than 1_1, 1_2, 1_4 and 2_1 were not compared.
+same VBLANKs (same shots), 1_1 sound envelope (correlation 0.96). The title movie and its
+texts match VBLANK for VBLANK. Menus wait for a few frames before they change the screen, so at 60 they
+react about 0.2 s sooner, and the memory card message at boot stays 0.9 s instead of 1.6 s. AI choices,
+and what follows from them, differ between the two rates. Levels other than 1_1, 1_2, 1_4 and 2_1 were not compared.
 
 ### Frame pacing
 
