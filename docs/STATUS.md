@@ -115,9 +115,19 @@ found; whether the console does the same is unknown.
 
 ## Input and window
 
-- `hle/input.c` merges keyboard, mouse and XInput gamepads into the two pad buffers. README has the
-  key table. Gameplay is detected at the game's own player input update (`0x001EE670`); the mouse is
-  added to the player's view angle (`0x001DBB58`, `0x001DBEB0`), not sent through the stick curve.
+- `hle/input.c` turns keys into the game's own actions: after its per-frame input update the bound keys
+  are written into the action table (hook `0x0020FB98`, manager `0x005EF930`). README has the key table.
+  Gamepads and, in menus, the keys go through the two pad buffers. Gameplay is detected at the player
+  input update (`0x001EE670`); the mouse is added to the player's view angle (`0x001DBB58`,
+  `0x001DBEB0`, parachute `0x001E94B8`), not sent through the stick curve. Other hooks: walking while
+  aiming (`0x001DB5F0`) and key names in texts (`0x00293B70`).
+- `render/src/input.rs` is the window side (raw motion, pointer capture, focus loss, full screen).
+  `hle/first_run.c` writes `moh.ini`.
+- Escape in the pause menu sends TRIANGLE and START: the first page resumes on START, the options page
+  goes back on TRIANGLE. A yes/no question gets TRIANGLE only.
+- `tools/test/input_test.py` checks all of it in a background window.
+- Open: the button pictures at the bottom of the full-screen menus (Select, Back) are not text and stay
+  PS2 buttons. Raw mouse motion cannot be posted to a window, so the test enters it one call later.
 - `MOH_INPUT_LOG=1` prints each change of a pad buffer. `MOH_XINPUT_DLL=<dll>` loads another XInput:
   `tools/test/fake_xinput.c` reads its state from the text file `MOH_FAKE_PAD`.
   `MOH_WINDOW_BACKGROUND=1` opens the window without taking focus or the cursor.
