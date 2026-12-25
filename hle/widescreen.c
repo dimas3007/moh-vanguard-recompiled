@@ -191,6 +191,21 @@ void hle_ws_load_picture(EEContext *ctx) {
     uint32_t v = ctx->r[5].u32[0];
     load_scale_y(ctx, v);
     for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 4u, (0.5f + rdf(ctx, v + i * 0x18u + 4u) * 223.0f) / 224.0f);
+    /* Cut at the top of the screen: at 21:9 the upper tiles start so far above it that they vanish. */
+    uint32_t top = v, low = v;
+    for (uint32_t i = 1; i < 4u; i++) {
+        uint32_t p = v + i * 0x18u;
+        if (rdf(ctx, p + 0xCu) < rdf(ctx, top + 0xCu)) top = p;
+        if (rdf(ctx, p + 0xCu) > rdf(ctx, low + 0xCu)) low = p;
+    }
+    float y0 = rdf(ctx, top + 0xCu), y1 = rdf(ctx, low + 0xCu), v0 = rdf(ctx, top + 4u), v1 = rdf(ctx, low + 4u);
+    if (y0 >= 0.0f || y1 <= 0.0f) return;
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t p = v + i * 0x18u;
+        if (rdf(ctx, p + 0xCu) != y0) continue;
+        wrf(ctx, p + 0xCu, 0.0f);
+        wrf(ctx, p + 4u, v0 - y0 / (y1 - y0) * (v1 - v0));
+    }
 }
 
 void hle_ws_load_emblem(EEContext *ctx) {
