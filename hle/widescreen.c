@@ -175,9 +175,17 @@ void hle_ws_scope_frame(EEContext *ctx) {
     for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u, 0.5f + (rdf(ctx, v + i * 0x18u) - 0.5f) / ws_scale());
 }
 
-/* Loading screen (0x002BF3E0): four vertices of 0x18 bytes at $a1, X at +8. The empty bar is painted
- * in the full-width background picture, so the red bar on top keeps the picture's scale; the emblem
- * keeps its shape around the same point of the picture. */
+/* Loading screen: four vertices of 0x18 bytes at $a1, X at +8, Y at +0xC. The picture (4 tiles, drawn in
+ * 0x002BEBB0) is 4:3 and has the empty progress bar painted in at Y 358..365. It is enlarged upwards
+ * from the bar until its shape is right, so the bar stays on its line. The red bar on top follows the
+ * painted one; the emblem keeps its shape around the same point of the picture. */
+#define LOAD_BAR_Y 361.5f
+static void load_scale_y(EEContext *ctx, uint32_t v) {
+    float mid = LOAD_BAR_Y * rdf(ctx, SCALE_Y);
+    for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 0xCu, mid + (rdf(ctx, v + i * 0x18u + 0xCu) - mid) / ws_scale());
+}
+void hle_ws_load_picture(EEContext *ctx) { if (ws_on()) load_scale_y(ctx, ctx->r[5].u32[0]); }
+
 void hle_ws_load_emblem(EEContext *ctx) {
     if (!ws_on()) return;
     uint32_t v = ctx->r[5].u32[0];
@@ -194,6 +202,7 @@ void hle_ws_load_bar(EEContext *ctx) {
     if (!ws_on()) return;
     uint32_t v = ctx->r[5].u32[0];
     for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 8u, rdf(ctx, v + i * 0x18u + 8u) / ws_scale());
+    load_scale_y(ctx, v);
 }
 
 /* Debug: MOH_WS_LOG=1 prints the layout of each HUD element when it changes. */
@@ -238,14 +247,23 @@ void hle_ws_menu_text_width(EEContext *ctx) {
     if (ws_on() && sx > 0.0f) ctx->f[0].f /= sx;
 }
 
-/* Entry hook of 0x002B4600(text): +8/+0x10 left/right of its box. Screens wider than 16:9 would
- * show text parked beside the stage; the function draws nothing for a null text. */
+/* Entry hook of 0x002B4600(text): +8/+0x10 left/right of its box, +0x18 its width, +0x34 alignment.
+ * Screens wider than 16:9 would show text parked beside the stage; the function draws nothing for a
+ * null text. */
 void hle_ws_menu_text(EEContext *ctx) {
-    uint32_t t = ctx->r[4].u32[0];
+    uint32_t t = ctx->r[4].u32[0], align;
     if (!ws_on() || !t) return;
     menu_matrix_restore(ctx);
     float a = rdf(ctx, MENU_MATRIX), b = rdf(ctx, MENU_MATRIX + 0x30u);
-    if (rdf(ctx, t + 0x10u) * a + b <= 0.0f || rdf(ctx, t + 8u) * a + b >= STAGE_W) ctx->r[4].u64[0] = 0;
+    float left = rdf(ctx, t + 8u), right = rdf(ctx, t + 0x10u), width = rdf(ctx, t + 0x18u);
+    if (width > 0.0f && width < right - left) {
+        align = rd32(ctx, t + 0x34u);
+        align = align < 5u ? rd32(ctx, 0x00568C80u + 4u * align) : 0u; /* the function's jump table */
+        if (align == 0x002B465Cu) left = right - width;
+        else if (align == 0x002B4668u) { left = (left + right - width) * 0.5f; right = left + width; }
+        else right = left + width;
+    }
+    if (right * a + b <= 0.0f || left * a + b >= STAGE_W) ctx->r[4].u64[0] = 0;
 }
 
 static void menu_cover(EEContext *ctx, uint32_t model) {
