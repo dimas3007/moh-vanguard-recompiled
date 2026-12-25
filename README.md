@@ -96,9 +96,18 @@ Keys are bound to the actions of the game itself, not to pad buttons (`hle/input
 | Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
 | Give the pointer back | F1 or middle button; click to return | `bind_free_mouse` |
 
-Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. The pointer does not choose menu entries.
+Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. In every question Enter is Yes and Escape is No. The other keys of the menus:
 
-On-screen texts name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
+| Menu action | Key | Setting | PS2 button |
+|---|---|---|---|
+| Second action (such as Refresh) | C | `bind_menu_circle` | Circle |
+| Third action (such as Delete) | R | `bind_menu_square` | Square |
+| Start, Select | P, Tab | `bind_menu_start`, `bind_menu_select` | Start, Select |
+| Previous, next page | Q, E | `bind_menu_l1`, `bind_menu_r1` | L1, R1 |
+
+The line at the bottom of each screen names the keys that work there. The pointer does not choose menu entries, and the profile name is entered on the typewriter with the arrow keys.
+
+On-screen texts, menu footers and questions name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
 
 ### Settings: `moh.ini`
 
@@ -112,7 +121,7 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 | `fov` | `1.0` | field of view, times the game's own (`0.6` to `1.6`); above about 1.2 the cut end of the weapon shows |
 | `aa` | `4` | MSAA samples: `off`, `2`, `4`, `8` |
 | `anisotropy` | `8` | `1` to `16`; `1` = bilinear without mipmaps, as on the PS2 |
-| `fps` | `60` | `60`, `30` (as on the PS2) or `display` (60 for now); the game speed stays the same |
+| `fps` | `display` | `display` = refresh rate of the screen, or a number from `60` to `360`, or `30` (as on the PS2); the game speed stays the same |
 | `vsync` | `1` | `0` = do not wait for the screen |
 | `window_size` | `1600x900` | picture area of the window at start |
 | `fullscreen` | `0` | `1` = start in full screen |
@@ -123,11 +132,12 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 | `crouch_toggle` | `1` | `0` = hold to crouch |
 | `aim_move` | `1` | walk while aiming; `0` = the movement keys lean, as on the PS2 |
 | `grenade_quick` | `1` | one key takes, aims and throws a grenade; `0` = the key takes it, fire throws it |
-| `key_prompts` | `1` | texts name your keys; `0` = PS2 buttons |
+| `key_prompts` | `1` | texts and menus name your keys; `0` = PS2 buttons |
+| `pause_unfocused` | `1` | pause a level when you go to another window; `0` = it runs on |
 | `pad_triggers`, `pad_player` | `0`, `1` | see "Gamepads and two players" |
 | `bind_<action>` | see above | a key list such as `bind_melee = f, v, mouse4`, or `none` |
 
-If a level does not reach 60 fps, try `scale = 2` and `aa = 2` when the graphics card is the limit. When the processor is the limit, `fps = 30` gives an even frame rate.
+If a level does not reach 60 fps, try `scale = 2` and `aa = 2` when the graphics card is the limit. When the processor is the limit, `fps = 60` or `fps = 30` gives a more even frame rate than a number that is only reached at times.
 
 Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games elsewhere, `MOH_AUDIO_DEVICE=0` turns the sound off, `MOH_AUDIO_WAV=<file>` records it, `MOH_FMV=0` skips the movies.
 

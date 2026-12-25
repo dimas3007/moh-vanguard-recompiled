@@ -126,9 +126,10 @@ impl WindowInput {
             }
             WindowEvent::Focused(false) => {
                 // Key-up events go to the other window from now on.
-                self.focused = false;
                 self.alt = false;
-                unsafe { moh_host_release_all(); moh_host_focus_lost() }
+                unsafe { moh_host_release_all() }
+                if self.focused { unsafe { moh_host_focus_lost() } }
+                self.focused = false;
                 self.set_capture(win, false);
             }
             WindowEvent::MouseWheel { delta, .. } => {

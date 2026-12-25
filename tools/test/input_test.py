@@ -80,6 +80,8 @@ class Game:
     # script side
     def do(self, cmds, timeout=60):
         """Runs script commands and returns what they printed."""
+        # The checks count frames of 1/60 s. With fps = display they are shorter: wait for the time as well.
+        cmds = re.sub(r'\bframes (\d+)', lambda m: 'frames %s;wait %d' % (m[1], int(m[1]) * 17), cmds)
         self.n += 1
         key = '%08X' % (0x100000 + self.n * 4)
         with open(self.log, errors='ignore') as f:
@@ -285,7 +287,7 @@ def still(g):
             break
         print('    (player was shot, waiting for the restart)')
         g.ready()
-    g.check('nothing stuck: player stands still, no action given', dist(a, b) < 0.005 and a['yaw'] == b['yaw'] and b['given'] == [''], b['given'])
+    g.check('nothing stuck: player stands still, no action given', dist(a, b) < 0.005 and a['yaw'] == b['yaw'] and b['given'] == [''], (b['given'], a['pos'], b['pos'], a['yaw'], b['yaw']))
 
 
 def turn(g, cmds, counts):
