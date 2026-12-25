@@ -66,7 +66,7 @@ HLE_OVERRIDES = {
 # Host calls made on entry to a guest function, which then runs unchanged.
 ENTRY_HOOKS = {
     # Player movement through the world for one frame (hle/kernel.c).
-    0x001E7328: "hle_player_move",
+    0x001E7328: "hle_player_jump",
     # Frame limiter: the fps setting (hle/kernel.c).
     0x0012EC68: "hle_frame_limiter",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
@@ -77,6 +77,16 @@ ENTRY_HOOKS = {
     0x001DBEB0: "hle_look_pitch",
     # Menu input poll (front end, pause menu, dialogues).
     0x002AB4E8: "hle_menu_input_tick",
+    # Movie skip poll.
+    0x0027A358: "hle_movie_input_tick",
+    # End of the per-frame input update: keyboard actions go into the game's action table.
+    0x0020FB98: "hle_input_update",
+    # Parachute update: the mouse is added to its look input.
+    0x001E94B8: "hle_chute_update",
+    # Player movement from the left stick: walking while aiming.
+    0x001DB5F0: "hle_player_move",
+    # Text with button pictures: key names instead.
+    0x00293B70: "hle_prompt_text",
 }
 
 # Like ENTRY_HOOKS, but the hook returns an int: nonzero = return to the caller without running the

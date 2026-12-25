@@ -40,6 +40,8 @@ static BOOL CALLBACK load(PINIT_ONCE o, PVOID p, PVOID *c) {
         char *s = trim(line), *eq = strchr(s, '=');
         if (*s == '#' || *s == ';' || *s == '[' || !eq) continue;
         *eq = 0;
+        for (char *h = eq + 1; (h = strchr(h, '#')) != NULL; h++) /* a comment after the value */
+            if (isspace((unsigned char)h[-1]) || h == eq + 1) { *h = 0; break; }
         snprintf(g_cfg[g_cfg_n].key, sizeof(g_cfg[0].key), "%s", trim(s));
         snprintf(g_cfg[g_cfg_n].val, sizeof(g_cfg[0].val), "%s", trim(eq + 1));
         g_cfg_n++;

@@ -20,6 +20,7 @@ extern void moh_render_run_window(MohFbCallback fb_cb, MohFpsInput *input);
 #endif
 
 extern void moh_dump_threads(void);
+extern int moh_input_script(EEContext *ctx, const char *line); /* hle/input.c */
 
 static int g_test_yes = 0;
 static int g_test_campaign = 0;
@@ -456,6 +457,7 @@ static DWORD WINAPI script_driver(LPVOID param) {
             gs_set_raster(atoi(arg));
         } else if (strcmp(cmd, "prof") == 0) {
             prof_command(arg, line);
+        } else if (moh_input_script(ctx, line)) { /* key, wheel, motion, focuslost, player */
         } else if (strcmp(cmd, "exit") == 0) {
             break;
         }
@@ -636,6 +638,10 @@ int main(int argc, char **argv) {
         extern void audio_set_device_default(int on);
         audio_set_device_default(!headless); /* hle/audio.c: speakers on for the window build */
     }
+    if (!headless) {
+        extern void moh_write_default_ini(void);
+        moh_write_default_ini(); /* hle/first_run.c */
+    }
     if (iso_mount(iso_path) != 0 && !headless) {
         char msg[512];
         snprintf(msg, sizeof(msg), "Gagal membuka ISO:\n%s\n\nPastikan file 'Medal of Honor - Vanguard (USA).iso' tersedia.", iso_path);
@@ -676,6 +682,7 @@ int main(int argc, char **argv) {
         if (g_test_yes || g_test_campaign) {
             CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);
         }
+        if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
         HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
         if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);

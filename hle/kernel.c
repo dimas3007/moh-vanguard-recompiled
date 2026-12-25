@@ -641,7 +641,7 @@ int hle_voice_request(EEContext *ctx) {
  * at 60 fps it would rise 5 cm (6 %) higher than at 30. Take the difference off the height to go to
  * (0x1B8) once, when the player leaves the ground. The next velocity comes from the way covered, so
  * from there on both frame rates follow the same curve. */
-void hle_player_move(EEContext *ctx) {
+void hle_player_jump(EEContext *ctx) {
     static struct { uint32_t player, flags; } last[4];
     static unsigned next;
     uint32_t p = ctx->r[4].u32[0], flags = ee_rd32(ctx, p + 0x200u), u;

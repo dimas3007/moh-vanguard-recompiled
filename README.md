@@ -70,72 +70,69 @@ Sound plays on the default Windows output device. Saved games are plain files in
 finished first.
 
 First start: press a key at the title, choose **New Profile**, confirm the name with OK, answer
-the save question, then **Single Player**. The screen shows which PlayStation button does what;
-the table below gives the key for each button.
+the save question, then **Single Player**.
 
 ## Controls
 
-The keys depend on what the game is doing. In a level the mouse is captured; as soon as a menu
-or dialog opens, the menu keys apply and the pointer is free. The window title lists the
-important ones.
+Keys are bound to the actions of the game itself, not to pad buttons (`hle/input.c`), so reload and use, which share one button on the PS2, have a key each.
 
-### In a level
-
-| Action | Keyboard / mouse | PS2 button | XInput gamepad |
-|---|---|---|---|
-| Move | W A S D | left stick | left stick |
-| Look | mouse (arrow keys also work) | right stick | right stick |
-| Fire, throw the grenade in hand | left click | R1 | RB |
-| Aim (hold) | right click | L1 | LB |
-| Take a grenade (then fire to throw) | G or mouse Forward | R2 | RT |
-| Reload, use, answer an on-screen X prompt | R, E or F | Cross | A |
-| Jump, stand up | Space | Triangle | Y |
-| Crouch | C or left Ctrl | Square | X |
-| Change weapon | Q or mouse wheel | Circle | B |
-| Sprint (hold) | left Shift | L2 / L3 | LT / left stick click |
-| Melee | V or mouse Back | R3 | right stick click |
-| Select button | Tab | Select | Back |
-| D-pad up, right, down, left | 1, 2, 3, 4 | D-pad | D-pad |
-| Pause (objectives, options, restart, quit) | Esc, Enter or P | Start | Start |
-
-### In menus and dialogs
-
-| PS2 button | Keyboard / mouse | XInput gamepad |
+| Action | Key | Setting |
 |---|---|---|
-| Cross (usually confirm) | Enter, Space or left click | A |
-| Triangle (usually back) | Esc, Backspace or right click | Y |
-| Circle | C | B |
-| Square | R | X |
-| D-pad | arrow keys, W A S D, mouse wheel | D-pad |
-| Start | P | Start |
+| Move | W A S D | `bind_forward`, `bind_back`, `bind_left`, `bind_right` |
+| Look | Mouse (raw, no acceleration or smoothing), arrow keys | `sensitivity`, `aim_sensitivity`, `invert_y`, `bind_look_*` |
+| Fire | Left button | `bind_fire` |
+| Aim | Right button, hold | `bind_aim`, `aim_toggle` |
+| Sprint | Shift | `bind_sprint`, `sprint_toggle` |
+| Jump, stand up | Space | `bind_jump` |
+| Crouch | C or Ctrl, press to change | `bind_crouch`, `crouch_toggle` |
+| Prone | Z | `bind_prone` |
+| Reload / use | R / E | `bind_reload`, `bind_use` |
+| Melee | F, V, mouse 4 | `bind_melee` |
+| Grenade | G or mouse 5: hold to aim the throw, let go to throw | `bind_grenade`, `grenade_quick` |
+| Change weapon | Q, wheel, 1, 2 | `bind_weapon_next`, `bind_weapon_1`, `bind_weapon_2` |
+| Scope zoom | Wheel while looking through a scope | `bind_zoom_in`, `bind_zoom_out` |
+| Lean | X with W A S D while aiming | `bind_lean`, `aim_move` |
+| Objectives, pause | Tab, Escape | `bind_objectives`, `bind_pause` |
+| Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
+| Give the pointer back | F1 or middle button; click to return | `bind_free_mouse` |
 
-Some dialogs use Circle for "Yes" and Cross for "No": follow the symbols on the screen.
+Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. The pointer does not choose menu entries.
 
-### Window
+On-screen texts name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
 
-F11: full screen. F1 or middle click: free the mouse, or capture it again.
+### Settings: `moh.ini`
 
-These assignments belong to the game's default controller setup. If you change the button or
-stick layout in the game's options, the actions move with it.
+The window build writes `moh.ini` next to the exe on its first start, with every setting and its default as a comment. Take the `#` away to change one. A key list looks like `bind_melee = f, v, mouse4`. The environment variable `MOH_<NAME>` (for example `MOH_SENSITIVITY`) wins over the file.
 
-### Two players
+At `sensitivity = 1` one mouse count turns 0.0012 radian (0.069 degrees) in both directions, whatever the frame rate, times the look speed option of the game and, when aiming, times the zoom.
 
-Multiplayer is split screen and starts with two or more players. Two gamepads are controllers 1
-and 2, and keyboard and mouse always share controller 1. To play keyboard and mouse against one
-gamepad, set `MOH_PAD_PLAYER=2`. The multitap (players 3 and 4) is not emulated.
+Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games elsewhere, `MOH_AUDIO_DEVICE=0` turns the sound off, `MOH_FMV=0` skips the movies.
 
-### Settings (environment variables)
+### Gamepads and two players
 
-| Variable | Effect |
-|---|---|
-| `MOH_MOUSE_SENS=1.5` | mouse speed factor, on top of the X/Y sensitivity in the game's options |
-| `MOH_PAD_TRIGGERS=1` | fire and aim on RT and LT, grenade and sprint on RB and LB |
-| `MOH_PAD_PLAYER=2` | the first gamepad is player 2 |
-| `MOH_MEMCARD_DIR=<folder>` | another place for saved games |
-| `MOH_AUDIO_DEVICE=0` | no sound output |
-| `MOH_FMV=0` | skip the movies |
+| Action | XInput gamepad | PS2 button |
+|---|---|---|
+| Move / look | left / right stick | left / right stick |
+| Fire, throw the grenade in hand | RB | R1 |
+| Aim | LB | L1 |
+| Take a grenade | RT | R2 |
+| Sprint | LT or left stick click | L2 / L3 |
+| Reload, use, confirm | A | Cross |
+| Jump, stand up, back | Y | Triangle |
+| Crouch | X | Square |
+| Change weapon | B | Circle |
+| Melee | right stick click | R3 |
+| Pause | Start | Start |
 
-Example: `$env:MOH_MOUSE_SENS = "1.5"; .\build\moh_vanguard.exe`
+`pad_triggers = 1` puts fire and aim on RT and LT, grenade and sprint on RB and LB.
+
+Multiplayer is split screen and starts with two or more players. Two gamepads are controllers 1 and 2; keyboard and mouse always belong to player 1. To play keyboard and mouse against one gamepad, set `pad_player = 2`. The multitap (players 3 and 4) is not emulated.
+
+### Input tests
+
+`--script <file>` accepts `key <name> down|up|<ms>`, `wheel <n>`, `motion <dx> <dy>`, `focuslost` and `player` (prints position, view angles, stance, weapon). They use the entry points the window uses. Add `--window` to keep the window; `MOH_WINDOW_BACKGROUND=1` opens it without taking the focus or the pointer.
+
+`python tools/test/input_test.py <iso>` runs the game in such a background window, posts key, button and wheel messages to it and checks the player state for every action. Name parts to run only those: `look actions focus pause window`, and `toggles rebind gamepad`, which start the game again with other settings.
 
 Test aids (start level, scripts, logs) are described in `docs/STATUS.md`.
 ### Graphics settings
@@ -164,3 +161,4 @@ Put `name = value` lines in `moh.ini` next to the exe, or set `MOH_<NAME>` in th
 
 - `fps`: `60` (default), `30` (the original frame rate) or `display` (60 for now). The game runs at the same
   speed at each value, also when the PC cannot hold it.
+Other test aids (start level, logs) are described in `docs/STATUS.md`.
