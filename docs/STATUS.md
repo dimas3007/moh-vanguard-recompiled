@@ -160,11 +160,13 @@ registers there unchanged; when they did not, the EA logo movie hung.
 
 ### Frame rate setting
 
-`fps = 30 | 60 | display` in `moh.ini`, or `MOH_FPS`. Default 60. The engine counts whole VBLANKs of
-59.94 Hz, so `display` means 60 for now. The limiter (`0x0012EC68`) waits `[0x4EDB34]` VBLANKs and
-returns how many passed; that is the time step (`0x4F0458`, 1/60 s) of the whole simulation. A host
-that misses 60 gets longer steps, not slow motion: in 1_1 at 41.9 fps, 2629 of 2629 VBLANKs of game
-time went by.
+`fps = display | 30 | 60 .. 360` in `moh.ini`, or `MOH_FPS`. Default `display`, the refresh rate of the screen. The
+limiter (`0x0012EC68`) waits `[0x4EDB34]` VBLANKs of 59.94 Hz and returns how many passed; times
+`[0x4EDB14]` that is the time step (`0x4F0458`, in 1/60 s) of the whole simulation. Above 60 the main loop's
+limiter counts shorter ticks (`fine_limiter`) and `[0x4EDB14]` is their length, so the game itself runs
+more, shorter steps: view, movement, animation and physics are computed for every frame, nothing is
+interpolated. Interrupts, sound and movies stay on the VBLANK. The buffer swap (`0x003250D0`) waited for a
+VBLANK of its own; above 60 it swaps at once. A host that misses the rate gets longer steps, not slow motion.
 
 Parts that counted frames, corrected in `hle/kernel.c`:
 
@@ -172,13 +174,24 @@ Parts that counted frames, corrected in `hle/kernel.c`:
 - Voice requests repeated on every frame (`0x00231770`): one per 1/30 s; a request held back counts as
   busy, so that its caller asks again.
 - Jump height (`0x001E7328`): gravity is added in whole steps, so a jump rose 5 cm (6 %) higher at 60.
+- Automatic fire (`0x002EA298`, `0x002E8C98`, `0x002E8D78`): the pause between shots was rounded up to whole
+  frames, which gave 10, 12 and 14 rounds a second at 30, 60 and 180. It keeps the 1/30 s of the PS2.
+- Menu clock (`0x002AC870`): whole VBLANKs of the step times 16 ms, so no time passed at an even rate above
+  60 and the menus stood still. The fraction is carried on.
 
 Compared at 30 and 60 fps in virtual time: walking positions (equal), rounds left after each shot
 (equal), jump curve (peak 18.7189 and 18.7194), grenade flight (within 2 cm), the 1_1 intro at the
 same VBLANKs (same shots), 1_1 sound envelope (correlation 0.96). The title movie and its
 texts match VBLANK for VBLANK. Menus wait for a few frames before they change the screen, so at 60 they
-react about 0.2 s sooner, and the memory card message at boot stays 0.9 s instead of 1.6 s. AI choices,
-and what follows from them, differ between the two rates. Levels other than 1_1, 1_2, 1_4 and 2_1 were not compared.
+react about 0.2 s sooner, and the memory card message at boot stays 0.9 s instead of 1.6 s. AI choices, and
+what follows from them, differ between the two rates. Levels other than 1_1, 1_2, 1_4 and 2_1 were not compared.
+
+Compared at 30, 60, 120 and 180 in virtual time (1_2): jump height above the ground (0.91, 0.92, 0.92 and
+0.90 m), 1.5 s of walking (4.44, 4.37, 4.55 and 4.50 m), turn for 500 mouse counts (equal at 60 and 180),
+rifle and submachine gun rounds (equal). At 60 and 180 the texts and scenes of the 1_1 opening come at the
+same VBLANKs; from 120 up the logo at boot is about half a second shorter. The motion blur of the jump mixes
+each frame with the one before, so its trail should be shorter at a higher rate (not measured). Not checked
+above 60: the rate of fire of soldiers, vehicles, and levels other than 1_1 and 1_2.
 
 ### Frame pacing
 
@@ -206,7 +219,7 @@ input to finished frame and VBLANK rate since the last `perf`.
 - `tools/gsreplay.py [--hw]` replays a recording (`gsrecord <file> <flips>`) on either renderer. At 1x the last
   frame of 14 recordings differs from the software picture by a mean of 0.00 to 1.43 of 255, and 2.84 in 1_12
   (grass and leaves).
-- Full-screen covers must reach every edge above 1x: `hw_sprite_edge` in `gs/gs_hw_front.h` and
+- Full-screen covers must reach every edge above 1x: `hw_sprite_snap` in `gs/gs_hw_front.h` and
   `hle_ws_hud_layout` in `hle/widescreen.c`.
 
 ## VU1 recompiler

@@ -170,14 +170,16 @@ impl WindowInput {
     }
 }
 
-/// Tests: show the window below the others, with the style that Windows never activates by itself, for
-/// example when the program in front closes.
+/// Tests: show the window below the others and disabled. Windows looks for another window to activate when
+/// the one in front closes or is minimized, and took this one in spite of WS_EX_NOACTIVATE. It never takes
+/// a disabled window, which still receives the posted messages of the tests.
 fn show_inactive(win: &Window) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowLongPtrW(h: isize, i: i32) -> isize;
         fn SetWindowLongPtrW(h: isize, i: i32, v: isize) -> isize;
+        fn EnableWindow(h: isize, on: i32) -> i32;
         fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32;
     }
     let Ok(RawWindowHandle::Win32(h)) = win.window_handle().map(|h| h.as_raw()) else { return win.set_visible(true) };
@@ -187,6 +189,7 @@ fn show_inactive(win: &Window) {
     const BOTTOM: isize = 1;
     const NOSIZE_NOMOVE_NOACTIVATE_SHOW: u32 = 0x1 | 0x2 | 0x10 | 0x40;
     unsafe {
+        EnableWindow(h, 0);
         SetWindowLongPtrW(h, EXSTYLE, GetWindowLongPtrW(h, EXSTYLE) | NOACTIVATE);
         SetWindowPos(h, BOTTOM, 0, 0, 0, 0, NOSIZE_NOMOVE_NOACTIVATE_SHOW);
     }
@@ -195,4 +198,5 @@ fn show_inactive(win: &Window) {
 fn toggle_fullscreen(win: &Window) {
     let full = win.fullscreen().is_some();
     win.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+    if background_test() { show_inactive(win); } // winit has set the styles again
 }

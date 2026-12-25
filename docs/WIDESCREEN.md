@@ -4,7 +4,7 @@ Settings (environment `MOH_<NAME>` or `moh.ini`, see `runtime/moh_config.h`):
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `aspect` | `16:9` | shape of the picture, `W:H` or a number, 4:3 to 2.4. `4:3` leaves the game as on the PS2 |
+| `aspect` | `16:9` | shape of the picture, `W:H` or a number, 4:3 to 2.4, read in one place (`moh_aspect()`, also used by the presenter); `16/9` works too. `4:3` leaves the game as on the PS2 |
 | `fov` | `1.0` | scale of the field of view (tangent), 0.6 to 1.6 |
 
 The game keeps drawing a 640x448 frame. The window shows every frame (3D, menus, movies, loading)
@@ -28,7 +28,7 @@ horizontal tangent is `1/S` times as large.
 | `0x12E618` | display size: 2D X scale = `S` |
 | `0x291FD8` | HUD layout: elements keep their side anchor; rows wider than 480 units are centred as a whole (pause menu) |
 | `0x2B2F68` | Flash view: 854-unit stage centred |
-| `0x2B1870`, `0x2B0F28`, `0x2B4600` | Flash shapes and text: 4:3 backdrops are enlarged evenly to cover the screen, full-stage covers are widened, things parked beside the stage stay hidden on screens wider than 16:9 |
+| `0x2B1870`, `0x2B0F28`, `0x2B4600` | Flash shapes and text: 4:3 backdrops are enlarged evenly to cover the screen, covers of the whole stage (from 630 units wide, the Credits one has 794) are widened, things parked beside the stage stay hidden on screens wider than 16:9 |
 | `0x2C054C`, `0x317780` | movies: full screen ones keep 4:3 with black sides, the title movie covers the screen; movie subtitles |
 | `0x2A5DC8` | cinematic bars: no negative height |
 | `0x2505D8`, `0x2506BC` | scripted text without a side anchor: centred 4:3 area |

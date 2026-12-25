@@ -53,6 +53,17 @@ of the first row stays open. Movies and pictures that the game copies 1:1 with n
 filtered linearly at higher resolutions. With MSAA, alpha tests of the kind A >= ref on scene textures
 become sample coverage (smooth foliage and wire).
 
+Above 1x a sprite covers the output pixels of exactly those GS pixels that it covers on the PS2: its edges are
+moved to the GS pixel grid (up, both edges) and its texture coordinates move along with them
+(`hw_sprite_snap` in `gs/gs_hw_front.h`). The game copies the whole picture in strips 32 pixels wide that
+overlap by half a pixel, for motion blur among others. Without the snapping the overlap was blended twice and
+showed as a line every 32 pixels. `tools/test/seams.py <replay exe> <recording>` checks for such lines.
+
+## Textures
+Textures are told apart by the hashes of the 256-byte GS memory blocks they lie in. A block is hashed once
+after it was written, not once per draw; a palette that was loaded before is found again by its hash. Textures that were not used for 600
+frames are dropped while more than 64 MB are held.
+
 ## Presenter
 The finished frame, whatever it shows, is stretched to the setting `aspect` and centred; bars fill the
 rest. Correcting menus, movies and field of view is up to the guest side. Without a usable GPU API
