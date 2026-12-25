@@ -67,10 +67,15 @@ MID_HOOKS = {
     # Scripted on-screen text: absolute X just multiplied by the 2D scale.
     0x002505D8: "hle_ws_script_text",
     0x002506BC: "hle_ws_script_text",
+    # Flash text: baseline offset, measured width.
+    0x002B4494: "hle_ws_menu_text_base",
+    0x002B454C: "hle_ws_menu_text_width",
     # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop.
     0x002C054C: "hle_ws_movie_place",
     # Cinematic bars: height in $s0.
     0x002A5DC8: "hle_ws_letterbox",
+    # Sniper scope: texture coordinates of the scope picture.
+    0x0015B0DC: "hle_ws_scope",
     # Loading screen: before the emblem and the progress bar are drawn.
     0x002BF6D4: "hle_ws_load_emblem",
     0x002BF87C: "hle_ws_load_bar",

@@ -156,6 +156,16 @@ void hle_ws_letterbox(EEContext *ctx) {
     if (ctx->r[16].s32[0] < 0) ctx->r[16].u64[0] = 0;
 }
 
+/* Sniper scope (SniperScopeFilter, 0x0015AEC0): $f16/$f18 = left/right texture coordinate of the scope
+ * picture, 0..1 over the whole screen. The circle stays round in the middle and the clamped black edge
+ * of the picture covers the sides. */
+void hle_ws_scope(EEContext *ctx) {
+    if (!ws_on()) return;
+    float half = 0.5f / ws_scale();
+    ctx->f[16].f = 0.5f - half;
+    ctx->f[18].f = 0.5f + half;
+}
+
 /* Loading screen (0x002BF3E0): four vertices of 0x18 bytes at $a1, X at +8. The empty bar is painted
  * in the full-width background picture, so the red bar on top keeps the picture's scale; the emblem
  * keeps its shape around the same point of the picture. */
@@ -207,6 +217,16 @@ static void menu_matrix_restore(EEContext *ctx) {
     if (s_matrix_changed)
         for (uint32_t i = 0; i < 16u; i++) wr32(ctx, MENU_MATRIX + 4u * i, s_matrix[i]);
     s_matrix_changed = 0;
+}
+
+/* Flash text setup (0x002B4238), scales already multiplied by the 2D scale. $f2/$f3 = X/Y scale: the
+ * retail code moves the baseline by the X scale, which is only right while both are equal. */
+void hle_ws_menu_text_base(EEContext *ctx) { ctx->f[2].f = ctx->f[3].f; }
+
+/* $f0 = measured width in screen units; the menus place things beside the text with it, in stage units. */
+void hle_ws_menu_text_width(EEContext *ctx) {
+    float sx = rdf(ctx, SCALE_X);
+    if (ws_on() && sx > 0.0f) ctx->f[0].f /= sx;
 }
 
 /* Entry hook of 0x002B4600(text): +8/+0x10 left/right of its box. Screens wider than 16:9 would
