@@ -91,7 +91,7 @@ impl WindowInput {
         self.pointer = pointer;
         if background_test() {
             let mode = match pointer { POINTER_FREE => "pointer free", POINTER_PLAY => "gameplay", _ => "menu" };
-            win.set_title(&format!("{TITLE} | {mode}"));
+            win.set_title(&format!("{TITLE} | AUTOMATED TEST, no sound, do not play here | {mode}"));
             return;
         }
         let on = pointer != POINTER_FREE;

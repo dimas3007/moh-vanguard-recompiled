@@ -308,6 +308,7 @@ def look(g):
         g.state('motion 0 -100;frames 3')
         per.append(abs(a['pitch'] - b['pitch']) / 100)
         print('    pitch: %.6f rad/count (100 down: %+.4f)' % (per[-1], b['pitch'] - a['pitch']), flush=True)
+    g.check('mouse back looks down, forward looks up', b['pitch'] < a['pitch'])
     g.do('poke 4EDB34 2')
     g.check('one count turns the same angle: any speed, both axes, both frame rates', min(per) > 0.98 * max(per), '%.6f .. %.6f' % (min(per), max(per)))
     a = g.state('frames 3')
