@@ -618,7 +618,7 @@ int hle_voice_request(EEContext *ctx) {
     int repeat = seen[h].type == type && seen[h].who == who && frame - seen[h].frame == 1u;
     seen[h].type = type; seen[h].who = who; seen[h].frame = frame;
     if (!repeat || g_new_step30) return 0;
-    ctx->r[2].u64[0] = 1; /* what the function returns when it lets a request drop */
+    ctx->r[2].u64[0] = 0; /* 0 and -1 mean busy: the callers that look at it keep the line and ask again */
     return 1;
 }
 
