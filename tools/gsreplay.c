@@ -61,6 +61,8 @@ int moh_host_key(int key, int down) { (void)key; (void)down; return 0; }
 void moh_host_wheel(float n) { (void)n; }
 void moh_host_motion(float dx, float dy) { (void)dx; (void)dy; }
 void moh_host_release_all(void) {}
+void moh_host_focus_lost(void) {}
+float moh_aspect(void) { return 16.0f / 9.0f; }
 int moh_host_capture(void) { return 0; }
 
 static uint64_t hash64(const void *p, size_t n) {

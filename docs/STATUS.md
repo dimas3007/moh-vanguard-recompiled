@@ -1,4 +1,4 @@
-# Status (2026-12-25: single-player levels play in a 1080p 16:9 window at up to 60 fps)
+# Status (2026-12-25: single-player levels play in a 1080p 16:9 window at 60 to 180 fps)
 
 ## What runs
 
@@ -11,39 +11,41 @@ No level has been played to its end, so the change from one level to the next is
 
 ## Speed
 
-Window mode, hardware renderer (Vulkan, GTX 1650), 1920x1080, 16:9, 4x MSAA, 8x anisotropy, `fps = 60`. CPU ms
-per frame and thread, from the script command `perf`; encoder and GPU ms from `hwstats`. All runs were at
-idle priority while the PC was in use; "host" is the CPU load of the whole machine, the game included.
+Window mode, hardware renderer (Vulkan, GTX 1650), 1920x1080, 4x MSAA, 8x anisotropy, `fps = display` on a
+180 Hz screen. CPU ms per frame and thread, from the script command `perf`; encoder and GPU ms from
+`hwstats`. All runs were at idle priority while the PC was in use; "host" is the CPU load of the whole
+machine, the game included. An idle PC was not measured.
 
-| Scene | fps | Game | VU1 | GS | Encoder | GPU | Host |
-|---|---|---|---|---|---|---|---|
-| Main menu | 59.1 | | 0.6 | 2.1 | | | |
-| 1_1 plane | 59.4 - 59.8 | 3.7 - 4.0 | 4.2 - 5.8 | 4.2 - 5.5 | | | 26 - 44 % |
-| 1_1 beach | 55.8 - 58.9 | 6.7 - 7.3 | 8.6 - 10.2 | 13.7 - 15.3 | | | 45 - 68 % |
-| 1_1 beach, busier host | 44.3 - 47.7 | | 9.8 - 11.1 | 16.0 - 18.4 | 9.7 | 5.6 | 62 - 73 % |
-| 1_2, standing at the start | 45.2 | 10.9 | 11.9 | 20.6 | 10.7 | 5.9 | 52 - 66 % |
-| 1_2, moving and firing | 54.8 | 7.2 | 7.4 | 12.9 | | | 52 - 66 % |
-| 1_2, busier host | 20.8 - 40.1 | 9.2 - 14.7 | 9.7 - 14.1 | 15.8 - 26.9 | 13.9 | 6.5 | 83 - 97 % |
-| 1_5 | 56.1 - 58.3 | 4.4 - 5.0 | 6.2 - 6.3 | 8.8 - 9.5 | 5.6 | 5.1 | 73 - 83 % |
-| 1_11 | 58.0 - 58.4 | 5.6 | 8.1 - 8.7 | 13.8 - 13.9 | 6.2 | 5.2 | 45 - 55 % |
+| Scene | fps | Median frame | Game | VU1 | GS | Encoder | GPU | Host |
+|---|---|---|---|---|---|---|---|---|
+| Menus (21:9) | 178 | 5.6 | 1.5 | 0.0 | 0.5 | | | 19 - 30 % |
+| 1_1 plane (21:9) | 119 - 142 | 5.6 - 6.2 | 2.9 - 3.6 | 4.8 - 6.1 | 3.7 - 4.7 | 3.5 | 3.8 | about 30 % |
+| 1_1 plane, busier host | 118 - 145 | 5.6 | 3.2 | 4.4 | 4.0 | | 5.5 | 76 - 93 % |
+| 1_1 beach, standing (21:9) | 60 | 12.7 | 8.4 | 10.1 | 11.7 | 5.3 | 4.1 | 53 - 59 % |
+| 1_2, standing at the start | 63 | 12.8 | 9.2 | 11.2 | 13.8 | 7.6 | 5.9 | 57 - 62 % |
+| 1_2, moving and firing | 99 | 9.6 | 7.0 | 6.7 | 8.5 | | | 57 - 62 % |
 
-The GS thread (parsing, batching, texture hashing) is the slowest stage: in the heaviest scenes it comes
-close to the 16.7 ms of a 60 fps frame, so a busy host drops frames there. The GPU has room. Input to
-finished frame is about 15 ms (median) at 60 fps and 32 to 39 ms when frames are missed.
+The average at the beach is lower than its median says because of single long frames (p99 77 ms, longest 0.9 s,
+right after a screenshot of the test; their cause was not examined). The GS thread was the reason that 1_2
+stood at 30 to 45 fps before: 20 to 26 ms per frame, now 14. It parses whole geometry tags in one loop, hashes
+each written block once and finds palettes by reference. On recordings, the CPU time of that thread went from
+24.0 to 16.2 ms (1_2) and from 20.8 to 13.5 ms (1_12). It is still the slowest stage; the GPU has room.
+Input to finished frame, median: 5 to 10 ms in the plane, 16 ms moving in 1_2, 21 to 23 ms standing in the
+heavy scenes. The other levels were measured only before this work, at `fps = 60`: 1_5 57 and 1_11 58 fps.
 With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 
 ## Open points
 
-- 60 fps is not held in the heaviest scenes when the PC is busy (table above). On an idle PC it was not measured.
-- `fps = display` means 60: the engine steps in whole VBLANKs of 59.94 Hz. Higher rates need frames in
-  between those steps.
+- The heaviest scenes stay near 60 fps on a busy PC, far from 180 (table above).
+- Above 60 fps: the rate of fire of soldiers and vehicles were not compared with 60.
 - Not tested: the pointer grab and full screen in a window that really has the focus, and a real XInput pad.
-- The button pictures at the bottom of full-screen menus (Select, Back) are images and stay PS2 buttons. The
-  pointer does not choose menu entries.
+- The pointer does not choose menu entries, and the profile name cannot be typed.
+- Multiplayer player setup: pictures above their text (Play, Back) stay PS2 buttons, and the free places name
+  the keyboard's key although the keyboard is player 1.
 - Split screen was not looked at with widescreen or the new input. 2_3 crashed in an earlier build with a
   null virtual call at `0x0040D23C` (in `fn_0040D1C8`) when the player walks after a direct start.
-- One window test before the merge (branch r4/wide) held the foreground for 25 s in spite of
-  `MOH_WINDOW_BACKGROUND=1`, cause unknown. It did not happen in any run after the merge.
+- Texture memory: a second program that fills the video memory of a 4 GB card makes the game drop to a few fps;
+  there is no fallback.
 - Once, after New Profile and OK, the memory card save job did not start and the keyboard screen stayed. It
   did not come back.
 - In an idle level run (before the merge) the music stopped after about 335 s of audio time; not explained.
@@ -87,8 +89,9 @@ straps in daylight).
 |---|---|---|
 | `tools/test/ee_difftest.py`, `mmi_difftest.py`, `vu0_difftest.py` | recompiled instructions against exact models | 139,893, 1,687 encodings and 57,799 checks, no failure |
 | `tools/test/vujit_random.c` | VU1 recompiler against the interpreter | 3,000 programs, no mismatch |
-| `tools/test/gsfuzz.py <old gs.c>` | software rasterizer against an older one | 5,040 frames identical to main |
-| `tools/test/input_test.py <iso> [part ...]` | keys, mouse, focus, pause, window, toggles, rebinding, gamepad in a background window | 96 checks, all pass |
+| `tools/test/gsfuzz.py <old gs.c>` | software rasterizer against an older one | 10,080 frames identical to r5/merge |
+| `tools/test/seams.py <replay exe> <recording>` | lines between the strips of full-screen passes at 3x | none (1_1 jump) |
+| `tools/test/input_test.py <iso> [part ...]` | keys, mouse, focus, pause, window, toggles, rebinding, gamepad in a background window | 98 checks, all pass |
 
 Script commands (`--script <file>`, see `src/main.c`; `--window` keeps the window): `wait`, `frames`, `press`, `hold`,
 `release`, `stick`, `pad`, `key`, `wheel`, `motion`, `player`, `peek`, `poke`, `dump`, `shot`, `state`, `perf`, `prof`,
@@ -221,6 +224,12 @@ input to finished frame and VBLANK rate since the last `perf`.
   (grass and leaves).
 - Full-screen covers must reach every edge above 1x: `hw_sprite_snap` in `gs/gs_hw_front.h` and
   `hle_ws_hud_layout` in `hle/widescreen.c`.
+
+- Test windows (`MOH_WINDOW_BACKGROUND=1`) are disabled windows, so that Windows does not activate them when
+  another program closes; before that they held the foreground for 2 to 25 s in some runs. `[WINDOW] the
+  background window was activated` in the log reports it.
+- Menu pictures of PS2 buttons are replaced by key names in `hle/menu_keys.c`: the pictures are recognized by a
+  checksum, and the name goes into the text beside them.
 
 ## VU1 recompiler
 
