@@ -511,7 +511,7 @@ def rebind(g):
 
 
 def gamepad(g):
-    """Needs build/fake_xinput.dll, see tools/test/fake_xinput.c."""
+    """Uses build/fake_xinput.dll (tools/test/fake_xinput.c), built on the first run."""
     def pad(buttons=0, lt=0, rt=0, lx=0, ly=0, rx=0, ry=0):
         with open(FAKE_PAD, 'w') as f:
             f.write('%x %d %d %d %d %d %d' % (buttons, lt, rt, lx, ly, rx, ry))
@@ -563,9 +563,19 @@ def gamepad(g):
     still(g)
 
 
+FAKE_DLL = os.path.join(ROOT, 'build', 'fake_xinput.dll')
+
+
+def build_fake_pad():
+    if not os.path.exists(FAKE_DLL):
+        sys.path.insert(0, os.path.join(ROOT, 'tools'))
+        import build
+        subprocess.check_call([build.find_clang(), '-shared', '-O2', '-o', FAKE_DLL, os.path.join(ROOT, 'tools', 'test', 'fake_xinput.c')])
+
+
 FAKE_PAD = os.path.join(ROOT, 'build', 'run', 'fake_pad.txt')
 SETTINGS = {
-    'gamepad': dict(MOH_XINPUT_DLL=os.path.join(ROOT, 'build', 'fake_xinput.dll'), MOH_FAKE_PAD=FAKE_PAD),
+    'gamepad': dict(MOH_XINPUT_DLL=FAKE_DLL, MOH_FAKE_PAD=FAKE_PAD),
     'toggles': dict(MOH_AIM_TOGGLE='1', MOH_CROUCH_TOGGLE='0', MOH_SPRINT_TOGGLE='1', MOH_INVERT_Y='1', MOH_SENSITIVITY='2', MOH_AIM_SENSITIVITY='0.5'),
 }
 SEPARATE = ('toggles', 'rebind', 'gamepad')
@@ -599,6 +609,7 @@ def main():
         if group == ['gamepad']:
             os.makedirs(os.path.dirname(FAKE_PAD), exist_ok=True)
             open(FAKE_PAD, 'w').write('0 0 0 0 0 0 0')
+            build_fake_pad()
         try:
             g = Game(iso, level, log, dict(env, **SETTINGS.get(group[0], {})))
             g.wait_play()

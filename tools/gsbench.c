@@ -12,6 +12,14 @@
 #include <windows.h>
 #include "gs.h"
 
+/* gs.c alone, without the queue to the GS thread (gs/gs_async.c) */
+void gs_gif_feed_sync(const uint8_t *data, uint32_t qwc);
+uint32_t gs_gif_feed_packet_sync(const uint8_t *data, uint32_t max_qwc);
+void gs_priv_wr64_sync(uint32_t phys, uint64_t val);
+void gs_gif_feed(const uint8_t *data, uint32_t qwc) { gs_gif_feed_sync(data, qwc); }
+uint32_t gs_gif_feed_packet(const uint8_t *data, uint32_t max_qwc) { return gs_gif_feed_packet_sync(data, max_qwc); }
+void gs_priv_wr64(uint32_t phys, uint64_t val) { gs_priv_wr64_sync(phys, val); }
+
 /* ---- stubs for the few runtime symbols gs.c references ---- */
 static uint8_t s_ram[32u * 1024u * 1024u], s_spr[16u * 1024u];
 uint8_t *g_ee_ram = s_ram, *g_ee_spr = s_spr;
