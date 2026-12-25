@@ -2,6 +2,7 @@
 //! hle/input.c (which owns the bindings) and follows its answers: capture the pointer, go fullscreen.
 use std::time::{Duration, Instant};
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::PhysicalPosition;
 use winit::event_loop::{DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window};
@@ -59,8 +60,12 @@ pub fn listen(event_loop: &EventLoop<()>) {
     }
 }
 
+/// Answers of moh_host_capture.
+const POINTER_FREE: i32 = 0;
+const POINTER_PLAY: i32 = 2;
+
 pub struct WindowInput {
-    captured: bool,
+    pointer: i32,
     focused: bool,
     focus_time: Instant,
     alt: bool,
@@ -68,38 +73,45 @@ pub struct WindowInput {
 
 impl WindowInput {
     pub fn new() -> Self {
-        Self { captured: false, focused: !background_test(), focus_time: Instant::now(), alt: false }
+        Self { pointer: POINTER_FREE, focused: false, focus_time: Instant::now(), alt: false }
     }
 
     /// Once, after the window was made.
     pub fn attach(&mut self, win: &Window) {
         win.set_title(TITLE);
+        self.focused = !background_test() && win.has_focus();
         if unsafe { moh_cfg_int(c"fullscreen".as_ptr(), 0) } != 0 && !background_test() {
             win.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
     }
 
-    fn set_capture(&mut self, win: &Window, on: bool) {
-        if on == self.captured { return; }
-        self.captured = on;
+    fn set_pointer(&mut self, win: &Window, pointer: i32) {
+        if pointer == self.pointer { return; }
+        let was_held = self.pointer != POINTER_FREE;
+        self.pointer = pointer;
         if background_test() {
-            win.set_title(&format!("{TITLE} | {}", if on { "gameplay" } else { "menu" }));
+            let mode = match pointer { POINTER_FREE => "pointer free", POINTER_PLAY => "gameplay", _ => "menu" };
+            win.set_title(&format!("{TITLE} | {mode}"));
             return;
         }
+        let on = pointer != POINTER_FREE;
+        if on == was_held { return; }
         if on {
-            if win.set_cursor_grab(CursorGrabMode::Locked).is_err() {
-                let _ = win.set_cursor_grab(CursorGrabMode::Confined);
-            }
+            // Confined, not Locked: Windows updates the visibility only when the pointer can move.
+            let _ = win.set_cursor_grab(CursorGrabMode::Confined);
+            let size = win.inner_size();
+            let _ = win.set_cursor_position(PhysicalPosition::new(size.width / 2, size.height / 2));
         } else {
             let _ = win.set_cursor_grab(CursorGrabMode::None);
         }
-        win.set_cursor_visible(!on);
+        show_pointer(!on);
     }
 
-    /// Follow the game: hold the pointer while playing, give it back in menus and pause.
+    /// The pointer is hidden and held as long as the window has the focus, in menus too; another
+    /// program (Alt+Tab) or bind_free_mouse gives it back.
     pub fn update_capture(&mut self, win: &Window) {
-        let want = (self.focused || background_test()) && unsafe { moh_host_capture() } != 0;
-        self.set_capture(win, want);
+        let want = if self.focused || background_test() { unsafe { moh_host_capture() } } else { POINTER_FREE };
+        self.set_pointer(win, want);
     }
 
     fn key(&mut self, win: &Window, key: i32, down: bool) {
@@ -111,7 +123,7 @@ impl WindowInput {
     /// Raw motion: mouse counts without the pointer speed and acceleration of Windows.
     pub fn device_event(&mut self, event: &DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.captured { unsafe { moh_host_motion(*dx as f32, *dy as f32) } }
+            if self.pointer == POINTER_PLAY { unsafe { moh_host_motion(*dx as f32, *dy as f32) } }
         }
     }
 
@@ -126,7 +138,7 @@ impl WindowInput {
                 self.focused = false;
                 self.alt = false;
                 unsafe { moh_host_release_all() }
-                self.set_capture(win, false);
+                self.set_pointer(win, POINTER_FREE);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let notches = match delta {
@@ -163,6 +175,18 @@ impl WindowInput {
             }
             _ => {}
         }
+    }
+}
+
+/// Show or hide the pointer over the window. Not winit's set_cursor_visible: it applies only
+/// after a mouse move inside the window, so the pointer was still there after Alt+Tab.
+fn show_pointer(show: bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowCursor(show: i32) -> i32;
+    }
+    unsafe {
+        if show { while ShowCursor(1) < 0 {} } else { while ShowCursor(0) >= 0 {} }
     }
 }
 

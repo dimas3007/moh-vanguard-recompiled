@@ -495,7 +495,7 @@ def window(g):
     g.check('F11: full screen, Alt+Enter: back', a != b and a == c, (a, b, c))
     g.tap('f1')
     time.sleep(2)
-    g.check('F1: pointer given back', g.mode() == 'menu')
+    g.check('F1: pointer given back', g.mode() == 'pointer free')
     g.state()
     g.button('l', 1)
     g.button('l', 0)
