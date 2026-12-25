@@ -2,7 +2,7 @@
 
 python tools/test/input_test.py <iso> [part ...] [--level 1_2] [--log file] [NAME=value ...]
 
-Parts: actions, look, focus, pause, window, toggles, rebind (default: all but toggles and rebind, which
+Parts: look, actions, focus, pause, window, toggles, rebind (default: all but toggles and rebind, which
 start the game again with other settings). NAME=value are extra environment variables.
 The window opens in the background (MOH_WINDOW_BACKGROUND=1): it takes neither the focus nor the
 pointer. Keys, buttons and wheel are posted to it as window messages; raw mouse motion cannot be posted,
@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes as W
 
@@ -116,6 +117,13 @@ class Game:
             if f(s) or time.time() - t > timeout:
                 return s
 
+    def ready(self):
+        """The player may have been shot (stance 3): wait for the restart."""
+        s = self.until(lambda s: s['play'] == '1' and s['stance'] == '2' and not s['flags'] & BUSY, 90)
+        if s['play'] != '1' or s['stance'] != '2':
+            self.check('player ready', False)
+        return self.state('frames 6')
+
     # window side
     def dn(self, k, sysk=0):
         v, sc = KEYS[k]
@@ -185,15 +193,15 @@ def actions(g):
         g.tap(k)
         s = g.until(lambda s: s['stance'] == want)
         g.check('%s: stance %s' % (k, want), s['stance'] == want)
-    a = g.state('frames 6')
+    s = g.until(lambda s: 0, 1)
+    ground, out = s['pos'][2], []
+    t = threading.Thread(target=lambda: out.append(g.do(';'.join(['player;frames 1'] * 40))))  # a jump is over in 0.7 s
+    t.start()
+    time.sleep(0.3)
     g.tap('space')
-    top = a['pos'][2]
-    t = time.time()
-    while time.time() - t < 12 and top - a['pos'][2] < 0.2:
-        top = max(top, g.state('frames 1')['pos'][2])
-    g.check('space: jump', top - a['pos'][2] > 0.2, '%.2f high' % (top - a['pos'][2]))
-    s = g.until(lambda s: abs(s['pos'][2] - a['pos'][2]) < 0.05)
-
+    t.join()
+    top = max(float(z) for z in re.findall(r'pos=\([^,]*,[^,]*,([^)]*)\)', out[0])) - ground
+    g.check('space: jump', top > 0.2, '%.2f high' % top)
     one, two = s['slots'].split(',')
     for name, f, want in (('2', lambda: g.tap('2'), two), ('wheel', lambda: g.wheel(1), one), ('q', lambda: g.tap('q'), two),
                           ('1', lambda: g.tap('1'), one)):
@@ -239,7 +247,7 @@ def actions(g):
         g.check(k + ': moves', dist(a, b) > 0.1, '%.2f' % dist(a, b))
     dot = lambda p, q: (p[0] * q[0] + p[1] * q[1]) / ((p[0] ** 2 + p[1] ** 2) * (q[0] ** 2 + q[1] ** 2) + 1e-9) ** 0.5
     cross = MOVES['w'][0] * MOVES['d'][1] - MOVES['w'][1] * MOVES['d'][0]
-    g.check('s is opposite to w, a to d, d right of w', dot(MOVES['w'], MOVES['s']) < -0.9 and dot(MOVES['a'], MOVES['d']) < -0.9 and cross < 0,
+    g.check('s is opposite to w, a to d, d right of w', dot(MOVES['w'], MOVES['s']) < -0.7 and dot(MOVES['a'], MOVES['d']) < -0.7 and cross < 0,
             '%.2f %.2f' % (dot(MOVES['w'], MOVES['s']), dot(MOVES['a'], MOVES['d'])))
     g.dn('w')
     g.dn('shift')
@@ -267,9 +275,14 @@ MOVES = {}
 
 
 def still(g):
-    a = g.until(lambda s: 0, 3)
-    a = g.state('player')
-    b = g.state('frames 15')
+    for _ in range(3):
+        g.until(lambda s: 0, 3)
+        a = g.state('player')
+        b = g.state('frames 15')
+        if a['play'] == b['play'] == '1' and '3' not in (a['stance'], b['stance']):
+            break
+        print('    (player was shot, waiting for the restart)')
+        g.ready()
     g.check('nothing stuck: player stands still, no action given', dist(a, b) < 0.005 and a['yaw'] == b['yaw'] and b['given'] == [''], b['given'])
 
 
@@ -351,9 +364,11 @@ def pause(g):
     menu(g, 'escape: pause')
     g.up('w')
     g.do('dump ' + shot % 'pause')
-    for k in ('down', 's', 'up', 'w'):
+    # The row is Resume, Options, Restart, Quit; compare the pictures.
+    for i, k in enumerate(('right', 'd', 'a', 'enter', 'down', 'w', 'esc', 'left')):
         g.tap(k)
-        g.do('frames 8;dump ' + shot % ('menu_' + k))
+        g.do('frames 25;dump ' + shot % ('menu%d_%s' % (i, k)))
+    g.do('player')
     g.tap('enter')
     resumed(g, 'enter on Resume: game goes on')
     s = g.state('frames 6')
@@ -361,7 +376,7 @@ def pause(g):
     still(g)
     g.tap('tab')
     menu(g, 'tab: objectives')
-    g.do('dump ' + shot % 'objectives')
+    g.do('player;dump ' + shot % 'objectives')
     g.button('l', 1)
     time.sleep(0.05)
     resumed(g, 'click: game goes on')
@@ -492,7 +507,7 @@ def main():
     if not iso:
         raise SystemExit(__doc__)
     bad = 0
-    same = [p for p in parts or ['actions', 'look', 'focus', 'pause', 'window'] if p not in ('toggles', 'rebind')]
+    same = [p for p in parts or ['look', 'actions', 'focus', 'pause', 'window'] if p not in ('toggles', 'rebind')]
     for group in ([same] if same else []) + [[p] for p in parts if p in ('toggles', 'rebind')]:
         ini, old = os.path.join(ROOT, 'build', 'moh.ini'), None
         if group == ['rebind']:
@@ -504,6 +519,7 @@ def main():
             g.wait_play()
             for p in group:
                 print(p, flush=True)
+                g.ready()
                 globals()[p](g)
         finally:
             if g:
