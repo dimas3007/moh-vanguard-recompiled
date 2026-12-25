@@ -60,6 +60,8 @@ python tools\build.py
 .\build\moh_vanguard.exe --headless
 ```
 
+Picture shape and field of view: settings `aspect` (default `16:9`) and `fov` (`1.0`), see `docs/WIDESCREEN.md`.
+
 ## Controls (Mouse & Keyboard)
 - **W / A / S / D**: Move (Left Analog Stick)
 - **Mouse Motion**: Look / Aim (Right Analog Stick + raw delta accumulator)

@@ -55,6 +55,7 @@ ENTRY_HOOKS = {
     0x00291D20: "hle_ws_hud_layout",
     0x002B0F28: "hle_ws_menu_matrix",
     0x002B1870: "hle_ws_menu_shape",
+    0x002B4600: "hle_ws_menu_text",
     0x00317780: "hle_ws_movie_text",
     0x0013AA90: "hle_ws_poly",
 }

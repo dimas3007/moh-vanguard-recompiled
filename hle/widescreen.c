@@ -130,14 +130,14 @@ void hle_ws_movie_place(EEContext *ctx) {
     if (!ws_on()) return;
     float s = ws_scale();
     if (ctx->r[20].u32[0] == 1u) {
-        ctx->f[22] /= s;
-        ctx->f[21] /= s;
-        ctx->f[23] = STAGE_W * 0.5f - (STAGE_W * 0.5f - ctx->f[23]) / s;
-        ctx->f[24] = STAGE_H * 0.5f - (STAGE_H * 0.5f - ctx->f[24]) / s;
+        ctx->f[22].f /= s;
+        ctx->f[21].f /= s;
+        ctx->f[23].f = STAGE_W * 0.5f - (STAGE_W * 0.5f - ctx->f[23].f) / s;
+        ctx->f[24].f = STAGE_H * 0.5f - (STAGE_H * 0.5f - ctx->f[24].f) / s;
     } else {
         float mid = (float)rd32(ctx, SCREEN_W) * 0.5f;
-        ctx->f[22] *= s;
-        ctx->f[23] = mid - (mid - ctx->f[23]) * s;
+        ctx->f[22].f *= s;
+        ctx->f[23].f = mid - (mid - ctx->f[23].f) * s;
     }
 }
 
@@ -203,11 +203,25 @@ static int s_matrix_changed;
 /* Entry hook of 0x002B0F28: the menus set the next shape's matrix. */
 void hle_ws_menu_matrix(EEContext *ctx) { (void)ctx; s_matrix_changed = 0; }
 
-static void menu_cover(EEContext *ctx, uint32_t model) {
-    float m[16], lo[2], hi[2];
+static void menu_matrix_restore(EEContext *ctx) {
     if (s_matrix_changed)
         for (uint32_t i = 0; i < 16u; i++) wr32(ctx, MENU_MATRIX + 4u * i, s_matrix[i]);
     s_matrix_changed = 0;
+}
+
+/* Entry hook of 0x002B4600(text): +8/+0x10 left/right of its box. Screens wider than 16:9 would
+ * show text parked beside the stage; the function draws nothing for a null text. */
+void hle_ws_menu_text(EEContext *ctx) {
+    uint32_t t = ctx->r[4].u32[0];
+    if (!ws_on() || !t) return;
+    menu_matrix_restore(ctx);
+    float a = rdf(ctx, MENU_MATRIX), b = rdf(ctx, MENU_MATRIX + 0x30u);
+    if (rdf(ctx, t + 0x10u) * a + b <= 0.0f || rdf(ctx, t + 8u) * a + b >= STAGE_W) ctx->r[4].u64[0] = 0;
+}
+
+static void menu_cover(EEContext *ctx, uint32_t model) {
+    float m[16], lo[2], hi[2];
+    menu_matrix_restore(ctx);
     for (uint32_t i = 0; i < 16u; i++) {
         s_matrix[i] = rd32(ctx, MENU_MATRIX + 4u * i);
         m[i] = rdf(ctx, MENU_MATRIX + 4u * i);
@@ -217,6 +231,11 @@ static void menu_cover(EEContext *ctx, uint32_t model) {
         float y0 = rdf(ctx, model + 0x70u) * m[4u + c], y1 = rdf(ctx, model + 0x80u) * m[4u + c];
         lo[c] = fminf(x0, x1) + fminf(y0, y1) + m[12u + c];
         hi[c] = fmaxf(x0, x1) + fmaxf(y0, y1) + m[12u + c];
+    }
+    if (hi[0] <= 1.0f || lo[0] >= STAGE_W - 1.0f) { /* parked beside the stage: keep it out of sight */
+        wrf(ctx, MENU_MATRIX + 0x30u, m[12] + (hi[0] <= 1.0f ? -2000.0f : 2000.0f));
+        s_matrix_changed = 1;
+        return;
     }
     float w = hi[0] - lo[0], shown = 640.0f / ws_scale(), k[2] = { 1.0f, 1.0f };
     if (hi[1] - lo[1] < 440.0f || fabsf(lo[0] + hi[0] - STAGE_W) > 40.0f) return;
