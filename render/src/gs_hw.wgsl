@@ -85,7 +85,10 @@ fn vs_spr(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>, @location(1
     let cx = array<f32, 6>(0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
     let cy = array<f32, 6>(0.0, 0.0, 1.0, 1.0, 0.0, 1.0);
     let c = vec2<f32>(cx[vi], cy[vi]);
-    o.pos = place(mix(r.xy, r.zw, c), z);
+    // A sprite that starts at the border of the target has to cover the fraction of a pixel that the
+    // sampling shift leaves open there at higher resolutions.
+    let p = mix(r.xy, r.zw, c);
+    o.pos = place(select(p, vec2<f32>(-1.0), p <= vec2<f32>(0.0)), z);
     o.col = rgba * 255.0;
     o.stq = vec4<f32>(0.0, 0.0, 1.0, f32(fog));
     let d = (uv.zw - uv.xy) / (r.zw - r.xy);

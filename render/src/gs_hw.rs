@@ -1371,7 +1371,15 @@ impl Hw {
             if s.cpu { if d.wms == 0 { smp |= SMP_REPX; } if d.wmt == 0 { smp |= SMP_REPY; } if s.mips && !spr { smp |= SMP_MIPS; } }
             u.tdim = [1.0 / s.dims[0], 1.0 / s.dims[1]];
             u.tscale = s.scale;
-            u.torg = if smooth { [s.org[0] + 0.5, s.org[1] + 0.5] } else { s.org };
+            // smoothed copy: pixel centres of the 1x picture have to hit texel centres
+            u.torg = s.org;
+            if smooth {
+                let q = unsafe { &*d.spr };
+                for i in 0..2 {
+                    let t = q.uv[i] + (q.r[i].min(q.r[i + 2]).ceil() - q.r[i]) * (q.uv[i + 2] - q.uv[i]) / (q.r[i + 2] - q.r[i]);
+                    u.torg[i] += (t + 0.004).floor() + 0.5 - t;
+                }
+            }
             u.size = [d.tw, d.th];
             u.wrap = [d.wms, d.wmt];
             u.region = [d.minu, d.maxu, d.minv, d.maxv];
