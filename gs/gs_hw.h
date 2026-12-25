@@ -75,5 +75,7 @@ void     gs_hw_decode(uint32_t bp, uint32_t bw, uint32_t psm, int32_t x, int32_t
                       const uint32_t *pal, uint32_t texa, uint32_t *out);
 /* 256-byte blocks (0..16383) that a rectangle touches, each once; returns the count (at most cap) */
 uint32_t gs_hw_blocks(uint32_t bp, uint32_t bw, uint32_t psm, int32_t x, int32_t y, int32_t w, int32_t h, uint16_t *out, uint32_t cap);
+/* Hash of the contents of such blocks */
+uint64_t gs_hw_hash_blocks(const uint16_t *blk, uint32_t n, uint64_t seed);
 /* Byte address of a pixel (PSMT4: nibble address) */
 uint32_t gs_hw_addr(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);

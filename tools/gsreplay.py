@@ -37,7 +37,7 @@ def main():
     clang = build.find_clang()
     extra = [os.environ.get("MOH_OPT", "-O2")] + os.environ.get("MOH_EXTRA_CFLAGS", "").split()
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    cmd = [clang, "-std=c11", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow",
+    cmd = [clang, "-std=c11", "-march=x86-64-v2", "-ffp-contract=off", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow",
            f"-I{os.path.join(ROOT, 'runtime')}", f"-I{os.path.join(ROOT, 'gs')}", f"-I{os.path.join(ROOT, 'hle')}",
            f'-DGS_C="{gs_c.replace(os.sep, "/")}"',
            os.path.join(ROOT, "tools", "gsreplay.c"), "-o", out] + extra

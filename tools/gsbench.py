@@ -29,7 +29,7 @@ def main():
         extra = [os.environ.get("MOH_OPT", "-O2")] + os.environ.get("MOH_EXTRA_CFLAGS", "").split()
     out = os.path.join(build.BUILD, "gsbench.exe")
     os.makedirs(build.BUILD, exist_ok=True)
-    cmd = [clang, "-std=c11", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow",
+    cmd = [clang, "-std=c11", "-march=x86-64-v2", "-ffp-contract=off", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-shift-count-overflow",
            f"-I{os.path.join(ROOT, 'runtime')}", f"-I{os.path.join(ROOT, 'gs')}", f"-I{os.path.join(ROOT, 'hle')}",
            os.path.join(ROOT, "tools", "gsbench.c"), os.path.join(ROOT, "gs", "gs.c"), "-o", out] + extra
     r = subprocess.run(cmd, capture_output=True, text=True)

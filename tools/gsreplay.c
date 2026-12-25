@@ -23,6 +23,7 @@
  *             frame at 640x448, -shot the full-size frame; present hashes then depend on the GPU
  *     -shot   write <dir>/s<flip>.ppm at render size for the listed flips
  *     -skip K start timing after K flips
+ *     -loop N play the part after the first K flips (-skip) N times: enough time to measure on a short log
  * PATH2/PATH3 records run with the EE thread's MXCSR (round toward zero), PATH1 records with VU1's
  * (round to nearest), as in the game: texture coordinates depend on it.
  */
@@ -138,11 +139,13 @@ int main(int argc, char **argv) {
     const char *dump_dir = NULL, *dump_list = NULL, *vram_dir = NULL, *vram_list = NULL;
     const char *prof = NULL, *shot_dir = NULL, *shot_list = NULL;
     int hw = 0;
-    unsigned skip = 0;
+    unsigned skip = 0, loops = 1;
+    long loop_pos = -1;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-prof") && i + 1 < argc) { prof = argv[++i]; continue; }
         if (!strcmp(argv[i], "-shot") && i + 2 < argc) { shot_dir = argv[i + 1]; shot_list = argv[i + 2]; i += 2; continue; }
         if (!strcmp(argv[i], "-skip") && i + 1 < argc) { skip = (unsigned)strtoul(argv[++i], NULL, 10); continue; }
+        if (!strcmp(argv[i], "-loop") && i + 1 < argc) { loops = (unsigned)strtoul(argv[++i], NULL, 10); continue; }
         if (!strcmp(argv[i], "-hw")) { hw = 1; if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') hw = atoi(argv[++i]); continue; }
         if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-stop") && i + 1 < argc) stop = (unsigned)strtoul(argv[++i], NULL, 10);
@@ -192,8 +195,14 @@ int main(int argc, char **argv) {
     if (hw) { fprintf(stderr, "built without --hw\n"); return 2; }
 #endif
     for (;;) {
+        if (loop_pos < 0 && flips && flips == skip) loop_pos = ftell(f);
         int type = fgetc(f);
-        if (type == EOF) break;
+        if (type == EOF) {
+            if (loop_pos < 0 || loops < 2) break;
+            loops--;
+            fseek(f, loop_pos, SEEK_SET);
+            continue;
+        }
         if (type == 'I') {
             gs_init();
 #ifdef GS_HAS_STATE_RECORD

@@ -75,6 +75,7 @@ extern "C" {
     fn gs_hw_write_rect(bp: u32, bw: u32, psm: u32, x: i32, y: i32, w: i32, h: i32, raw: *const u32);
     fn gs_hw_decode(bp: u32, bw: u32, psm: u32, x: i32, y: i32, w: i32, h: i32, pal: *const u32, texa: u32, out: *mut u32);
     fn gs_hw_blocks(bp: u32, bw: u32, psm: u32, x: i32, y: i32, w: i32, h: i32, out: *mut u16, cap: u32) -> u32;
+    fn gs_hw_hash_blocks(blk: *const u16, n: u32, seed: u64) -> u64;
     fn gs_hw_addr(bp: u32, bw: u32, psm: u32, x: u32, y: u32) -> u32;
 }
 
@@ -169,6 +170,7 @@ struct Surf {
     native_ver: u64,
     ver: u64,
     used_depth: bool,
+    held: ([i32; 4], u64),        // a rectangle whose newest contents are here, as of Hw::own_ver
 }
 
 struct Depth { zbp: u32, w: u32, h: u32, samples: u32, view: wgpu::TextureView, fresh: bool }
@@ -358,6 +360,7 @@ impl Exec {
         let mut enc = d.create_command_encoder(&Default::default());
         let npass = f.ops.iter().filter(|o| matches!(o, Op::Pass { .. })).count();
         let mut pi = 0;
+        let mut vbuf = 0; // vertex buffer set in this pass: 1 triangles, 2 sprites
         let mut pass: Option<wgpu::RenderPass<'static>> = None;
         let mut shown = None;
         let mut reads = Vec::new();
@@ -367,6 +370,7 @@ impl Exec {
                 Op::Pass { color, resolve, depth, clear, clear_depth } => {
                     drop(pass.take());
                     pi += 1;
+                    vbuf = 0;
                     let tw = self.qs.as_ref().and_then(|(s, _)| {
                         let (a, b) = (pi == 1, pi == npass);
                         (a || b).then(|| wgpu::RenderPassTimestampWrites { query_set: s, beginning_of_pass_write_index: a.then_some(0), end_of_pass_write_index: b.then_some(1) })
@@ -389,11 +393,11 @@ impl Exec {
                 Op::Uni(o) => if let Some(r) = &mut pass { r.set_bind_group(0, &self.ubg, &[o]); },
                 Op::Scissor(s) => if let Some(r) = &mut pass { r.set_scissor_rect(s[0], s[1], s[2], s[3]); },
                 Op::Tri { first, count, base } => if let Some(r) = &mut pass {
-                    r.set_vertex_buffer(0, self.vb.slice(..));
+                    if vbuf != 1 { r.set_vertex_buffer(0, self.vb.slice(..)); vbuf = 1; }
                     r.draw_indexed(first..first + count, base, 0..1);
                 },
                 Op::Spr { first, count } => if let Some(r) = &mut pass {
-                    r.set_vertex_buffer(0, self.sb.slice(..));
+                    if vbuf != 2 { r.set_vertex_buffer(0, self.sb.slice(..)); vbuf = 2; }
                     r.draw(0..6, first..first + count);
                 },
                 Op::Copy { src, dst, r } => {
@@ -486,7 +490,8 @@ fn read_finish(d: &wgpu::Device, b: wgpu::Buffer, r: [u32; 4]) -> Vec<u32> {
 
 struct Content { img: Rc<Img>, amin: u32, amax: u32, bytes: usize, used: u64, mips: bool }
 
-struct TexRef { blocks: Vec<u16>, gen: u64, content: u64, used: u64 }
+/// gen: newest block write that `content` includes; seen: `Hw::gen` when that was last checked.
+struct TexRef { blocks: Vec<u16>, pages: Vec<u16>, gen: u64, seen: u64, content: u64, used: u64 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 struct TexKey { tbp: u32, tbw: u32, psm: u32, w: i32, h: i32, texa: u32, pal: u64 }
@@ -505,7 +510,9 @@ pub struct Hw {
     own_s: [u16; 512],   // surface index + 1
     own_m: [u32; 512],   // blocks whose newest contents are on the GPU
     gens: Vec<u64>,      // per block: last CPU write
+    page_gens: [u64; 512], // per page: newest of its blocks
     gen: u64,
+    own_ver: u64,        // changes when a surface loses blocks
     bits32: [[u32; 8]; 4],
     bits16: [[u32; 4]; 8],
     refs: Map<TexKey, TexRef>,
@@ -524,6 +531,7 @@ pub struct Hw {
     last_pipe: Option<PipeKey>,
     last_bind: [u64; 3],
     last_sc: [u32; 4],
+    last_uni: Option<(u32, bool)>, // offset of the newest uniforms, bound in this pass
     frame: u64,
     out_w: u32, out_h: u32, pend: (u32, u32, u32),
     scale_set: i32, aa: u32, aniso: u16,
@@ -578,9 +586,9 @@ impl Hw {
         let black = Rc::new(Img { tex: btex, view: bview, w: 1, h: 1, bgs: Default::default() });
         let mut h = Hw {
             tx, fr, vram: std::ptr::null(), surfs: Vec::new(), depths: Vec::new(), own_s: [0; 512], own_m: [0; 512],
-            gens: vec![1; 16384], gen: 1, bits32, bits16, refs: Map::default(), contents: Map::default(), tex_bytes: 0,
+            gens: vec![1; 16384], page_gens: [1; 512], gen: 1, own_ver: 1, bits32, bits16, refs: Map::default(), contents: Map::default(), tex_bytes: 0,
             pals: Map::default(), aux: Map::default(), pipes: Map::default(), blits: Map::default(), samplers: vec![None; 8],
-            black, lut: lview, snap: None, ring: Vec::new(), ring_i: 0, pass: None, last_pipe: None, last_bind: [0; 3], last_sc: [0; 4],
+            black, lut: lview, snap: None, ring: Vec::new(), ring_i: 0, pass: None, last_pipe: None, last_bind: [0; 3], last_sc: [0; 4], last_uni: None,
             frame: 0, out_w: 640, out_h: 448, pend: (0, 0, 0), scale_set, aa, aniso, blk: vec![0; 16384],
             n_draw: 0, n_pass: 0, n_read: 0, n_tex: 0, stats: String::new(), warned: 0, trace: std::env::var("MOH_HW_TRACE").is_ok(), t, gpu,
         };
@@ -621,6 +629,7 @@ impl Hw {
     fn send(&mut self) {
         self.end_pass();
         let f = std::mem::take(&mut self.fr);
+        self.last_uni = None;
         self.fr.vtx.reserve(f.vtx.len()); self.fr.idx.reserve(f.idx.len()); self.fr.ops.reserve(f.ops.len());
         self.fr.uni.reserve(f.uni.len()); self.fr.spr.reserve(f.spr.len());
         let _ = self.tx.send(f);
@@ -635,13 +644,26 @@ impl Hw {
         self.last_pipe = None;
         self.last_bind = [0; 3];
         self.last_sc = [u32::MAX; 4];
+        if let Some(l) = &mut self.last_uni { l.1 = false; }
     }
 
     fn uni(&mut self, u: &U) -> u32 {
         let o = self.fr.uni.len();
+        self.last_uni = None;
         self.fr.uni.extend_from_slice(bytes_of(std::slice::from_ref(u)));
         self.fr.uni.resize(o + U_STRIDE, 0);
         o as u32
+    }
+
+    /// Bind uniforms for a draw; those of the draw before are used again when nothing changed.
+    fn bind_uni(&mut self, u: &U) {
+        let b = bytes_of(std::slice::from_ref(u));
+        let (o, bound) = match self.last_uni {
+            Some((o, bound)) if &self.fr.uni[o as usize..o as usize + b.len()] == b => (o, bound),
+            _ => (self.uni(u), false),
+        };
+        if !bound { self.fr.ops.push(Op::Uni(o)); }
+        self.last_uni = Some((o, true));
     }
 
     fn sampler(&mut self, k: u32) -> wgpu::Sampler {
@@ -732,7 +754,7 @@ impl Hw {
         self.end_pass();
         self.fr.ops.push(Op::Pass { color: img.view.clone(), resolve: None, depth: None, clear: true, clear_depth: false });
         self.fr.ops.push(Op::End);
-        self.surfs.push(Surf { fbp, fbw, c16, gw, gh, sx, sy, img, ms: None, ms_dirty: false, native: None, native_ver: 0, ver: 1, used_depth: false });
+        self.surfs.push(Surf { fbp, fbw, c16, gw, gh, sx, sy, img, ms: None, ms_dirty: false, native: None, native_ver: 0, ver: 1, used_depth: false, held: ([0; 4], 0) });
         self.surfs.len() - 1
     }
 
@@ -821,9 +843,20 @@ impl Hw {
     /// pixel of it, nothing has to be loaded.
     fn load(&mut self, i: usize, r: [i32; 4], over: bool) {
         let (fbp, fbw, c16, gw, gh) = { let s = &self.surfs[i]; (s.fbp, s.fbw, s.c16, s.gw as i32, s.gh as i32) };
-        let ph = Self::page_h(c16) as i32;
         let r = [r[0].max(0), r[1].max(0), r[2].min(gw), r[3].min(gh)];
         if r[0] >= r[2] || r[1] >= r[3] { return; }
+        let h = &self.surfs[i].held;
+        if h.1 == self.own_ver && h.0[0] <= r[0] && h.0[1] <= r[1] && h.0[2] >= r[2] && h.0[3] >= r[3] { return; }
+        self.load_rect(i, r, over, (fbp, fbw, c16, gh));
+        // Remember the larger rectangle: most draws lie inside an earlier one.
+        let v = self.own_ver;
+        let h = &mut self.surfs[i].held;
+        let area = |r: &[i32; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+        if h.1 != v || area(&h.0) < area(&r) { *h = (r, v); }
+    }
+
+    fn load_rect(&mut self, i: usize, r: [i32; 4], over: bool, (fbp, fbw, c16, gh): (u32, u32, u32, i32)) {
+        let ph = Self::page_h(c16) as i32;
         let mut miss: Vec<(i32, i32, u32)> = Vec::new();
         for py in r[1] / ph..=(r[3] - 1) / ph {
             for px in r[0] / 64..=(r[2] - 1) / 64 {
@@ -837,6 +870,7 @@ impl Hw {
                     let (o, om) = (self.own_s[p], self.own_m[p]);
                     self.own_s[p] = i as u16 + 1;
                     self.own_m[p] = 0;
+                    if om != 0 { self.own_ver += 1; }
                     if o != 0 && om & !full != 0 { self.transfer(o as usize - 1, i, p as u32, om, ox, oy); }
                 }
                 let m = need & !self.own_m[p] & !full;
@@ -911,7 +945,8 @@ impl Hw {
         for k in 0..n {
             let b = self.blk[k] as usize;
             self.gens[b] = self.gen;
-            self.own_m[b >> 5] &= !(1 << (b & 31));
+            self.page_gens[b >> 5] = self.gen;
+            if self.own_m[b >> 5] & (1 << (b & 31)) != 0 { self.own_m[b >> 5] &= !(1 << (b & 31)); self.own_ver += 1; }
         }
     }
 
@@ -959,6 +994,8 @@ impl Hw {
                 } }
                 self.gen += 1;
                 for b in 0..32 { if self.own_m[p] >> b & 1 != 0 { self.gens[p * 32 + b] = self.gen; } }
+                self.page_gens[p] = self.gen;
+                self.own_ver += 1;
                 self.own_m[p] = 0;
             }
         }
@@ -966,38 +1003,34 @@ impl Hw {
 
     // ------------------------------------------------------------ textures
 
-    fn hash_blocks(&self, blocks: &[u16], seed: u64) -> u64 {
-        const K: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut h = [seed ^ K, seed.rotate_left(17), !seed, seed.wrapping_mul(K)];
-        for &b in blocks {
-            let p = unsafe { std::slice::from_raw_parts(self.vram.add(b as usize * 256) as *const [u64; 4], 8) };
-            for q in p { for i in 0..4 { h[i] = (h[i] ^ u64::from_le(q[i])).wrapping_mul(K); h[i] ^= h[i] >> 29; } }
-        }
-        let mut r = blocks.len() as u64;
-        for v in h { r = (r.rotate_left(23) ^ v).wrapping_mul(K); r ^= r >> 32; }
-        r
-    }
+    fn tex_key(d: &GsHwDraw, w: i32, h: i32) -> TexKey { TexKey { tbp: d.tbp, tbw: d.tbw, psm: d.tpsm, w, h, texa: d.texa, pal: d.pal_hash } }
+
+    /// The texture is known and nothing in its pages is on the GPU: no need to look at its blocks.
+    fn all_cpu(&self, k: &TexKey) -> bool { self.refs.get(k).map_or(false, |r| r.pages.iter().all(|&p| self.own_m[p as usize] == 0)) }
 
     fn cpu_texture(&mut self, d: &GsHwDraw, w: i32, h: i32) -> Src {
-        let k = TexKey { tbp: d.tbp, tbw: d.tbw, psm: d.tpsm, w, h, texa: d.texa, pal: d.pal_hash };
+        let k = Self::tex_key(d, w, h);
         let frame = self.frame;
         if !self.refs.contains_key(&k) {
             let n = unsafe { gs_hw_blocks(d.tbp, d.tbw, d.tpsm, 0, 0, w, h, self.blk.as_mut_ptr(), 16384) } as usize;
-            self.refs.insert(k, TexRef { blocks: self.blk[..n].to_vec(), gen: 0, content: 0, used: frame });
+            let blocks = self.blk[..n].to_vec();
+            let mut pages: Vec<u16> = blocks.iter().map(|b| b >> 5).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            self.refs.insert(k, TexRef { blocks, pages, gen: 0, seen: 0, content: 0, used: frame });
         }
         let r = self.refs.get_mut(&k).unwrap();
         r.used = frame;
-        let newest = r.blocks.iter().map(|&b| self.gens[b as usize]).max().unwrap_or(0);
-        let mut id = r.content;
-        if newest > r.gen || !self.contents.contains_key(&id) {
-            let blocks = std::mem::take(&mut r.blocks);
-            let seed = d.pal_hash ^ ((w as u64) << 48 | (h as u64) << 32 | (d.tbw as u64) << 16 | (d.tpsm as u64) << 8 | (d.tbp as u64 & 31)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (d.texa as u64) << 7;
-            id = self.hash_blocks(&blocks, seed);
-            let r = self.refs.get_mut(&k).unwrap();
-            r.blocks = blocks;
-            r.gen = newest;
-            r.content = id;
+        if r.pages.iter().any(|&p| self.page_gens[p as usize] > r.seen) {
+            let newest = r.blocks.iter().map(|&b| self.gens[b as usize]).max().unwrap_or(0);
+            if newest > r.gen {
+                let seed = d.pal_hash ^ ((w as u64) << 48 | (h as u64) << 32 | (d.tbw as u64) << 16 | (d.tpsm as u64) << 8 | (d.tbp as u64 & 31)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (d.texa as u64) << 7;
+                r.content = unsafe { gs_hw_hash_blocks(r.blocks.as_ptr(), r.blocks.len() as u32, seed) };
+                r.gen = newest;
+            }
+            r.seen = self.gen;
         }
+        let id = r.content;
         if !self.contents.contains_key(&id) {
             let mut px = vec![0u32; (w * h) as usize];
             unsafe { gs_hw_decode(d.tbp, d.tbw, d.tpsm, 0, 0, w, h, d.pal, d.texa, px.as_mut_ptr()); }
@@ -1061,7 +1094,7 @@ impl Hw {
         };
         let (x0, x1) = used(d.wms, d.uvb[0], d.uvb[2], w);
         let (y0, y1) = used(d.wmt, d.uvb[1], d.uvb[3], h);
-        if !self.gpu_owned(d.tbp, d.tbw, d.tpsm, x0, y0, x1 - x0, y1 - y0) { return self.cpu_texture(d, w, h); }
+        if self.all_cpu(&Self::tex_key(d, w, h)) || !self.gpu_owned(d.tbp, d.tbw, d.tpsm, x0, y0, x1 - x0, y1 - y0) { return self.cpu_texture(d, w, h); }
 
         let mode = match d.tpsm { 0 | 1 | 0x30 | 0x31 => 0, 0x1B => 1, 0x24 => 2, 0x2C => 3, 0x13 => 4, 2 | 10 => 5, _ => 9 };
         if d.tbp & 31 != 0 || mode == 9 || d.tpsm >= 0x30 {
@@ -1460,8 +1493,7 @@ impl Hw {
                     self.fr.ops.push(Op::Pipe(self.pipes[&k].clone()));
                     self.last_pipe = Some(k);
                 }
-                let o = self.uni(&u);
-                self.fr.ops.push(Op::Uni(o));
+                self.bind_uni(&u);
                 self.fr.ops.push(if spr { Op::Spr { first, count } } else { Op::Tri { first, count, base } });
             }
         }
@@ -1546,6 +1578,8 @@ pub extern "C" fn moh_hw_reset(vram: *const u8) {
     h.gen += 1;
     let gen = h.gen;
     h.gens.fill(gen);
+    h.page_gens = [gen; 512];
+    h.own_ver += 1;
 }
 
 #[no_mangle]

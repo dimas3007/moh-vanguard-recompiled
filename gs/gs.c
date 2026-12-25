@@ -144,6 +144,12 @@ static void hw_before_write(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, 
 static void hw_before_read(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 static int  g_hw_on;
 static void hw_clut_sync(uint32_t cbp, uint32_t cpsm, uint32_t csm);
+static int  hw_clut_ref(uint32_t cbp);
+static void hw_clut_fill(void);
+/* Hardware renderer: hash of the whole CLUT buffer (256 CT32 entries, 0: not known), and those entries
+ * while g_clut itself is out of date. */
+static uint64_t g_clut_tag = 0;
+static const uint32_t *g_clut_pal = NULL;
 static int  gs_clut_hazard(uint32_t cbp, uint32_t csm);
 static int   g_vq_len = 0;
 
@@ -223,6 +229,7 @@ static int gs_state_io(FILE *f, int load) {
         if (fread(&want, 4, 1, f) != 1 || want != total) return 0;
     } else {
         if (g_hw_on) hw_before_read(0, 1, 0, 0, 0, 64, 512u * 32u);
+        if (g_clut_pal) hw_clut_fill();
         fputc('S', f);
         fwrite(&total, 4, 1, f);
     }
@@ -232,6 +239,8 @@ static int gs_state_io(FILE *f, int load) {
         g_cx = &g_ctxs[ctx & 1u];
         g_d_valid = 0;
         g_clut_gen++;
+        g_clut_tag = 0;
+        g_clut_pal = NULL;
         g_vq_len = 0;
         g_trx_active = 0;
         if (g_hw_on) hw_before_write(0, 1, 0, 0, 0, 64, 512u * 32u);
@@ -264,6 +273,7 @@ void gs_init(void) {
     gs_barrier();
     memset(g_vram, 0, sizeof(g_vram));
     memset(g_clut, 0, sizeof(g_clut));
+    g_clut_tag = 0; g_clut_pal = NULL;
     g_dthe = 0; memset(g_dimx, 0, sizeof(g_dimx));
     gs_ctx_defaults(&g_ctxs[0]);
     gs_ctx_defaults(&g_ctxs[1]);
@@ -638,8 +648,12 @@ static void gs_clut_load(uint32_t psm, uint32_t cbp, uint32_t cpsm, uint32_t csm
         default: return;
     }
     if (gs_clut_hazard(cbp, csm)) gs_barrier();
-    if (g_hw_on) hw_clut_sync(cbp, cpsm, csm);
     int is8 = (psm == 0x13u || psm == 0x1Bu);
+    if (g_hw_on) {
+        hw_clut_sync(cbp, cpsm, csm);
+        if (is8 && !csm && (cpsm & 0xEu) == 0u && (csa & 15u) == 0u) { if (hw_clut_ref(cbp)) return; }
+        else { if (g_clut_pal) hw_clut_fill(); g_clut_tag = 0; }
+    }
     uint32_t n = is8 ? 256u : 16u;
     g_stat_clut++;
     int ct16 = (cpsm == 2u || cpsm == 10u);
@@ -968,6 +982,10 @@ static uint32_t g_pal_cur[256];
 static uint32_t g_pal_key[7] = { 0xFFFFFFFFu };
 static int      g_pal_fresh = 0;   /* g_pal_cur changed since it was last copied for the workers */
 static const uint32_t *gs_palette(int is8) {
+    if (g_clut_pal) {
+        if (is8 && (g_cx->cpsm & 0xEu) == 0u && (g_cx->csa & 15u) == 0u) { g_pal_fresh = 1; return g_clut_pal; }
+        hw_clut_fill();
+    }
     uint32_t key[7] = { g_clut_gen, g_cx->cpsm, g_cx->csa, g_ta0, g_ta1, g_aem, (uint32_t)is8 };
     if (memcmp(key, g_pal_key, sizeof key) != 0) {
         uint32_t n = is8 ? 256u : 16u;
@@ -2895,6 +2913,13 @@ static uint32_t gs_gif_feed_inner(const uint8_t *data, uint32_t qwc, int stop_at
         }
 
         if (flg == 0) { /* PACKED */
+            const uint32_t regs3 = (uint32_t)hi & 0xFFFu;
+            if (nreg == 3u && (regs3 == 0x412u || regs3 == 0x512u) && nloop <= (qwc - pos) / 3u &&
+                hw_feed_strip(data + pos * 16u, nloop, regs3 == 0x412u)) {
+                pos += nloop * 3u;
+                if (eop && (stop_at_eop || pos >= qwc)) break;
+                continue;
+            }
             for (uint32_t l = 0; l < nloop && pos < qwc; l++) {
                 for (uint32_t r = 0; r < nreg && pos < qwc; r++) {
                     uint8_t reg = (uint8_t)((hi >> (r * 4)) & 0xFu);
@@ -2955,6 +2980,7 @@ static uint32_t gs_gif_feed_inner(const uint8_t *data, uint32_t qwc, int stop_at
         } else if (flg == 1) { /* REGLIST */
             uint32_t total_regs = nloop * nreg;
             uint32_t q_needed = (total_regs + 1u) / 2u;
+            if (nreg == 4u && ((uint32_t)hi & 0xFFFFu) == 0x5353u && q_needed <= qwc - pos && hw_feed_sprites(data + pos * 16u, nloop)) total_regs = 0;
             for (uint32_t i = 0; i < total_regs && (pos + i / 2u) < qwc; i++) {
                 uint8_t reg = (uint8_t)((hi >> ((i % nreg) * 4)) & 0xFu);
                 uint64_t val;
