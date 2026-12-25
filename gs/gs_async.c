@@ -350,7 +350,7 @@ uint64_t gs_priv_rd64(uint32_t phys) {
 
 void gs_priv_wr64(uint32_t phys, uint64_t val) {
     if (phys == 0x12001000u) { /* CSR: event bits are cleared by writing 1; only RESET reaches the GS */
-        if (val & 0x208u) g_vsint_seen = moh_vblank_index();
+        if (val & 0x208u) g_vsint_seen = moh_vsint_cleared();
         if (val & 0x203u) InterlockedAnd(&g_gs_events, ~(LONG)((val & 0x200u) ? 3u : (val & 3u)));
         if (!(val & 0x200u)) return;
     } else if (phys == 0x12001080u) {

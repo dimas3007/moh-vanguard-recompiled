@@ -315,6 +315,19 @@ uint64_t moh_vblank_index(void) {
     return last;
 }
 
+/* The game clears CSR.VSINT: the VSINT that counts as seen from now on. The limiter's own buffer swap
+ * (0x003250D0) clears it and waits for the next one. On the PS2 that is the VSINT 3.5 HBLANKs after
+ * the VBLANK the limiter waited for. Here the host can stop the thread for longer than that between
+ * the two, or the frame came late and the limiter did not wait: both cost a whole extra VBLANK (every
+ * 30th frame). So for this swap the VSINT of the last delivered VBLANK always counts as still to come. */
+static int g_limiter_swap;
+uint64_t moh_vsint_cleared(void) {
+    uint64_t n = moh_vblank_index(), delivered = g_pump_vblanks + g_vb_dropped;
+    if (g_limiter_swap && delivered && n >= delivered) n = delivered - 1u;
+    g_limiter_swap = 0;
+    return n;
+}
+
 /* Script commands `vb` and `gameplay`: the script thread names a VBLANK; the game thread stops
  * there and goes on when the script asks for the next one. Input changes and memory dumps in
  * between happen at an exact guest time, so runs with different frame rates can be compared. */
@@ -660,6 +673,7 @@ void moh_dump_calls(const char *path) {
 }
 
 void hle_frame_limiter(EEContext *ctx) {
+    g_limiter_swap = 1;
     static float steps;
     float dt = 0;
     uint32_t dt_bits = ee_rd32(ctx, 0x004F0458u);

@@ -51,6 +51,7 @@ void vu1_async_sync(void);
 void gs_async_wait_stats(uint64_t *us, uint64_t *count);
 /* VBLANKs since boot by the guest clock, delivered or not yet (hle/kernel.c); drives CSR.VSINT/FIELD */
 uint64_t moh_vblank_index(void);
+uint64_t moh_vsint_cleared(void); /* the same when CSR.VSINT is cleared: the index that counts as seen */
 
 /* GIF DMA kick (normal or chain mode from EE RAM) */
 uint32_t gs_gif_dma_kick(EEContext *ctx, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t *tadr_io);
