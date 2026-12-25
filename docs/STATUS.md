@@ -127,7 +127,9 @@ found; whether the console does the same is unknown.
   goes back on TRIANGLE. A yes/no question gets TRIANGLE only.
 - `tools/test/input_test.py` checks all of it in a background window.
 - Open: the button pictures at the bottom of the full-screen menus (Select, Back) are not text and stay
-  PS2 buttons. Raw mouse motion cannot be posted to a window, so the test enters it one call later.
+  PS2 buttons. Raw mouse motion cannot be posted to a window, so the default parts enter it one call
+  later. `input_test.py <iso> raw` checks the device path: it sums the `WM_INPUT` counts of the real mouse
+  and compares them with the angle the view turned (25 Dec: five runs of up to 1189 counts, equal to 0.0001 radian).
 - `MOH_INPUT_LOG=1` prints each change of a pad buffer. `MOH_XINPUT_DLL=<dll>` loads another XInput:
   `tools/test/fake_xinput.c` reads its state from the text file `MOH_FAKE_PAD`.
   `MOH_WINDOW_BACKGROUND=1` opens the window without taking focus or the cursor.

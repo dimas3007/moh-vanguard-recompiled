@@ -489,13 +489,9 @@ void hle_input_update(EEContext *ctx) {
     g_updates++;
     if (mode()) {
         gameplay_actions(ctx);
-        /* Views that are not turned by the hooks below: mouse as right stick. */
+        /* The mouse is never turned into a stick value: the hooks below add it to the view angles, and
+         * while the game locks the view it does nothing. */
         script_mouse();
-        if (g_look_idle > 2 && (g_mouse_x != 0.0f || g_mouse_y != 0.0f)) {
-            float k = 6.0f * g_sens, x = g_mouse_x * k, y = g_mouse_y * k * (g_invert ? -1.0f : 1.0f);
-            give(ctx, G_LOOK_X, (int)(x > 127 ? 127 : x < -127 ? -127 : x));
-            give(ctx, G_LOOK_Y, (int)(y > 127 ? 127 : y < -127 ? -127 : y));
-        }
         if (guest_u32(ctx, ACTION_VALUE(G_PAUSE))) { /* key or gamepad */
             g_pause_upd = g_updates;
             g_pause_player = guest_u32(ctx, g_player + 0x20u);

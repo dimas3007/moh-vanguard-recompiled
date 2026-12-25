@@ -2,11 +2,13 @@
 
 python tools/test/input_test.py <iso> [part ...] [--level 1_2] [--log file] [NAME=value ...]
 
-Parts: look, actions, focus, pause, window, toggles, rebind, gamepad (default: all but the last three, which
+Parts: look, actions, focus, pause, window, raw, toggles, rebind, gamepad (default: the first five; the others
 start the game again with other settings). NAME=value are extra environment variables.
 The window opens in the background (MOH_WINDOW_BACKGROUND=1): it takes neither the focus nor the
 pointer. Keys, buttons and wheel are posted to it as window messages; raw mouse motion cannot be posted,
-so it comes from the script command "motion", which calls the same entry point as the window."""
+so it comes from the script command "motion", which calls the same entry point as the window.
+"raw" checks the device path: move the mouse by hand while it runs. It listens to the same WM_INPUT
+messages as the game and compares the sum of the counts with the angle the view turned."""
 import ctypes
 import os
 import re
@@ -332,6 +334,66 @@ def look(g):
     g.check('the option Invert Y Axis applies to the mouse', b['pitch'] - a['pitch'] > 0.1, '%+.4f' % (b['pitch'] - a['pitch']))
 
 
+class RawMouse(threading.Thread):
+    """Sums the relative counts of all WM_INPUT mouse messages, independent of the game."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.x = self.y = self.n = 0
+        self.last = time.time()
+        self.up = threading.Event()
+        self.start()
+        self.up.wait(5)
+
+    def run(self):
+        class Dev(ctypes.Structure):
+            _fields_ = [('page', W.USHORT), ('usage', W.USHORT), ('flags', W.DWORD), ('hwnd', W.HWND)]
+        u.CreateWindowExW.restype = W.HWND
+        u.CreateWindowExW.argtypes = (W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD) + (ctypes.c_int,) * 4 + (W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID)
+        u.GetRawInputData.argtypes = (W.HANDLE, W.UINT, W.LPVOID, ctypes.POINTER(W.UINT), W.UINT)
+        h = u.CreateWindowExW(0, 'STATIC', 'raw', 0, 0, 0, 0, 0, W.HWND(-3), None, None, None)
+        dev = Dev(1, 2, 0x100, h)  # RIDEV_INPUTSINK
+        assert u.RegisterRawInputDevices(ctypes.byref(dev), 1, ctypes.sizeof(dev)), ctypes.GetLastError()
+        self.up.set()
+        msg, buf = W.MSG(), ctypes.create_string_buffer(256)
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0xFF:
+                size = W.UINT(256)
+                u.GetRawInputData(msg.lParam, 0x10000003, buf, ctypes.byref(size), 24)
+                flags, dx, dy = (int.from_bytes(buf.raw[a:b], 'little', signed=s) for a, b, s in ((24, 26, False), (36, 40, True), (40, 44, True)))
+                if not flags & 1 and (dx or dy):
+                    self.x, self.y, self.n, self.last = self.x + dx, self.y + dy, self.n + 1, time.time()
+            u.DefWindowProcW(msg.hWnd, msg.message, ctypes.c_size_t(msg.wParam), ctypes.c_ssize_t(msg.lParam))
+
+
+def raw(g):
+    a = g.state('frames 3')
+    b = g.state('motion 100 0;frames 3')
+    per = (a['yaw'] - b['yaw']) / 100
+    m = RawMouse()
+
+    def quiet():
+        while True:
+            while time.time() - m.last < 0.4:
+                time.sleep(0.05)
+            n, s = m.n, g.state('frames 3')
+            if m.n == n:
+                return s, m.x, m.n
+    good, t, (a, x, n) = 0, time.time(), quiet()
+    print('    move the mouse now', flush=True)
+    while good < 5 and time.time() - t < 120:
+        time.sleep(0.2)
+        if m.n == n:
+            continue
+        b, x2, n2 = quiet()
+        turned, want = a['yaw'] - b['yaw'], (x2 - x) * per
+        turned = (turned - want + 3.14159265) % 6.2831853 - 3.14159265 + want
+        ok = abs(turned - want) < 0.002 + abs(want) * 0.002
+        g.check('real WM_INPUT counts = turned angle', ok, '%d messages, %+d counts: %.4f rad, expected %.4f' % (n2 - n, x2 - x, turned, want))
+        good += 1
+        a, x, n = b, x2, n2
+    g.check('the mouse was moved during the test', good > 0)
+
+
 def focus(g):
     g.dn('w')
     g.button('r', 1)
@@ -565,10 +627,11 @@ def gamepad(g):
 
 FAKE_PAD = os.path.join(ROOT, 'build', 'run', 'fake_pad.txt')
 SETTINGS = {
+    'raw': dict(MOH_RAW_BACKGROUND='1'),
     'gamepad': dict(MOH_XINPUT_DLL=os.path.join(ROOT, 'build', 'fake_xinput.dll'), MOH_FAKE_PAD=FAKE_PAD),
     'toggles': dict(MOH_AIM_TOGGLE='1', MOH_CROUCH_TOGGLE='0', MOH_SPRINT_TOGGLE='1', MOH_INVERT_Y='1', MOH_SENSITIVITY='2', MOH_AIM_SENSITIVITY='0.5'),
 }
-SEPARATE = ('toggles', 'rebind', 'gamepad')
+SEPARATE = ('raw', 'toggles', 'rebind', 'gamepad')
 REBIND_INI = 'bind_forward = up   # moved\nbind_look_up = none\nbind_crouch = k\nbind_reload = none\nbind_melee = j, x\nbind_lean = none\nbind_fire = space\nbind_jump = none\n'
 
 

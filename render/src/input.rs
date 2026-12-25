@@ -2,6 +2,7 @@
 //! hle/input.c (which owns the bindings) and follows its answers: capture the pointer, go fullscreen.
 use std::time::{Duration, Instant};
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window};
 
@@ -47,6 +48,14 @@ fn vk(code: KeyCode) -> i32 {
         Numpad5 => 0x65, Numpad6 => 0x66, Numpad7 => 0x67, Numpad8 => 0x68, Numpad9 => 0x69,
         NumpadAdd => 0x6B, NumpadSubtract => 0x6D, NumpadMultiply => 0x6A, NumpadDivide => 0x6F, NumpadDecimal => 0x6E,
         _ => 0,
+    }
+}
+
+/// MOH_RAW_BACKGROUND=1 (automated test): report raw mouse motion to the background window too, so
+/// that the test can compare real WM_INPUT counts with the view angle.
+pub fn listen(event_loop: &EventLoop<()>) {
+    if background_test() && std::env::var("MOH_RAW_BACKGROUND").map_or(false, |v| v == "1") {
+        event_loop.listen_device_events(DeviceEvents::Always);
     }
 }
 
