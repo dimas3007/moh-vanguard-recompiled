@@ -625,5 +625,5 @@ void hle_debug_printf(EEContext *ctx) {
         }
     }
     out[o] = 0;
-    printf("[GAME] %s%s", out, (o && out[o - 1] == '\n') ? "" : "\n");
+    printf("[GAME %u] %s%s", ee_rd32(ctx, 0x004EDB10u), out, (o && out[o - 1] == '\n') ? "" : "\n");
 }
