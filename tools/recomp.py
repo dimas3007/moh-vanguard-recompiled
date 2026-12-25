@@ -1664,6 +1664,12 @@ def emit_function(f):
             if w == 0: continue
             if "x" in fl:
                 s = " ".join(x for x in (store(u), ctx_call(w, pc), load(d)) if x)
+                # The helper works on EEContext, but a callee-saved register there still belongs to a
+                # caller: this function counts as leaving it alone (its save/restore may be gone).
+                own = (u | d) & gprs(*SAVED_GPR) & ~f.CLOB if not f.ctx_mode else 0
+                if own:
+                    s = ("{ " + " ".join(f"uint64_t s_{r} = {ctx_get(r)};" for r in bits(own)) + " " + s + " "
+                         + " ".join(f"{ctx_get(r)} = s_{r};" for r in bits(own)) + " }")
             else:
                 s = emit(w, pc, E, c, want[j])
             if not s.startswith("/*"): body.append(s)

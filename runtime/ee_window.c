@@ -22,8 +22,8 @@ static LONG CALLBACK stray_access(EXCEPTION_POINTERS *ep) {
     if (!VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return EXCEPTION_CONTINUE_SEARCH;
     static LONG logged;
     if (InterlockedIncrement(&logged) <= 50)
-        fprintf(stderr, "[MEM] stray %s at 0x%08X\n", ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
-                (unsigned)(a - g_window));
+        fprintf(stderr, "[MEM] stray %s at 0x%08X by exe+0x%llX\n", ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
+                (unsigned)(a - g_window), (unsigned long long)((uint8_t *)ep->ExceptionRecord->ExceptionAddress - (uint8_t *)GetModuleHandleA(NULL)));
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
