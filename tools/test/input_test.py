@@ -2,7 +2,7 @@
 
 python tools/test/input_test.py <iso> [part ...] [--level 1_2] [--log file] [NAME=value ...]
 
-Parts: look, actions, focus, pause, window, toggles, rebind (default: all but toggles and rebind, which
+Parts: look, actions, focus, pause, window, toggles, rebind, gamepad (default: all but the last three, which
 start the game again with other settings). NAME=value are extra environment variables.
 The window opens in the background (MOH_WINDOW_BACKGROUND=1): it takes neither the focus nor the
 pointer. Keys, buttons and wheel are posted to it as window messages; raw mouse motion cannot be posted,
@@ -320,6 +320,18 @@ def look(g):
     g.until(lambda s: not s['flags'] & AIMING)
 
 
+    # The game's own option "Invert Y Axis": byte 8 of the options record.
+    word = lambda a: int(re.findall(r'PEEK\] %08X = (\w+)' % a, g.do('peek %08X' % a))[0], 16)
+    opt = word(0x5B4290) + 0x30
+    old = word(opt)
+    g.do('poke %X %X' % (opt, old & ~0xFF | 1))
+    a = g.state('frames 2')
+    b = g.state('motion 0 100;frames 3')
+    g.state('motion 0 -100;frames 3')
+    g.do('poke %X %X' % (opt, old))
+    g.check('the option Invert Y Axis applies to the mouse', b['pitch'] - a['pitch'] > 0.1, '%+.4f' % (b['pitch'] - a['pitch']))
+
+
 def focus(g):
     g.dn('w')
     g.button('r', 1)
@@ -484,9 +496,65 @@ def rebind(g):
     g.check('space does not jump', JUMP not in g.last['given'])
 
 
+def gamepad(g):
+    """Needs build/fake_xinput.dll, see tools/test/fake_xinput.c."""
+    def pad(buttons=0, lt=0, rt=0, lx=0, ly=0, rx=0, ry=0):
+        with open(FAKE_PAD, 'w') as f:
+            f.write('%x %d %d %d %d %d %d' % (buttons, lt, rt, lx, ly, rx, ry))
+
+    def press(b):
+        pad(b)
+        g.do('frames 4')
+        pad()
+    s = g.state('frames 4')
+    press(0x4000)
+    s = g.until(lambda s: s['stance'] == '1')
+    g.check('X: crouch', s['stance'] == '1')
+    press(0x8000)
+    s = g.until(lambda s: s['stance'] == '2')
+    g.check('Y: stand up', s['stance'] == '2')
+    a = g.state('frames 4')
+    pad(ly=32767)
+    b = g.state('frames 12')
+    pad()
+    g.check('left stick: move', dist(a, b) > 0.1, '%.2f' % dist(a, b))
+    a = g.until(lambda s: 0, 2)
+    pad(rx=32767)
+    b = g.state('frames 12')
+    pad()
+    g.check('right stick: turn right', b['yaw'] < a['yaw'] - 0.05, '%.2f' % (b['yaw'] - a['yaw']))
+    pad(0x0100)
+    s = g.until(lambda s: s['flags'] & AIMING)
+    g.check('LB: aim', s['flags'] & AIMING)
+    pad()
+    s = g.until(lambda s: not s['flags'] & AIMING)
+    g.check('LB up: aim ends', not s['flags'] & AIMING)
+    pad(0x0040, ly=32767)
+    s = g.until(lambda s: s['flags'] & SPRINTING, 10)
+    g.check('left stick click: sprint', s['flags'] & SPRINTING)
+    pad()
+    gun = g.until(lambda s: 0, 2)['weapon']
+    press(0x2000)
+    s = g.until(lambda s: s['weapon'] != gun and not s['flags'] & BUSY)
+    g.check('B: weapon change', s['weapon'] != gun)
+    press(0x0010)
+    menu(g, 'Start: pause')
+    press(0x1000)
+    resumed(g, 'A: resume')
+    g.tap('c')
+    s = g.until(lambda s: s['stance'] == '1')
+    g.tap('c')
+    g.check('keyboard works beside it', s['stance'] == '1')
+    g.until(lambda s: s['stance'] == '2')
+    still(g)
+
+
+FAKE_PAD = os.path.join(ROOT, 'build', 'run', 'fake_pad.txt')
 SETTINGS = {
+    'gamepad': dict(MOH_XINPUT_DLL=os.path.join(ROOT, 'build', 'fake_xinput.dll'), MOH_FAKE_PAD=FAKE_PAD),
     'toggles': dict(MOH_AIM_TOGGLE='1', MOH_CROUCH_TOGGLE='0', MOH_SPRINT_TOGGLE='1', MOH_INVERT_Y='1', MOH_SENSITIVITY='2', MOH_AIM_SENSITIVITY='0.5'),
 }
+SEPARATE = ('toggles', 'rebind', 'gamepad')
 REBIND_INI = 'bind_forward = up   # moved\nbind_look_up = none\nbind_crouch = k\nbind_reload = none\nbind_melee = j, x\nbind_lean = none\nbind_fire = space\nbind_jump = none\n'
 
 
@@ -507,13 +575,16 @@ def main():
     if not iso:
         raise SystemExit(__doc__)
     bad = 0
-    same = [p for p in parts or ['look', 'actions', 'focus', 'pause', 'window'] if p not in ('toggles', 'rebind')]
-    for group in ([same] if same else []) + [[p] for p in parts if p in ('toggles', 'rebind')]:
+    same = [p for p in parts or ['look', 'actions', 'focus', 'pause', 'window'] if p not in SEPARATE]
+    for group in ([same] if same else []) + [[p] for p in parts if p in SEPARATE]:
         ini, old = os.path.join(ROOT, 'build', 'moh.ini'), None
         if group == ['rebind']:
             old = open(ini).read() if os.path.exists(ini) else ''
             open(ini, 'w').write(REBIND_INI)
         g = None
+        if group == ['gamepad']:
+            os.makedirs(os.path.dirname(FAKE_PAD), exist_ok=True)
+            open(FAKE_PAD, 'w').write('0 0 0 0 0 0 0')
         try:
             g = Game(iso, level, log, dict(env, **SETTINGS.get(group[0], {})))
             g.wait_play()
