@@ -94,7 +94,7 @@ Keys are bound to the actions of the game itself, not to pad buttons (`hle/input
 | Lean | X with W A S D while aiming | `bind_lean`, `aim_move` |
 | Objectives, pause | Tab, Escape | `bind_objectives`, `bind_pause` |
 | Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
-| Give the pointer back | F1 or middle button; click to return | `bind_free_mouse` |
+| Show the pointer (it is hidden while the game has the focus, in menus too) | Alt+Tab, F1 or middle button; click to return | `bind_free_mouse` |
 
 Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. In every question Enter is Yes and Escape is No. The other keys of the menus:
 

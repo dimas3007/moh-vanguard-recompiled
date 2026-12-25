@@ -203,7 +203,6 @@ static int mode(void) {
             a->hold_end = 0;
         }
         g_mouse_x = g_mouse_y = 0.0f;
-        if (!playing) g_freed = 0;
         g_question = 0;
         g_reload_end = 0;
         if (!playing) g_focus_pause = 0;
@@ -232,7 +231,7 @@ int moh_host_key(int key, int down) {
         g_presses[key]++;
         for (int k = 0; k < 6; k++) {
             if (g_act[A_FULLSCREEN].key[k] == key) ret |= HOST_FULLSCREEN;
-            if (g_act[A_FREE_MOUSE].key[k] == key && moh_input_in_gameplay()) g_freed = !g_freed;
+            if (g_act[A_FREE_MOUSE].key[k] == key) g_freed = !g_freed;
         }
     }
     g_down[key] = down != 0;
@@ -284,8 +283,12 @@ void moh_host_focus_lost(void) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-/* 1 = hide the pointer and send motion: in a level and not given back with bind_free_mouse. */
-int moh_host_capture(void) { return moh_input_in_gameplay() && !g_freed; }
+/* What the focused window does with the pointer: 0 = shows it (given back with bind_free_mouse),
+ * 1 = hides and holds it (menus, movies, loading), 2 = also sends its motion (playing). */
+int moh_host_capture(void) {
+    int playing = moh_input_in_gameplay();
+    return g_freed ? 0 : playing ? 2 : 1;
+}
 
 /* ---- Keys -> the game's actions ---- */
 
