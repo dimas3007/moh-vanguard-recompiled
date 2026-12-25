@@ -94,7 +94,7 @@ Keys are bound to the actions of the game itself, not to pad buttons (`hle/input
 | Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
 | Give the pointer back | F1 or middle button; click to return | `bind_free_mouse` |
 
-Menus: arrows, W A S D or the wheel to choose, Enter, Space or left click to accept, Escape or right click to go back. The pointer does not choose menu entries. Escape in the pause menu does nothing in the original game either; choose Resume.
+Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. The pointer does not choose menu entries.
 
 On-screen texts name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
 

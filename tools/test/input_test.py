@@ -366,6 +366,8 @@ def resumed(g, name):
     while time.time() - t < 25 and g.mode() != 'gameplay':
         time.sleep(0.2)
     g.check(name, g.mode() == 'gameplay')
+    if g.mode() != 'gameplay':
+        raise SystemExit('stuck in a menu')
 
 
 def pause(g):
@@ -375,11 +377,23 @@ def pause(g):
     g.tap('esc')
     menu(g, 'escape: pause')
     g.up('w')
+    g.do('player')
     g.do('dump ' + shot % 'pause')
+    g.tap('esc')
+    resumed(g, 'escape: game goes on')
+    s = g.state('frames 30')
+    g.check('escape did not pause again', g.mode() == 'gameplay' and s['given'] == [''], s['given'])
+    g.tap('esc')
+    menu(g, 'escape: pause again')
     # The row is Resume, Options, Restart, Quit; compare the pictures.
-    for i, k in enumerate(('right', 'd', 'a', 'enter', 'down', 'w', 'esc', 'left')):
+    for i, k in enumerate(('right', 'd', 'a', 'enter', 'down', 'w', 'esc', 'd', 'enter', 'esc', 'd', 'enter', 'esc')):
         g.tap(k)
-        g.do('frames 25;dump ' + shot % ('menu%d_%s' % (i, k)))
+        g.do('frames 25;dump ' + shot % ('menu%02d_%s' % (i, k)))
+    g.check('escape in Options and in the Restart and Quit questions goes back one page', g.mode() == 'menu')
+    g.tap('esc')
+    resumed(g, 'escape: game goes on')
+    g.tap('esc')
+    menu(g, 'escape: pause')
     g.do('player')
     g.tap('enter')
     resumed(g, 'enter on Resume: game goes on')

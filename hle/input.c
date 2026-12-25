@@ -160,6 +160,10 @@ static volatile ULONGLONG g_last_player_tick = 0;
 static volatile uint32_t g_last_player_upd = 0;
 static volatile LONG g_menu_polled = 0; /* a menu took input after the last player update */
 static volatile ULONGLONG g_movie_tick = 0;
+static uint32_t g_pause_upd = 0x80000000u; /* input update that asked for the pause menu */
+static uint32_t g_pause_player;            /* +0x20 of the player then; other once the level is gone */
+static int g_paused;                       /* the menu on screen is the pause menu or one under it */
+static volatile LONG g_question;           /* a yes/no question was put on the screen and not answered yet */
 
 int moh_input_in_gameplay(void) {
     ULONGLONG t = g_last_player_tick;
@@ -197,6 +201,8 @@ static int mode(void) {
         }
         g_mouse_x = g_mouse_y = 0.0f;
         if (!playing) g_freed = 0;
+        g_question = 0;
+        g_paused = !playing && g_updates - g_pause_upd < 60u;
     }
     return playing;
 }
@@ -490,7 +496,14 @@ void hle_input_update(EEContext *ctx) {
             give(ctx, G_LOOK_X, (int)(x > 127 ? 127 : x < -127 ? -127 : x));
             give(ctx, G_LOOK_Y, (int)(y > 127 ? 127 : y < -127 ? -127 : y));
         }
-    } else { g_want_stance = -1; g_aim_on = g_sprint_on = g_lean_on = g_zoom = g_quick = 0; }
+        if (guest_u32(ctx, ACTION_VALUE(G_PAUSE))) { /* key or gamepad */
+            g_pause_upd = g_updates;
+            g_pause_player = guest_u32(ctx, g_player + 0x20u);
+        }
+    } else {
+        if (g_paused && guest_u32(ctx, g_player + 0x20u) != g_pause_player) g_paused = 0;
+        g_want_stance = -1; g_aim_on = g_sprint_on = g_lean_on = g_zoom = g_quick = 0;
+    }
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -631,6 +644,7 @@ void hle_prompt_text(EEContext *ctx) {
     if (log < 0) log = moh_cfg_int("input_log", 0);
     const char *s = (const char *)ee_ptr(ctx, ctx->r[5].u32[0]);
     if (!s || !ctx->r[5].u32[0] || !strchr(s, '[')) return;
+    if (strstr(s, "[$CANCEL]")) g_question = 1;
     if (log) printf("[INPUT] prompt \"%s\"\n", s);
     if (!on || !g_kbm) return;
     char out[PROMPT_MAX];
@@ -748,16 +762,25 @@ static void input_log(int port, const MohPadState *s, int playing) {
            (double)s->lx, (double)s->ly, (double)s->rx, (double)s->ry);
 }
 
-/* Menu keys as pad buttons. A press lasts until the game has read it twice (or 1 s). */
+/* Menu keys as pad buttons. A press lasts until the game has read it twice (or 1 s).
+ * Back is TRIANGLE. The first page of the pause menu ignores that and goes back to the game with START.
+ * The options page ignores START, so there back is both; a question ("Are you sure you want to quit?")
+ * would close and let the START through to the first page. */
 static uint16_t menu_buttons(void) {
+    static uint16_t back = B_TRIANGLE;
     uint16_t bits = 0;
     ULONGLONG now = GetTickCount64();
     int movie = g_movie_tick && now - g_movie_tick < 500u;
     for (int i = A_MENU_FIRST; i <= A_MENU_LAST; i++) {
         Action *a = &g_act[i];
-        if (new_presses(a)) { a->hold_upd = g_updates + 2u; a->hold_end = now + 1000u; }
+        if (new_presses(a)) {
+            a->hold_upd = g_updates + 2u;
+            a->hold_end = now + 1000u;
+            if (i == A_MENU_BACK) back = movie ? B_START : g_paused && !g_question ? B_TRIANGLE | B_START : B_TRIANGLE;
+            if (i == A_MENU_BACK || i == A_MENU_ACCEPT) g_question = 0;
+        }
         if (held(a, 0) || (now < a->hold_end && (int32_t)(a->hold_upd - g_updates) >= 0))
-            bits |= movie && i == A_MENU_BACK ? B_START : a->menu_bit;
+            bits |= i == A_MENU_BACK ? back : a->menu_bit;
     }
     return bits;
 }
