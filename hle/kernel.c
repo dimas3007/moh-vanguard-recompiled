@@ -622,6 +622,29 @@ int hle_voice_request(EEContext *ctx) {
     return 1;
 }
 
+/* Player movement for one frame of $f12 VBLANKs. Gravity is added to the velocity first and the
+ * position moves by the result, so a jump falls short of the exact curve by half a frame of gravity:
+ * at 60 fps it would rise 5 cm (6 %) higher than at 30. Take the difference off the height to go to
+ * (0x1B8) once, when the player leaves the ground. The next velocity comes from the way covered, so
+ * from there on both frame rates follow the same curve. */
+void hle_player_move(EEContext *ctx) {
+    static struct { uint32_t player, flags; } last[4];
+    static unsigned next;
+    uint32_t p = ctx->r[4].u32[0], flags = ee_rd32(ctx, p + 0x200u), u;
+    float dt = ctx->f[12].f, z;
+    unsigned i = 0;
+    while (i < 4 && last[i].player != p) i++;
+    if (i == 4) { i = next++ & 3u; last[i].player = p; last[i].flags = 0; }
+    if ((last[i].flags & 4u) && !(flags & (4u | 0x2400u)) && dt < 2.0f) { /* 4: on the ground, 0x2400: no gravity */
+        u = ee_rd32(ctx, p + 0x1B8u);
+        memcpy(&z, &u, 4);
+        z -= 0.5f * 0.0054553f * (2.0f - dt) * dt; /* gravity in m per VBLANK^2 */
+        memcpy(&u, &z, 4);
+        ee_wr32(ctx, p + 0x1B8u, u);
+    }
+    last[i].flags = flags;
+}
+
 /* Test aid: calls per (function, return address), see MOH_RECOMP_COUNT in tools/recomp.py. */
 static struct { uint32_t fn, ra, n; } g_calls[8192];
 void moh_count_call(uint32_t fn, uint32_t ra) {

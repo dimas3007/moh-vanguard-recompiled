@@ -60,6 +60,8 @@ HLE_OVERRIDES = {
 
 # Host calls made on entry to a guest function, which then runs unchanged.
 ENTRY_HOOKS = {
+    # Player movement through the world for one frame (hle/kernel.c).
+    0x001E7328: "hle_player_move",
     # Frame limiter: the fps setting (hle/kernel.c).
     0x0012EC68: "hle_frame_limiter",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
