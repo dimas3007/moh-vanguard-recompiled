@@ -443,6 +443,17 @@ static int hw_memo(const GsVtx *v0, const GsVtx *v1, const GsHwSpr *s) {
     return 1;
 }
 
+/* A sprite that ends inside the last pixel of the scissor area covers that pixel on the GS. At a higher
+ * resolution the rest of it would stay open (the game's copy to the display ends at line 447.5), so the
+ * sprite goes on to the edge with the same texture steps. lim: edge in 1/16 pixels. */
+static void hw_sprite_edge(float *a, float *b, float *ta, float *tb, int32_t lim) {
+    float *hi = *a > *b ? a : b, *thi = *a > *b ? ta : tb, lo = *a > *b ? *b : *a, tlo = *a > *b ? *tb : *ta;
+    float end = (float)lim * 0.0625f;
+    if (*hi <= end - 1.0f || *hi >= end || *hi - lo < 1.0f) return;
+    *thi = tlo + (*thi - tlo) * (end - lo) / (*hi - lo);
+    *hi = end;
+}
+
 static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     uint32_t ep = gs_eff_prim();
     if (g_hw_pend.on) hw_pend_emit();
@@ -473,6 +484,10 @@ static int hw_sprite(const GsVtx *v0, const GsVtx *v1) {
     }
     s.x0 = (float)v0->x * 0.0625f; s.y0 = (float)v0->y * 0.0625f;
     s.x1 = (float)v1->x * 0.0625f; s.y1 = (float)v1->y * 0.0625f;
+    if (c->fbw >= 8u) {
+        hw_sprite_edge(&s.x0, &s.x1, &s.u0, &s.u1, (c->sc_x1 + 1) * 16);
+        hw_sprite_edge(&s.y0, &s.y1, &s.v0, &s.v1, (c->sc_y1 + 1) * 16);
+    }
     uint32_t z = v1->z > g_d.zmax ? g_d.zmax : v1->z;
     s.z = (float)z * g_hw_zscale;
     if (s.z > 1.0f) s.z = 1.0f;

@@ -13,8 +13,9 @@
 #include "gs.h"
 
 /* ---- stubs for the few runtime symbols gs.c references ---- */
-uint8_t g_ee_ram[32u * 1024u * 1024u];
-uint8_t g_ee_spr[16u * 1024u];
+static uint8_t s_ram[32u * 1024u * 1024u], s_spr[16u * 1024u];
+uint8_t *g_ee_ram = s_ram, *g_ee_spr = s_spr;
+void moh_wake_game_thread(void) {}
 void moh_fire_intc(EEContext *ctx, uint32_t cause) { (void)ctx; (void)cause; }
 void moh_fire_dmac(EEContext *ctx, uint32_t ch) { (void)ctx; (void)ch; }
 uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t a) { (void)ctx; (void)a; return 0; }

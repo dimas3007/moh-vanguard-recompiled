@@ -227,8 +227,12 @@ void hle_ws_load_bar(EEContext *ctx) {
     load_scale_y(ctx, v);
 }
 
-/* Debug: MOH_WS_LOG=1 prints the layout of each HUD element when it changes. */
+/* Entry hook of the 2D element layout 0x00291D20(element). The game gives covers of the whole screen the
+ * width 640 / X scale as an integer; the part cut off left a line open at the left edge.
+ * MOH_WS_LOG=1 prints the layout of each element when it changes. */
 void hle_ws_hud_layout(EEContext *ctx) {
+    float full = ws_on() ? 640.0f / ws_scale() : 0.0f, w = ws_on() ? rdf(ctx, ctx->r[4].u32[0] + 0x3Cu) : 0.0f;
+    if (w > 640.0f && w < full && full - w < 1.0f) wrf(ctx, ctx->r[4].u32[0] + 0x3Cu, ceilf(full));
     static int on = -1;
     if (on < 0) on = moh_cfg_int("ws_log", 0);
     if (!on) return;

@@ -41,8 +41,9 @@ void gs_priv_wr64(uint32_t phys, uint64_t val) { gs_priv_wr64_sync(phys, val); }
 #endif
 
 /* ---- stubs for the few runtime symbols gs.c references ---- */
-uint8_t g_ee_ram[32u * 1024u * 1024u];
-uint8_t g_ee_spr[16u * 1024u];
+static uint8_t s_ram[32u * 1024u * 1024u], s_spr[16u * 1024u];
+uint8_t *g_ee_ram = s_ram, *g_ee_spr = s_spr;
+void moh_wake_game_thread(void) {}
 void moh_fire_intc(EEContext *ctx, uint32_t cause) { (void)ctx; (void)cause; }
 void moh_fire_dmac(EEContext *ctx, uint32_t ch) { (void)ctx; (void)ch; }
 uint32_t ee_mmio_rd32(EEContext *ctx, uint32_t a) { (void)ctx; (void)a; return 0; }
@@ -54,7 +55,12 @@ void ee_sq_mmio(EEContext *ctx, int rt, uint32_t a) { (void)ctx; (void)rt; (void
 void ee_cop2_warn_callms(uint32_t pc) { (void)pc; }
 void ee_cop2_warn_unimpl(uint32_t pc, uint32_t w) { (void)pc; (void)w; }
 uint32_t g_vu0_ctl[32];
-int moh_input_in_gameplay(void) { return 0; }
+/* the window side of the input (render/src/input.rs) */
+int moh_host_key(int key, int down) { (void)key; (void)down; return 0; }
+void moh_host_wheel(float n) { (void)n; }
+void moh_host_motion(float dx, float dy) { (void)dx; (void)dy; }
+void moh_host_release_all(void) {}
+int moh_host_capture(void) { return 0; }
 
 static uint64_t hash64(const void *p, size_t n) {
     const uint64_t *q = (const uint64_t *)p;
