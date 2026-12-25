@@ -61,6 +61,8 @@ HLE_OVERRIDES = {
     # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
     # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
     0x00472AAC: "hle_longjmp",
+    # Makes a display current; hle/widescreen.c sets the 2D scale for the picture's shape.
+    0x0012E618: "hle_ws_set_display",
 }
 
 # Host calls made on entry to a guest function, which then runs unchanged.
@@ -87,6 +89,41 @@ ENTRY_HOOKS = {
     0x001DB5F0: "hle_player_move",
     # Text with button pictures: key names instead.
     0x00293B70: "hle_prompt_text",
+    # Widescreen (hle/widescreen.c): camera field of view.
+    0x00130880: "hle_ws_fov",
+    0x00130580: "hle_ws_perspective",
+    0x002B2F68: "hle_ws_menu_view",
+    0x00291D20: "hle_ws_hud_layout",
+    0x002B0F28: "hle_ws_menu_matrix",
+    0x002B1870: "hle_ws_menu_shape",
+    0x002B4600: "hle_ws_menu_text",
+    0x00317780: "hle_ws_movie_text",
+    0x0013AA90: "hle_ws_poly",
+}
+
+# Host calls made before the instruction at an address inside a function (not in a delay slot):
+# (hook, registers it reads, registers it may write). Guest registers live in C locals, so only the
+# registers named here are in EEContext during the call; the written ones are loaded back after it.
+MID_HOOKS = {
+    # 2D element layout: position from the screen anchor known, offset not yet added.
+    0x00291FD8: ("hle_ws_hud_anchor", "r16", ""),
+    # Scripted on-screen text: absolute X just multiplied by the 2D scale.
+    0x002505D8: ("hle_ws_script_text", "r18", ""),
+    0x002506BC: ("hle_ws_script_text", "r18", ""),
+    # Flash text: baseline offset, measured width.
+    0x002B4494: ("hle_ws_menu_text_base", "f3", "f2"),
+    0x002B454C: ("hle_ws_menu_text_width", "", "f0"),
+    # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop.
+    0x002C054C: ("hle_ws_movie_place", "r20", "f21 f22 f23 f24"),
+    # Cinematic bars: height in $s0.
+    0x002A5DC8: ("hle_ws_letterbox", "", "r16"),
+    # Sniper scope: texture coordinates of the scope picture.
+    0x0015B0DC: ("hle_ws_scope", "", "f16 f18"),
+    0x0028DC80: ("hle_ws_scope_frame", "r5 r18", ""),
+    # Loading screen: before the picture tiles, the emblem and the progress bar are drawn.
+    0x002BF290: ("hle_ws_load_picture", "r5", ""),
+    0x002BF6D4: ("hle_ws_load_emblem", "r5", ""),
+    0x002BF87C: ("hle_ws_load_bar", "r5", ""),
 }
 
 # Like ENTRY_HOOKS, but the hook returns an int: nonzero = return to the caller without running the
@@ -221,6 +258,13 @@ ARGS = gprs(*ARG_GPR) | rng(FPR + 12, FPR + 20) | bit(29)
 SAVED = gprs(*SAVED_GPR) | rng(FPR + 20, FPR + 32)
 CALLER = gprs(*CALLER_GPR) | rng(FPR, FPR + 20) | rng(HI, NREG)
 RESULTS = gprs(2, 3) | rng(FPR, FPR + 4)
+
+
+def hook_regs(names_):
+    """Mask of the registers in a MID_HOOKS string: "r16 f21"."""
+    return bit(*[int(n[1:]) + (FPR if n[0] == "f" else GPR) for n in names_.split()])
+
+
 CANDIDATES = [(n, 0) for n in SAVED_GPR + [31]] + [(n, 1) for n in range(20, 32)]
 
 
@@ -1040,6 +1084,11 @@ class Func:
                 w = W(pc)
                 br = classify_branch(w, pc)
                 self.covered.add(pc)
+                if pc in MID_HOOKS:
+                    hook, rd, wr = MID_HOOKS[pc]
+                    wr = hook_regs(wr)
+                    # what it may write is also read: it can leave the register alone
+                    b.stmts.append((pc, ("hook", hook, hook_regs(rd) | wr, wr)))
                 if not br:
                     b.stmts.append((pc, w))
                     pc += 4
@@ -1131,6 +1180,8 @@ class Func:
                         if u & (SAVED | bit(29)): st.append(("u", u))
                     elif w[0] == "jt" and w[1] != 31:
                         st.append(("u", bit(w[1])))
+                    elif w[0] == "hook":
+                        st.append(("d", w[2], w[3]))
                     continue
                 op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
                 off = s16(w & 0xFFFF)
@@ -1305,7 +1356,10 @@ class Func:
         for b in self.blocks.values():
             use = df = xs = 0
             for pc, w in b.stmts:
-                if isinstance(w, tuple):
+                if isinstance(w, tuple) and w[0] == "hook":
+                    u, d = w[2], w[3]
+                    xs |= u  # stored to EEContext for it
+                elif isinstance(w, tuple):
                     u, d = (cond_uses(w[1]) if w[0] == "cond" else bit(w[1]) & ~UNTRACKED if w[0] == "jt" else 0), 0
                 else:
                     if pc in self.drop:
@@ -1468,6 +1522,7 @@ class Program:
             for b in f.blocks.values():
                 for pc, w in b.stmts:
                     if not isinstance(w, tuple): f.all_defs |= decode(w)[1]
+                    elif w[0] == "hook": f.all_defs |= w[3]
             f.kept = SAVED | bit(29)
         self.ind_clob = IND_BASE
         self.ind_in = ARGS & ~UNTRACKED
@@ -1573,6 +1628,8 @@ def is_spin(f, b, E):
     load = False
     for pc, w in stmts:
         if isinstance(w, tuple):
+            if w[0] == "hook":
+                return False
             u, d, fl = (cond_uses(w[1]) if w[0] == "cond" else 0), 0, ""
         else:
             u, d, fl = decode(w)
@@ -1583,6 +1640,16 @@ def is_spin(f, b, E):
         df |= d
     if b.term[1] is not None: use |= cond_uses(b.term[1]) & ~df
     return load and not (use & df)
+
+
+def call_on_ctx(call, before, after, own):
+    """A host helper called with its registers in EEContext. A callee-saved register there (own) still
+    belongs to a caller: this function counts as leaving it alone (its save/restore may be gone)."""
+    s = " ".join(x for x in (before, call, after) if x)
+    if own:
+        s = ("{ " + " ".join(f"{ctype(r)} s_{r} = {ctx_get(r)};" for r in bits(own)) + " " + s + " "
+             + " ".join(f"{ctx_get(r)} = s_{r};" for r in bits(own)) + " }")
+    return s
 
 
 def emit_function(f):
@@ -1606,6 +1673,7 @@ def emit_function(f):
             if not isinstance(w, tuple) and pc not in f.drop:
                 op = w >> 26
                 if op in (0x11, 0x12, 0x31, 0x36): c = clean_after(w, c)
+            elif isinstance(w, tuple) and w[0] == "hook": c &= ~w[3]
         if b.term[0] == "call": c &= ~p.site_clob(b.term[1])
         for s in b.succ:
             n = c if s not in clean else clean[s] & c
@@ -1643,6 +1711,7 @@ def emit_function(f):
     dirty = f.defs | f.CLOB      # EEContext may be stale for these
     exit_store = f.OUT & f.CLOB & (f.all_defs | f.xstores) if not f.ctx_mode else 0
     need_jt = need_c = False
+    hooks = []
     for i, k in enumerate(f.order):
         b = f.blocks[k]
         body = []
@@ -1664,7 +1733,12 @@ def emit_function(f):
                 body.append('{ extern int printf(const char *, ...); printf("[TRACE] pc=0x%08X' % pc + "".join(f" {n}=0x%08X" for n in ("a0", "a1", "v0", "v1", "s0", "s1"))
                             + '\\n"' + "".join(f", {E.g32(n) if (loc >> n & 1) or f.ctx_mode else '0u'}" for n in (4, 5, 2, 3, 16, 17)) + "); }")
             if isinstance(w, tuple):
-                if w[0] == "ra": body.append(f"ctx->r[31].u64[0] = 0x{w[1]:08X}u;")
+                if w[0] == "hook":
+                    own = w[2] & SAVED & ~f.CLOB if not f.ctx_mode else 0
+                    hooks.append(w[1])
+                    body.append(call_on_ctx(f"{w[1]}(ctx);", store(w[2]), load(w[3]), own))
+                    c &= ~w[3]
+                elif w[0] == "ra": body.append(f"ctx->r[31].u64[0] = 0x{w[1]:08X}u;")
                 elif w[0] == "jt":
                     need_jt = True
                     body.append(f"_jt = {E.g32(w[1])};")
@@ -1678,13 +1752,8 @@ def emit_function(f):
             u, d, fl = decode(w)
             if w == 0: continue
             if "x" in fl:
-                s = " ".join(x for x in (store(u), ctx_call(w, pc), load(d)) if x)
-                # The helper works on EEContext, but a callee-saved register there still belongs to a
-                # caller: this function counts as leaving it alone (its save/restore may be gone).
                 own = (u | d) & gprs(*SAVED_GPR) & ~f.CLOB if not f.ctx_mode else 0
-                if own:
-                    s = ("{ " + " ".join(f"uint64_t s_{r} = {ctx_get(r)};" for r in bits(own)) + " " + s + " "
-                         + " ".join(f"{ctx_get(r)} = s_{r};" for r in bits(own)) + " }")
+                s = call_on_ctx(ctx_call(w, pc), store(u), load(d), own)
             else:
                 s = emit(w, pc, E, c, want[j])
             if not s.startswith("/*"): body.append(s)
@@ -1746,6 +1815,7 @@ def emit_function(f):
     lines = []
     skip = f.addr in SKIP_HOOKS
     if f.hook: lines.append(f"{'int' if skip else 'void'} {f.hook}(EEContext *ctx);")
+    lines += [f"void {h}(EEContext *ctx);" for h in dict.fromkeys(hooks)]
     lines.append(f"void {f.name}(EEContext *restrict ctx) {{")
     if f.addr in COUNT_FUNCS: lines.append(f"    {{ void moh_count_call(uint32_t, uint32_t); moh_count_call(0x{f.addr:08X}u, ctx->r[31].u32[0]); }}")
     if f.hook: lines.append(f"    if ({f.hook}(ctx)) return;" if skip else f"    {f.hook}(ctx);")
@@ -1893,6 +1963,10 @@ def main():
         if m and int(m.group(1)) >= num_chunks:
             os.remove(os.path.join(OUT_DIR, name))
     dropped = sum(len(f.drop) for f in prog.funcs.values())
+    missing = set(MID_HOOKS) - {pc for f in prog.funcs.values() if not f.hle for b in f.blocks.values()
+                                for pc, w in b.stmts if isinstance(w, tuple) and w[0] == "hook"}
+    if missing:
+        sys.exit("MID_HOOKS not reached: " + ", ".join(f"0x{a:08X}" for a in sorted(missing)))
     print(f"  {dropped:,} register saves/restores removed, {spins} wait loops, {len(thunks)} thunks")
 
     # 3. Sorted indirect-call dispatch table

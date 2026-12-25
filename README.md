@@ -149,6 +149,8 @@ In `moh.ini` next to the exe (`name = value`), or as environment variables `MOH_
 | `vsync` | `1`, `0` | |
 | `backend` | `auto`, `vulkan`, `dx12`, `gdi` | graphics API; `gdi` uses no GPU at all (software renderer), which is also what happens when no GPU API starts |
 
+Picture shape and field of view: settings `aspect` (default `16:9`) and `fov` (`1.0`), see `docs/WIDESCREEN.md`.
+
 ## Controls (Mouse & Keyboard)
 - **W / A / S / D**: Move (Left Analog Stick)
 - **Mouse Motion**: Look / Aim (Right Analog Stick + raw delta accumulator)
