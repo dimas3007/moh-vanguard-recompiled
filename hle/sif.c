@@ -32,14 +32,8 @@ static inline uint8_t clamp_stick(float v) {
 /* Called at 100 Hz from kernel tick thread to inject live PC Keyboard + Mouse FPS controls
  * into DualShock 2 PADMAN DMA buffers (both double-buffered 128-byte slots). */
 void hle_pad_refresh(EEContext *ctx) {
-    MohPadState st;
-    moh_input_merge(&st);
-    uint16_t raw_btns = st.buttons;
-    uint16_t btns = (uint16_t)(~raw_btns);
-    uint8_t  lx_b = clamp_stick(st.lx);
-    uint8_t  ly_b = clamp_stick(st.ly);
-    uint8_t  rx_b = clamp_stick(st.rx);
-    uint8_t  ry_b = clamp_stick(st.ry);
+    MohPadState pads[2];
+    moh_input_merge(&pads[0], &pads[1]);
 
     for (int port = 0; port < 2; port++) {
         uint32_t addr = g_pad_dma_buf[port];
@@ -60,33 +54,19 @@ void hle_pad_refresh(EEContext *ctx) {
             uint8_t *pb = base + slot * 128;
             pb[0] = 0x00; /* ok */
             pb[1] = 0x79; /* DualShock 2 analog + pressure mode */
-            if (port == 0) {
-                uint16_t raw_b = raw_btns;
-                pb[2] = (uint8_t)(btns & 0xFFu);
-                pb[3] = (uint8_t)(btns >> 8);
-                pb[4] = rx_b;
-                pb[5] = ry_b;
-                pb[6] = lx_b;
-                pb[7] = ly_b;
-                /* DualShock 2 analog pressure bytes (mode 0x79) */
-                pb[8]  = (raw_b & (1u << 5))  ? 0xFFu : 0x00u; /* D-pad Right */
-                pb[9]  = (raw_b & (1u << 7))  ? 0xFFu : 0x00u; /* D-pad Left */
-                pb[10] = (raw_b & (1u << 4))  ? 0xFFu : 0x00u; /* D-pad Up */
-                pb[11] = (raw_b & (1u << 6))  ? 0xFFu : 0x00u; /* D-pad Down */
-                pb[12] = (raw_b & (1u << 12)) ? 0xFFu : 0x00u; /* Triangle */
-                pb[13] = (raw_b & (1u << 13)) ? 0xFFu : 0x00u; /* Circle */
-                pb[14] = (raw_b & (1u << 14)) ? 0xFFu : 0x00u; /* Cross */
-                pb[15] = (raw_b & (1u << 15)) ? 0xFFu : 0x00u; /* Square */
-                pb[16] = (raw_b & (1u << 10)) ? 0xFFu : 0x00u; /* L1 */
-                pb[17] = (raw_b & (1u << 11)) ? 0xFFu : 0x00u; /* R1 */
-                pb[18] = (raw_b & (1u << 8))  ? 0xFFu : 0x00u; /* L2 */
-                pb[19] = (raw_b & (1u << 9))  ? 0xFFu : 0x00u; /* R2 */
-            } else {
-                pb[2] = 0xFF; pb[3] = 0xFF;
-                pb[4] = 0x80; pb[5] = 0x80;
-                pb[6] = 0x80; pb[7] = 0x80;
-                memset(pb + 8, 0, 12);
-            }
+            const MohPadState *st = &pads[port];
+            uint16_t raw = st->buttons;
+            uint16_t btns = (uint16_t)(~raw);
+            pb[2] = (uint8_t)(btns & 0xFFu);
+            pb[3] = (uint8_t)(btns >> 8);
+            pb[4] = clamp_stick(st->rx);
+            pb[5] = clamp_stick(st->ry);
+            pb[6] = clamp_stick(st->lx);
+            pb[7] = clamp_stick(st->ly);
+            /* DualShock 2 analog pressure bytes (mode 0x79): D-pad right, left, up, down,
+             * triangle, circle, cross, square, L1, R1, L2, R2 */
+            static const uint8_t press_bit[12] = { 5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9 };
+            for (int i = 0; i < 12; i++) pb[8 + i] = (raw >> press_bit[i]) & 1u ? 0xFFu : 0x00u;
             /* Sony SDK 2.8.0 pad_dma_buf exact layout (verified from scePadRead/InfoMode/GetState):
              * +80: modeTable[0]=4 (Digital), modeTable[1]=7 (DualShock 2)
              * +88: frame counter (compared by get_pad_dma_buf to pick newest slot)
@@ -248,7 +228,10 @@ void hle_sceSifCheckStatRpc(EEContext *ctx) {
  * The real one queues SIF DMA for its own thread, which notifies SNDDRV with SIF command 0
  * (type 1: SPU2 RAM via an IOP bounce buffer and sceSdVoiceTrans; type 4: IOP RAM) and waits
  * for SNDDRV's acknowledgement. Here the data lands synchronously: memtype 8 = SPU2 RAM (sound
- * banks), 0x100 = IOP RAM. The handle stays 0 and hle_snd_dma_complete reports it done. */
+ * banks), 0x100 = IOP RAM. The 64-bit handle is {id, queue entry}: the id is (t0 << 24) | a
+ * counter from 0x005B27E0 (1..0xFFFFFF), as in the original, and entry 0 means "already done"
+ * (0x0036E3E8). The id must be above 0: the asynchronous bank loader (0x0036FC50) treats a
+ * smaller one as not transferred yet and waits forever. */
 void hle_snd_dma_enqueue(EEContext *ctx) {
     uint32_t type = ctx->r[4].u32[0], src = ctx->r[5].u32[0], dst = ctx->r[6].u32[0];
     int32_t size = (int32_t)ctx->r[7].u32[0];
@@ -267,7 +250,10 @@ void hle_snd_dma_enqueue(EEContext *ctx) {
             if (warn++ < 8) printf("[SND] unhandled transfer type=0x%X src=0x%08X dst=0x%08X size=0x%X\n", type, src, dst, (uint32_t)size);
         }
     }
-    ctx->r[2].u64[0] = 0;
+    uint32_t n = ee_rd32(ctx, 0x005B27E0u);
+    if (n == 0u) n = 1u;
+    ee_wr32(ctx, 0x005B27E0u, n + 1u > 0xFFFFFFu ? 1u : n + 1u);
+    ctx->r[2].u64[0] = (uint64_t)((ctx->r[8].u32[0] << 24) | n);
 }
 
 void hle_snd_dma_complete(EEContext *ctx) {

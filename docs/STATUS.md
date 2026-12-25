@@ -78,6 +78,67 @@ They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
 5. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
    the copies inside the `.VIV` archives, so this is expected, not missing data.
 
+## Levels
+
+`DATA/GAME.XML` on the disc lists them. `MOH_START_LEVEL=<name>` (test aid) makes the game boot
+into one of them: it replaces `startLevel="1_99"` (the menu shell) while GAME.XML is read; the
+rest is the game's own loading code. There is no profile then. All results below are from headless
+runs with scripted input and looking at frame dumps.
+
+| Level | Operation | Result |
+|---|---|---|
+| 1_1 | Husky | Also started from the menu: story text, plane, jump, landing, walk to the boat house, fire, reload, damage, pause, Quit to the title. No objective completed |
+| 1_2 | Husky | Loads and renders. Combat, damage, aim, weapon change, crouch, melee, reload, pause |
+| 1_4 | Market Garden | Loads and renders |
+| 1_5 | Market Garden | Loads and renders. Combat, death, restart |
+| 1_6 | Market Garden | Loads and renders. Death, restart |
+| 1_7 | Neptune | Loads. Seen up to the glider cutscene only |
+| 1_8, 1_9 | Neptune | Load and render |
+| 1_10, 1_11 | Varsity | Load and render |
+| 1_12 | Varsity | Ending cutscene, loads and renders |
+| 2_1 | multiplayer | Loads; the game reports that controller 1-B is missing |
+| 2_3 | multiplayer | Loads and renders, then a null virtual call at `0x0040D23C` (in `fn_0040D1C8`) when the player walks. Seen with a direct start only, which has no player setup; open |
+| 2_2, 2_4 - 2_6 | multiplayer | Not tested with the current build |
+
+3_1 and 5_8 are in the list but not on the disc. No missing geometry or textures were seen in the
+single-player levels. No level was played to its end, so the change from one level to the next
+is not verified.
+
+Suspicious pixels in 1_1, checked and correct: the white patches in the plane windows are the
+searchlight beams (64x64 texture, four blended layers over the sky, seen through the openings), and
+the black wedges beside the hands under the chute are the parachute risers (1_4 shows the same
+straps in daylight).
+
+The game's debug text (`MOH_GAME_LOG=1`) reports `ALLOCATION FAILURE ... Pool (PlaybackTask)` in
+bursts in 1_1, 1_6 and 1_12: its animation pool is full for a moment. No visible effect was
+found; whether the console does the same is unknown.
+
+## Input and window
+
+- `hle/input.c` merges keyboard, mouse and XInput gamepads into the two pad buffers. README has the
+  key table. Gameplay is detected at the game's own player input update (`0x001EE670`); the mouse is
+  added to the player's view angle (`0x001DBB58`, `0x001DBEB0`), not sent through the stick curve.
+- `MOH_INPUT_LOG=1` prints each change of a pad buffer. `MOH_XINPUT_DLL=<dll>` loads another XInput:
+  `tools/test/fake_xinput.c` reads its state from the text file `MOH_FAKE_PAD`.
+  `MOH_WINDOW_BACKGROUND=1` opens the window without taking focus or the cursor.
+- Closing the window stops the guest after a pending memory card write and exits with code 0.
+
+## Fixes behind the levels
+
+- Sound transfers returned handle 0. The asynchronous bank loader (`0x0036FC50`) waits for a handle
+  above 0, so it never finished: effects were missing and the main loop refused to leave a level
+  (Quit hung on LOADING). Handles are now a counter.
+- The effect bank load was stubbed out, which left the mixer with null effect plugins and
+  crashed two multiplayer levels. The game's own code runs now.
+- `iWakeupThread` lost the wakeup when the alarm expired between `SetAlarm` and `SleepThread` (see
+  `hle_iWakeupThread` in `hle/kernel.c`). `MOH_SYSCALL_STATS=1` counts these as `self_wakes`.
+- Open: once, after New Profile and OK, the memory card save job did not start and the keyboard
+  screen stayed. The threads were not asleep in that snapshot, so the lost wakeup does not
+  explain it for certain. It did not come back in three later runs of the same steps.
+
+Other test aids: `MOH_CRASH_RAM=<file>` writes guest RAM on a crash; script commands `poke` and
+`mouse`.
+
 ## VU0
 
 - Macro mode (`runtime/ee_cop2.h`, arithmetic shared with the micro-mode interpreter in

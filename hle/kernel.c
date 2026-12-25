@@ -403,6 +403,7 @@ static void moh_idle_pump(EEContext *ctx) { moh_deliver_interrupts(ctx, 1); }
 
 /* MOH_SYSCALL_STATS: one line every 10 s with the time spent idle (all threads blocked) and
  * the interrupts delivered in that window. */
+static unsigned g_self_wakes = 0; /* wakeups of the thread the alarm interrupted, see hle_iWakeupThread */
 static uint64_t g_idle_ms = 0, g_idle_us = 0, g_polls = 0;
 static volatile LONG64 g_timer_ticks;
 static void moh_periodic_stats(void) {
@@ -413,13 +414,13 @@ static void moh_periodic_stats(void) {
     uint64_t now = GetTickCount64();
     if (last_ms == 0) { last_ms = now; return; }
     if (now - last_ms < 10000u) return;
-    printf("[KSTAT] %llums: idle=%llums ticks=%llu polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X t1mode=0x%X t1comp=0x%X\n",
+    printf("[KSTAT] %llums: idle=%llums ticks=%llu polls=%llu pump_vb=%llu c2=%llu c3=%llu c9=%llu c10=%llu cur_tid=%d t0=0x%04X t1mode=0x%X t1comp=0x%X self_wakes=%u\n",
            (unsigned long long)(now - last_ms), (unsigned long long)(g_idle_ms - last_idle),
            (unsigned long long)((uint64_t)g_timer_ticks - last_ticks), (unsigned long long)(g_polls - last_polls), (unsigned long long)(g_pump_vblanks - last_vb),
            (unsigned long long)(g_intc_fired[2] - last_fired[2]), (unsigned long long)(g_intc_fired[3] - last_fired[3]),
            (unsigned long long)(g_intc_fired[9] - last_fired[9]), (unsigned long long)(g_intc_fired[10] - last_fired[10]),
            g_cur_tid, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000000u) & 0xFFFFu : 0u,
-           g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000810u) : 0u, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000820u) : 0u);
+           g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000810u) : 0u, g_main_ctx ? ee_mmio_rd32(g_main_ctx, 0x10000820u) : 0u, g_self_wakes);
     last_ms = now; last_idle = g_idle_ms; last_polls = g_polls; last_ticks = (uint64_t)g_timer_ticks; last_vb = g_pump_vblanks;
     memcpy(last_fired, g_intc_fired, sizeof(last_fired));
 }
@@ -1239,6 +1240,22 @@ void moh_break(EEContext *ctx, uint32_t pc, uint32_t code) {
 void hle_InitSys(EEContext *ctx) {
     (void)ctx;
     printf("[HLE] _InitSys (0x004A0208) bypassed (native PC kernel HLE active)\n");
+}
+
+/* libkernel's iWakeupThread (0x0049BF18) and iRotateThreadReadyQueue (0x0049BFB0). The PS2 kernel
+ * refuses iWakeupThread on the interrupted thread, so libkernel passes that case to a helper
+ * thread created by _InitSys. _InitSys is bypassed here, and without the helper the wrapper
+ * returned -1: when the alarm of THREAD_yieldticks (0x00355860) expired between its SetAlarm and
+ * SleepThread, the wakeup was lost and the thread slept forever. moh_syscall counts a wakeup of
+ * the running thread, so the raw system calls do what the helper would. */
+void hle_iWakeupThread(EEContext *ctx) {
+    if ((int)ctx->r[4].u32[0] == g_cur_tid && !g_in_idle) g_self_wakes++;
+    ctx->r[3].s64[0] = -0x34;
+    moh_syscall(ctx, 0x0049BF18u);
+}
+void hle_iRotateThreadReadyQueue(EEContext *ctx) {
+    ctx->r[3].s64[0] = -0x2C;
+    moh_syscall(ctx, 0x0049BFB0u);
 }
 
 /* setjmp/longjmp bridge (see tools/recomp.py SETJMP_FUNCS). Each recompiled `jal setjmp` site
