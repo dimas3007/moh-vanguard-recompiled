@@ -1056,6 +1056,12 @@ impl Hw {
     fn evict(&mut self) {
         let f = self.frame;
         if f % 64 == 0 { self.refs.retain(|_, r| r.used + 240 > f); }
+        // Textures of the last screen, movie or level: gone after ten seconds without use.
+        if f % 64 == 32 && self.tex_bytes > 64 << 20 {
+            let mut freed = 0;
+            self.contents.retain(|_, c| { let keep = c.used + 600 > f; if !keep { freed += c.bytes; } keep });
+            self.tex_bytes -= freed;
+        }
         const BUDGET: usize = 384 << 20;
         if self.tex_bytes > BUDGET {
             let mut v: Vec<(u64, u64, usize)> = self.contents.iter().filter(|(_, c)| c.used + 2 < f).map(|(k, c)| (c.used, *k, c.bytes)).collect();

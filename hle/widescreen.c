@@ -30,7 +30,7 @@ static float g_aspect = 0.0f, g_fov = 1.0f;
 
 static void ws_init(void) {
     if (g_aspect != 0.0f) return;
-    const char *s = moh_cfg_str("aspect", "16:9"), *c = strchr(s, ':');
+    const char *s = moh_cfg_str("aspect", "16:9"), *c = strpbrk(s, ":/");
     float a = (float)atof(s), b = c ? (float)atof(c + 1) : 1.0f, f = moh_cfg_float("fov", 1.0f);
     a = b > 0.0f ? a / b : 0.0f;
     if (!(a > 0.0f)) a = 16.0f / 9.0f;
@@ -313,7 +313,7 @@ static void menu_cover(EEContext *ctx, uint32_t model) {
     float w = hi[0] - lo[0], shown = 640.0f / ws_scale(), k[2] = { 1.0f, 1.0f };
     if (hi[1] - lo[1] < 440.0f || fabsf(lo[0] + hi[0] - STAGE_W) > 40.0f) return;
     if (w > 630.0f && w < 720.0f) k[0] = k[1] = 1.0f / ws_scale();
-    else if (w > 840.0f && w < shown + 8.0f) k[0] = (shown + 8.0f) / w;
+    else if (w >= 720.0f && w < shown + 8.0f) k[0] = (shown + 8.0f) / w;
     else return;
     for (uint32_t c = 0; c < 2u; c++) {
         float mid = c ? STAGE_H * 0.5f : STAGE_W * 0.5f;

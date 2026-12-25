@@ -123,6 +123,8 @@ static float g_wheel;
 static int g_freed, g_kbm = 1;        /* pointer given back by the player; last used device */
 static volatile uint32_t g_updates;   /* game input updates so far */
 static float g_sens, g_aim_sens;
+static int g_pause_unfocused, g_focus_pause; /* setting; the window lost the focus while playing */
+static ULONGLONG g_reload_end;               /* ask for the reload until then */
 static int g_invert, g_aim_toggle, g_crouch_toggle, g_sprint_toggle, g_aim_move, g_grenade_quick;
 static INIT_ONCE g_cfg_once = INIT_ONCE_STATIC_INIT;
 
@@ -150,6 +152,7 @@ static BOOL CALLBACK load_config(PINIT_ONCE o, PVOID p, PVOID *c) {
     g_sprint_toggle = moh_cfg_int("sprint_toggle", 0);
     g_aim_move = moh_cfg_int("aim_move", 1);
     g_grenade_quick = moh_cfg_int("grenade_quick", 1);
+    g_pause_unfocused = moh_cfg_int("pause_unfocused", 1);
     return TRUE;
 }
 static void config(void) { InitOnceExecuteOnce(&g_cfg_once, load_config, NULL, NULL); }
@@ -202,6 +205,8 @@ static int mode(void) {
         g_mouse_x = g_mouse_y = 0.0f;
         if (!playing) g_freed = 0;
         g_question = 0;
+        g_reload_end = 0;
+        if (!playing) g_focus_pause = 0;
         g_paused = !playing && g_updates - g_pause_upd < 60u;
     }
     return playing;
@@ -268,6 +273,14 @@ void moh_host_release_all(void) {
         g_act[i].hold_end = 0;
     }
     g_mouse_x = g_mouse_y = g_wheel = 0.0f;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+/* The player went to another window: pause the level. */
+void moh_host_focus_lost(void) {
+    config();
+    AcquireSRWLockExclusive(&g_lock);
+    g_focus_pause = g_pause_unfocused && moh_input_in_gameplay();
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -424,7 +437,14 @@ static void gameplay_actions(EEContext *ctx) {
     }
     if (run) give(ctx, G_SPRINT, 1);
     if (aim) { give(ctx, G_AIM, 255); give(ctx, G_RISER_L, 255); }
-    if (level(A_FIRE, 0, &h)) { give(ctx, G_FIRE, 1); give(ctx, G_RISER_R, 255); }
+    /* The game drops a reload while the trigger is down and just after a shot. So the key counts for
+     * 300 ms, and the trigger is let go meanwhile. */
+    ULONGLONG now = GetTickCount64();
+    if (hit(A_RELOAD)) g_reload_end = now + 300u;
+    int reload = now < g_reload_end, fire = level(A_FIRE, 0, &h);
+    if (h) { g_reload_end = 0; reload = 0; } /* a new press on the trigger wins */
+    if (reload) give(ctx, G_RELOAD, 1);
+    else if (fire) { give(ctx, G_FIRE, 1); give(ctx, G_RISER_R, 255); }
     g_lean_on = level(A_LEAN, 0, &h);
 
     /* Stance. The game has "up" (which jumps when standing) and "down", one step at a time. */
@@ -449,7 +469,6 @@ static void gameplay_actions(EEContext *ctx) {
         g_stance_gap = 2;
     }
 
-    if (hit(A_RELOAD)) give(ctx, G_RELOAD, 1);
     int use = level(A_USE, 0, &h);
     if (h) { give(ctx, G_USE, 1); give(ctx, G_LEAVE, 1); }
     if (use) give(ctx, G_USE_HELD, 255);
@@ -470,6 +489,7 @@ static void gameplay_actions(EEContext *ctx) {
     if (next) give(ctx, G_WEAPON, 1);
 
     int menu = hit(A_PAUSE);
+    if (g_focus_pause) { menu = 1; g_focus_pause = 0; }
     if (hit(A_OBJECTIVES)) menu = 1; /* the pause menu opens on the objectives */
     if (menu) give(ctx, G_PAUSE, 1);
 }
@@ -761,12 +781,37 @@ static void input_log(int port, const MohPadState *s, int playing) {
            (double)s->lx, (double)s->ly, (double)s->rx, (double)s->ry);
 }
 
+/* Some questions of the front end are answered with X = No and circle = Yes. There Enter is Yes and Escape
+ * No too, as in all the others. hle/menu_keys.c reports such a question for every frame that shows it. */
+static volatile ULONGLONG g_circle_yes;
+void moh_menu_circle_yes(void) { g_circle_yes = GetTickCount64(); }
+static int circle_yes(void) { return g_circle_yes && GetTickCount64() - g_circle_yes < 250u; }
+
+static uint16_t menu_bit(int action) {
+    if (circle_yes()) {
+        if (action == A_MENU_ACCEPT) return B_CIRCLE;
+        if (action == A_MENU_BACK) return B_CROSS;
+    }
+    return g_act[action].menu_bit;
+}
+
+/* Name of the key that stands for a pad button in the menus; NULL if there is none or a gamepad is used. */
+const char *moh_menu_key_label(uint16_t button) {
+    static int on = -1;
+    config();
+    if (on < 0) on = moh_cfg_int("key_prompts", 1);
+    if (!on || !g_kbm) return NULL;
+    for (int i = A_MENU_ACCEPT; i <= A_MENU_LAST; i++)
+        if (menu_bit(i) == button && g_act[i].key[0]) return key_label(g_act[i].key[0]);
+    return NULL;
+}
+
 /* Menu keys as pad buttons. A press lasts until the game has read it twice (or 1 s).
  * Back is TRIANGLE. The first page of the pause menu ignores that and goes back to the game with START.
  * The options page ignores START, so there back is both; a question ("Are you sure you want to quit?")
  * would close and let the START through to the first page. */
 static uint16_t menu_buttons(void) {
-    static uint16_t back = B_TRIANGLE;
+    static uint16_t bit[A_COUNT]; /* the button a key was pressed for, until it is let go */
     uint16_t bits = 0;
     ULONGLONG now = GetTickCount64();
     int movie = g_movie_tick && now - g_movie_tick < 500u;
@@ -775,11 +820,13 @@ static uint16_t menu_buttons(void) {
         if (new_presses(a)) {
             a->hold_upd = g_updates + 2u;
             a->hold_end = now + 1000u;
-            if (i == A_MENU_BACK) back = movie ? B_START : g_paused && !g_question ? B_TRIANGLE | B_START : B_TRIANGLE;
+            bit[i] = menu_bit(i);
+            if (i == A_MENU_BACK && movie) bit[i] = B_START;
+            else if (i == A_MENU_BACK && g_paused && !g_question) bit[i] |= B_START;
             if (i == A_MENU_BACK || i == A_MENU_ACCEPT) g_question = 0;
         }
         if (held(a, 0) || (now < a->hold_end && (int32_t)(a->hold_upd - g_updates) >= 0))
-            bits |= i == A_MENU_BACK ? back : a->menu_bit;
+            bits |= bit[i] ? bit[i] : a->menu_bit;
     }
     return bits;
 }
@@ -828,7 +875,7 @@ int moh_input_script(EEContext *ctx, const char *line) {
         if (strcmp(b, "down") != 0) moh_host_key(k, 0);
     } else if (strcmp(cmd, "wheel") == 0) moh_host_wheel((float)atof(a));
     else if (strcmp(cmd, "motion") == 0) moh_host_motion((float)atof(a), (float)atof(b));
-    else if (strcmp(cmd, "focuslost") == 0) moh_host_release_all();
+    else if (strcmp(cmd, "focuslost") == 0) { moh_host_release_all(); moh_host_focus_lost(); }
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;
         printf("[PLAYER] given=");

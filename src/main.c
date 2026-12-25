@@ -604,6 +604,13 @@ static void resolve_default_paths(char *elf_out, size_t elf_sz, char *iso_out, s
     }
 }
 
+/* A start error: on the console, and in a message box unless a script or a test runs the game. */
+static void boot_message(const char *msg, const char *title) {
+    const char *test = getenv("MOH_WINDOW_BACKGROUND");
+    fprintf(stderr, "[BOOT] %s\n", msg);
+    if (!g_script_path && !(test && *test == '1')) MessageBoxA(NULL, msg, title, MB_ICONERROR | MB_OK);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -645,7 +652,7 @@ int main(int argc, char **argv) {
     if (iso_mount(iso_path) != 0 && !headless) {
         char msg[512];
         snprintf(msg, sizeof(msg), "Gagal membuka ISO:\n%s\n\nPastikan file 'Medal of Honor - Vanguard (USA).iso' tersedia.", iso_path);
-        MessageBoxA(NULL, msg, "MOH Vanguard Recomp - ISO Error", MB_ICONERROR | MB_OK);
+        boot_message(msg, "MOH Vanguard Recomp - ISO Error");
     }
 
     EEContext ctx;
@@ -663,7 +670,7 @@ int main(int argc, char **argv) {
         if (!headless) {
             char msg[512];
             snprintf(msg, sizeof(msg), "Gagal membuka ELF:\n%s\n\nJalankan 'python tools/extract_iso.py' terlebih dahulu.", elf_path);
-            MessageBoxA(NULL, msg, "MOH Vanguard Recomp - Boot Error", MB_ICONERROR | MB_OK);
+            boot_message(msg, "MOH Vanguard Recomp - Boot Error");
         }
         return 1;
     }

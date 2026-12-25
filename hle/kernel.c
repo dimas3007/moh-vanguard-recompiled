@@ -323,6 +323,7 @@ uint64_t moh_vblank_index(void) {
 static int g_limiter_swap;
 uint64_t moh_vsint_cleared(void) {
     uint64_t n = moh_vblank_index(), delivered = g_pump_vblanks + g_vb_dropped;
+    if (g_limiter_swap == 2) return n - 1u; /* the limiter waited for a tick between two VBLANKs: swap now */
     if (g_limiter_swap && delivered && n >= delivered) n = delivered - 1u;
     g_limiter_swap = 0;
     return n;
@@ -604,11 +605,14 @@ void moh_spin_wait(EEContext *ctx) {
     if (g_moh_irq_pending || moh_until_next_event() == 0) moh_irq_poll(ctx);
 }
 
-/* ---- Frame rate setting: fps = 30 | 60 | display (moh.ini, MOH_FPS) ----
+/* ---- Frame rate setting: fps = 30 | 60 .. 360 | display (moh.ini, MOH_FPS) ----
  * The frame limiter (0x0012EC68) waits until 0x4EDB34 VBLANKs have passed since the last frame
  * and returns how many did; that number times 0x4EDB14 is the frame's time step (0x4F0458, in
- * 1/60 s), which the whole simulation is scaled by. The game asks for 2 (30 fps). */
+ * 1/60 s), which the whole simulation is scaled by. The game asks for 2 (30 fps).
+ * Above 60 the main loop's limiter counts shorter ticks, g_fine_rate of them per VBLANK, and 0x4EDB14
+ * is 1 / g_fine_rate. Interrupts, sound and movies stay on the 59.94 Hz VBLANK. */
 int g_moh_fps = -1;
+static double g_fine_rate = 0.0;      /* ticks per VBLANK, 0 = frames count VBLANKs */
 static uint32_t g_frame30;    /* number of the current 1/30 s step ... */
 static int g_new_step30 = 1;  /* ... and whether this frame is the first one in it */
 
@@ -673,6 +677,54 @@ void moh_dump_calls(const char *path) {
     memset(g_calls, 0, sizeof(g_calls));
 }
 
+#define LAST_FRAME_VB 0x004EDAE0u /* VBLANK count at the end of the limiter */
+#define VB_COUNT      0x004EDB10u
+#define DT_SCALE      0x004EDB14u
+
+static LONGLONG fine_ticks(void) {
+    return (LONGLONG)((double)moh_clock_now() * 60000.0 / 1001.0 * g_fine_rate / (double)g_qpf.QuadPart);
+}
+
+/* Main loop: wait for the next tick here and set the VBLANK count of the last frame so that the limiter
+ * finds the ticks passed since then and does not wait itself. */
+static void fine_limiter(EEContext *ctx) {
+    static LONGLONG done;      /* ticks the game has been given so far */
+    static uint32_t base;      /* count written at the last frame */
+    float scale = (float)(1.0 / g_fine_rate);
+    uint32_t bits;
+    memcpy(&bits, &scale, 4);
+    ee_wr32(ctx, DT_SCALE, bits);
+    if (!g_qpf.QuadPart) return;
+    int32_t given = (int32_t)(ee_rd32(ctx, LAST_FRAME_VB) - base); /* a VBLANK in between may have added one */
+    LONGLONG now = fine_ticks(), most = (LONGLONG)(MOH_VB_CATCHUP_PERIODS * g_fine_rate);
+    done += given;
+    if (given <= 0 || given > most + 60 || now - done > most || now < done - 60) done = now - 1; /* after a load or a long stall */
+    while ((now = fine_ticks()) <= done) {
+        LONGLONG due = (LONGLONG)((double)(done + 1) * (double)g_qpf.QuadPart * 1001.0 / 60000.0 / g_fine_rate) + 1 - moh_clock_now();
+        LONGLONG next = moh_until_next_event();
+        if (due > 0) moh_wait_ticks(due < next ? due : next);
+        if (g_moh_irq_pending || moh_until_next_event() == 0) moh_irq_poll(ctx);
+    }
+    base = ee_rd32(ctx, VB_COUNT) - (uint32_t)(now - done);
+    ee_wr32(ctx, LAST_FRAME_VB, base);
+    g_limiter_swap = 2;
+}
+
+/* Entry hook of the buffer swap 0x003250D0($a0 = display state): it waits until the VBLANK handler has
+ * counted +0x12C up to the swap interval at +0x130. The limiter has already waited for the tick. */
+void hle_buffer_swap(EEContext *ctx) {
+    uint32_t s = ctx->r[4].u32[0];
+    if (g_limiter_swap == 2) ee_wr32(ctx, s + 0x12Cu, ee_rd32(ctx, s + 0x130u));
+}
+
+/* fps = display: refresh rate of the main screen. */
+static int display_rate(void) {
+    DEVMODEA m;
+    memset(&m, 0, sizeof(m));
+    m.dmSize = sizeof(m);
+    return EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &m) && m.dmDisplayFrequency > 1 ? (int)m.dmDisplayFrequency : 60;
+}
+
 void hle_frame_limiter(EEContext *ctx) {
     g_limiter_swap = 1;
     static float steps;
@@ -688,14 +740,16 @@ void hle_frame_limiter(EEContext *ctx) {
         if (steps < 0) steps = 0;
     }
     if (fps < 0) {
-        const char *v = moh_cfg_str("FPS", "60");
-        fps = !_stricmp(v, "display") ? 60 : atoi(v);
-        if (fps != 30) fps = 60;
+        const char *v = moh_cfg_str("fps", "display");
+        fps = !_stricmp(v, "display") ? display_rate() : atoi(v);
+        fps = fps == 30 ? 30 : fps < 60 ? 60 : fps > 360 ? 360 : fps;
+        if (fps > 61) g_fine_rate = fps * 1.001 / 60.0;
         g_moh_fps = fps;
         printf("[KERNEL] frame rate: %d\n", fps);
     }
     uint32_t want = ee_rd32(ctx, 0x004EDB34u);
     if (want == (fps == 30 ? 1u : 2u)) ee_wr32(ctx, 0x004EDB34u, fps == 30 ? 2u : 1u);
+    if (g_fine_rate > 0.0 && ctx->r[31].u32[0] == 0x0027E91Cu) fine_limiter(ctx);
 }
 
 static VOID WINAPI moh_fiber_entry(LPVOID param) {

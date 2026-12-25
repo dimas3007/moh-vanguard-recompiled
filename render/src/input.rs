@@ -11,6 +11,7 @@ extern "C" {
     fn moh_host_wheel(notches: f32);
     fn moh_host_motion(dx: f32, dy: f32);
     fn moh_host_release_all();
+    fn moh_host_focus_lost();
     fn moh_host_capture() -> i32;
     fn moh_cfg_int(name: *const std::ffi::c_char, def: i32) -> i32;
 }
@@ -74,6 +75,7 @@ impl WindowInput {
     /// Once, after the window was made.
     pub fn attach(&mut self, win: &Window) {
         win.set_title(TITLE);
+        if background_test() { show_inactive(win); }
         if unsafe { moh_cfg_int(c"fullscreen".as_ptr(), 0) } != 0 && !background_test() {
             win.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -118,6 +120,7 @@ impl WindowInput {
     pub fn window_event(&mut self, win: &Window, event: &WindowEvent) {
         match event {
             WindowEvent::Focused(true) => {
+                if background_test() { println!("[WINDOW] the background window was activated"); }
                 self.focused = true;
                 self.focus_time = Instant::now();
             }
@@ -125,7 +128,7 @@ impl WindowInput {
                 // Key-up events go to the other window from now on.
                 self.focused = false;
                 self.alt = false;
-                unsafe { moh_host_release_all() }
+                unsafe { moh_host_release_all(); moh_host_focus_lost() }
                 self.set_capture(win, false);
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -163,6 +166,28 @@ impl WindowInput {
             }
             _ => {}
         }
+    }
+}
+
+/// Tests: show the window below the others, with the style that Windows never activates by itself, for
+/// example when the program in front closes.
+fn show_inactive(win: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(h: isize, i: i32) -> isize;
+        fn SetWindowLongPtrW(h: isize, i: i32, v: isize) -> isize;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32;
+    }
+    let Ok(RawWindowHandle::Win32(h)) = win.window_handle().map(|h| h.as_raw()) else { return win.set_visible(true) };
+    let h = h.hwnd.get();
+    const EXSTYLE: i32 = -20;
+    const NOACTIVATE: isize = 0x0800_0000;
+    const BOTTOM: isize = 1;
+    const NOSIZE_NOMOVE_NOACTIVATE_SHOW: u32 = 0x1 | 0x2 | 0x10 | 0x40;
+    unsafe {
+        SetWindowLongPtrW(h, EXSTYLE, GetWindowLongPtrW(h, EXSTYLE) | NOACTIVATE);
+        SetWindowPos(h, BOTTOM, 0, 0, 0, 0, NOSIZE_NOMOVE_NOACTIVATE_SHOW);
     }
 }
 

@@ -3,21 +3,19 @@
 
 /* PC input for Medal of Honor: Vanguard.
  *
- * The window (render/src/lib.rs) and the --script driver fill g_moh_fps_input. hle/input.c adds
- * an XInput gamepad and turns mouse motion into right-stick deflection. hle/sif.c writes the
- * merged state into the PADMAN buffers as a DualShock 2 in port 1; a second gamepad is port 2.
+ * The window (render/src/input.rs) reports keys, wheel and raw mouse motion to hle/input.c, which writes
+ * the bound actions into the game and adds the motion to the view angles. g_moh_fps_input is the pad of
+ * the --script driver. hle/input.c merges it with the menu keys and an XInput gamepad, and hle/sif.c
+ * writes the result into the PADMAN buffers as a DualShock 2 in port 1; a second gamepad is port 2.
  */
 typedef struct MohFpsInput {
     /* Raw mouse motion since the last player input update (counts) */
     float mouse_dx;
     float mouse_dy;
-    float sensitivity_hip;   /* reserved */
-    float sensitivity_ads;   /* reserved */
-    int   raw_aim_active;    /* reserved */
 
     /* Digital DualShock 2 bitmask (active-low on PS2, active-high here before inversion) */
     uint16_t pad_buttons;
-    /* Analog sticks in [-1.0, 1.0] (WASD -> left stick; arrow keys -> right stick) */
+    /* Analog sticks in [-1.0, 1.0] */
     float lx, ly;
     float rx, ry;
 } MohFpsInput;

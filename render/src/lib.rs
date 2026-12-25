@@ -17,9 +17,6 @@ use winit::window::{Window, WindowId};
 pub struct MohFpsInput {
     pub mouse_dx: f32,
     pub mouse_dy: f32,
-    pub sensitivity_hip: f32,
-    pub sensitivity_ads: f32,
-    pub raw_aim_active: i32,
     pub pad_buttons: u16,
     pub lx: f32,
     pub ly: f32,
@@ -50,6 +47,7 @@ impl ApplicationHandler for MohApp {
                 .filter(|&(w, h): &(u32, u32)| (320..=16384).contains(&w) && (180..=16384).contains(&h)).unwrap_or((1600, 900));
             let attrs = Window::default_attributes()
                 .with_active(!background_test())
+                .with_visible(!background_test())
                 .with_inner_size(PhysicalSize::new(w, h));
             let win = Arc::new(event_loop.create_window(attrs).expect("create_window"));
             self.input.attach(&win);

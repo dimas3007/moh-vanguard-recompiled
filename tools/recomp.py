@@ -71,6 +71,7 @@ ENTRY_HOOKS = {
     0x001E7328: "hle_player_jump",
     # Frame limiter: the fps setting (hle/kernel.c).
     0x0012EC68: "hle_frame_limiter",
+    0x003250D0: "hle_buffer_swap",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
     # The host uses it to capture the mouse and to hand over one frame of mouse motion.
     0x001EE670: "hle_player_input_tick",
@@ -95,8 +96,7 @@ ENTRY_HOOKS = {
     0x002B2F68: "hle_ws_menu_view",
     0x00291D20: "hle_ws_hud_layout",
     0x002B0F28: "hle_ws_menu_matrix",
-    0x002B1870: "hle_ws_menu_shape",
-    0x002B4600: "hle_ws_menu_text",
+    0x002B4600: "hle_menu_text", # and key names (hle/menu_keys.c)
     0x00317780: "hle_ws_movie_text",
     0x0013AA90: "hle_ws_poly",
 }
@@ -131,6 +131,8 @@ MID_HOOKS = {
 SKIP_HOOKS = {
     # A soldier wants to say something; many callers ask on every frame (hle/kernel.c).
     0x00231770: "hle_voice_request",
+    # Flash menus: draw one shape. Button pictures become key names (hle/menu_keys.c).
+    0x002B1870: "hle_menu_shape",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest

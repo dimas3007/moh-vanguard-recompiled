@@ -57,10 +57,9 @@ fn fit(w: u32, h: u32, aspect: f32) -> [f32; 4] {
 
 /// Setting aspect: "16:9" or "1.778", limited to 4:3 .. 2.4.
 fn parse_aspect() -> f32 {
-    let s = gpu::cfg("aspect", "16:9");
-    let num = |t: &str| t.trim().parse::<f32>().ok();
-    let v = match s.split_once(':') { Some((a, b)) => num(a).zip(num(b)).map(|(a, b)| a / b), None => num(&s) };
-    v.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(16.0 / 9.0).clamp(4.0 / 3.0, 2.4)
+    // hle/widescreen.c reads the setting, for the game and for the window
+    extern "C" { fn moh_aspect() -> f32; }
+    unsafe { moh_aspect() }
 }
 
 /// Draws one frame into any target view.
