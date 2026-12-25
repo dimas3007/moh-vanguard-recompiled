@@ -184,7 +184,14 @@ static void load_scale_y(EEContext *ctx, uint32_t v) {
     float mid = LOAD_BAR_Y * rdf(ctx, SCALE_Y);
     for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 0xCu, mid + (rdf(ctx, v + i * 0x18u + 0xCu) - mid) / ws_scale());
 }
-void hle_ws_load_picture(EEContext *ctx) { if (ws_on()) load_scale_y(ctx, ctx->r[5].u32[0]); }
+/* Vertex +4 = texture V. The enlarged tiles (224 rows) stay half a row inside, or the filter mixes in the
+ * unused row below the picture. */
+void hle_ws_load_picture(EEContext *ctx) {
+    if (!ws_on()) return;
+    uint32_t v = ctx->r[5].u32[0];
+    load_scale_y(ctx, v);
+    for (uint32_t i = 0; i < 4u; i++) wrf(ctx, v + i * 0x18u + 4u, (0.5f + rdf(ctx, v + i * 0x18u + 4u) * 223.0f) / 224.0f);
+}
 
 void hle_ws_load_emblem(EEContext *ctx) {
     if (!ws_on()) return;
