@@ -320,7 +320,8 @@ uint64_t moh_vblank_index(void) {
  * between happen at an exact guest time, so runs with different frame rates can be compared. */
 static uint32_t g_gameplay_frames;       /* frames with a player in control (hle_player_input_tick) */
 uint32_t g_gameplay_player;              /* that player's guest address */
-void moh_gameplay_frame(uint32_t player) { g_gameplay_frames++; g_gameplay_player = player; }
+uint64_t moh_vblanks(uint64_t *dropped) { *dropped = g_vb_dropped; return g_pump_vblanks; }
+void moh_gameplay_frame(uint32_t player) { gs_async_note_input(); g_gameplay_frames++; g_gameplay_player = player; }
 static volatile LONG64 g_script_vb = 0;  /* VBLANK to stop at, 0 = none, -1 = first gameplay frame */
 static uint64_t g_script_vb_last;
 static HANDLE g_script_reached, g_script_go;

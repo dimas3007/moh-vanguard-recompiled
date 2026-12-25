@@ -88,6 +88,46 @@ static void note_wait(LONGLONG t0) {
     g_waits++;
 }
 
+/* Frame pacing: the time between finished frames and from reading the input to the finished frame. */
+static LONGLONG g_input_time, g_flip_input[8];
+static uint32_t g_flip_issued, g_flip_done;
+static float g_pace_ms[4096], g_lat_ms[4096];
+static _Atomic uint32_t g_pace_n;
+
+void gs_async_note_input(void) { g_input_time = qpc(); }
+
+static void note_flip_done(void) {
+    static LONGLONG last;
+    LONGLONG now = qpc(), in = g_flip_input[g_flip_done++ & 7u];
+    uint32_t n = atomic_load(&g_pace_n);
+    if (last && n < 4096u) {
+        g_pace_ms[n] = (float)((double)(now - last) * 1000.0 / (double)g_qpf);
+        g_lat_ms[n] = in ? (float)((double)(now - in) * 1000.0 / (double)g_qpf) : 0.0f;
+        atomic_store(&g_pace_n, n + 1u);
+    }
+    last = now;
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+/* Print the percentiles since the last call and start over. */
+void gs_async_pace_report(void) {
+    static float t[2][4096];
+    uint32_t n = atomic_load(&g_pace_n);
+    memcpy(t[0], g_pace_ms, n * sizeof(float));
+    memcpy(t[1], g_lat_ms, n * sizeof(float));
+    atomic_store(&g_pace_n, 0);
+    if (!n) return;
+    for (int k = 0; k < 2; k++) {
+        qsort(t[k], n, sizeof(float), cmp_float);
+        printf("[PERF] %s ms: p5 %.1f  p50 %.1f  p95 %.1f  p99 %.1f  max %.1f (%u frames)\n", k ? "input to finished frame" : "frame interval",
+               t[k][n / 20], t[k][n / 2], t[k][n * 19u / 20], t[k][n * 99u / 100], t[k][n - 1], n);
+    }
+}
+
 static void fifo_notify_waiters(Fifo *q) {
     if (!atomic_load(&q->waiters)) return;
     AcquireSRWLockExclusive(&q->lock);
@@ -151,6 +191,7 @@ static void gs_consume(const GqHdr *h) {
         default:
             gs_priv_wr64_sync(h->phys, h->val);
             if (h->phys == 0x12000090u) {
+                note_flip_done();
                 atomic_fetch_sub(&g_flips, 1);
                 fifo_notify_waiters(&g_gsq);
             }
@@ -253,6 +294,7 @@ static void ee_push(uint32_t type, const uint8_t *data, uint32_t qwc, uint32_t p
             note_wait(t0);
         }
         atomic_fetch_add(&g_flips, 1);
+        g_flip_input[g_flip_issued++ & 7u] = g_input_time;
     }
     fifo_push(q, type, data, qwc, phys, 0, val);
 }

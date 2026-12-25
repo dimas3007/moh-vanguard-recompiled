@@ -394,6 +394,13 @@ static DWORD WINAPI script_driver(LPVOID param) {
                 printf("[PERF] flips=%u (%.2f/s), cpu-ms/flip: game %.1f, VU1 %.1f, GS %.1f, raster workers %.1f\n",
                        df, df * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
                        (double)(cpu - last_cpu) / n, (vu_ms - last_vu) / n, (gs_ms - last_gs) / n, (wk_ms - last_wk) / n);
+                gs_async_pace_report();
+                extern uint64_t moh_vblanks(uint64_t *dropped);
+                static uint64_t last_vb, last_drop;
+                uint64_t drop, vb = moh_vblanks(&drop);
+                printf("[PERF] VBLANKs %.2f/s, dropped %llu\n", (double)(vb - last_vb) * 1000.0 / (double)((wall - last_wall) ? (wall - last_wall) : 1),
+                       (unsigned long long)(drop - last_drop));
+                last_vb = vb; last_drop = drop;
             }
             last_cpu = cpu; last_kicks = kicks; last_wall = wall; last_gs_wait = gs_wait; last_gs_waits = gs_waits;
             last_flips = flips; last_gs = gs_ms; last_vu = vu_ms; last_wk = wk_ms;
