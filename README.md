@@ -9,15 +9,15 @@ Static MIPS R5900 -> C11 recompiler and native Windows x64 runtime for **Medal o
 | Subsystem | Files | Description |
 |---|---|---|
 | **ISO Extractor** | `tools/extract_iso.py` | Extracts `SYSTEM.CNF`, `MOH5RDVD.ELF`, `EAGLRM.O`, `SNDDRV.IRX`, `GAME.CFG`, `VERSION.XML` from the user's ISO into `build/extracted/`. |
-| **ELF Analyzer** | `tools/analyze_elf.py` | Partitions `MOH5RDVD.ELF` (4.08 MB `.text`, 1,019,420 MIPS R5900 instructions) into **19,725 functions** with branch-span protection, vtable/callback discovery, and 154 Sony SDK 2.8.0 syscall stubs. |
-| **Static Recompiler** | `tools/recomp.py` | Translates all 19,725 MIPS R5900 functions into 50 chunked C11 translation units (`build/generated/recomp_000.c`..`049.c`) + binary-search indirect dispatcher (`recomp_table.c`). |
-| **EE CPU + MMI + VU0 Runtime** | `runtime/ee_ctx.h`, `ee_mem.c`, `ee_ops.c` | 32 MB guest EE RAM + 16 KB Scratchpad, unaligned loads/stores, EE hardware timers T0–T3 (`QueryPerformanceCounter`), DMAC Ch1/Ch2, VU0 macro vector/matrix ops, and 128-bit MMI SIMD ops. |
-| **EE Kernel & Multithreading HLE** | `hle/kernel.c` | Cooperative Windows Fiber scheduler (`CreateThread`/`StartThread`/`SleepThread`/`SetAlarm`/`CreateSema`/`WaitSema`/`SignalSema`), INTC/DMAC dispatch, and 100 Hz Timer 1 + VBlank + EAGL VBlank tick thread. |
-| **IOP / SIF / ISO9660 / Audio HLE** | `hle/iso9660.c`, `hle/sif.c` | Direct ISO9660 reader (324 files indexed), PS2 SDK 2.8.0 `FILEIO` (`0x80000001`), `CDVD`, `IOPHEAP`, `LOADFILE`, `MTAPMAN`, `MCSERV`, `PADMAN`, and EA Sound 9 `SNDDRV` (`0x00534E44`) HLE. |
-| **VIF1 + VU1 + GS Pipeline** | `gs/vif1.c`, `gs/vu1.c`, `gs/gs.c` | Full VIF1 DMA chain + `UNPACK`/`MPG`/`DIRECT`/`MSCAL` decoder, 16 KB VU1 microcode interpreter with `XGKICK`, and 4 MB VRAM GS rasterizer (`TEX0_1` PSMCT32/16/PSMT8/PSMT4 + CLUT, `UV`/`ST`, 32-bit Z-buffer, `ALPHA_1` blending, barycentric triangles). |
-| **Native GPU Presenter & FPS Input** | `render/src/lib.rs`, `hle/input.c` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with keyboard and mouse input. `hle/input.c` adds XInput gamepads and direct mouse look. |
-| **Hardware GS renderer** | `gs/gs_hw_front.h`, `render/src/gs_hw.rs`, `render/src/gs_hw.wgsl` | Default in window mode: draws the GS primitives on the GPU at window resolution with MSAA and anisotropic filtering. The software rasterizer in `gs/gs.c` is the reference and the fallback. |
-| **Window, Presenter & FPS Input** | `render/src/lib.rs`, `render/src/present.rs`, `hle/input_fps.h` | Rust `wgpu 24` + `winit 0.30` static library (`libmoh_render.a`) presenting on **Vulkan / Direct3D 12** with live 100 Hz PC **Mouse & Keyboard** FPS controls (`WASD`, mouse look, LMB/RMB, Space/R/E/Esc/Enter). |
+| **ELF Analyzer** | `tools/analyze_elf.py` | Splits the 4.08 MB `.text` of `MOH5RDVD.ELF` into functions and finds callbacks, vtables and the Sony SDK stubs. |
+| **Static Recompiler** | `tools/recomp.py` | Translates 21,012 MIPS R5900 functions to C11 in 53 files under `build/generated/`. Guest registers are C locals; a whole-program analysis decides what goes through the CPU context at each call. |
+| **EE CPU + MMI + VU0 Runtime** | `runtime/`, `gs/vu0.c` | 32 MB guest RAM and scratchpad, timers, DMAC, 128-bit MMI, FPU and VU0 macro and micro mode. |
+| **EE Kernel HLE** | `hle/kernel.c` | Guest threads on Windows fibers, semaphores, alarms, INTC/DMAC dispatch, VBLANK clock, `fps` setting. |
+| **IOP / SIF / Disc / Audio HLE** | `hle/iso9660.c`, `hle/sif.c`, `hle/memcard.c`, `hle/` | Reads the ISO directly; file, CD, memory card, pad and EA `SNDDRV` sound services. |
+| **VIF1 + VU1 + GS** | `gs/vif1.c`, `gs/vu1_jit.c`, `gs/vu1.c`, `gs/gs.c`, `gs/gs_async.c` | VU1 programs are compiled to x86-64 at run time. VU1 and the GS have a thread each. `gs/gs.c` is the software rasterizer (AVX2, several threads): the reference and the fallback. |
+| **Hardware GS renderer** | `gs/gs_hw_front.h`, `render/src/gs_hw.rs`, `gs_hw.wgsl` | Default in window mode: draws the GS primitives on the GPU at window resolution, with MSAA and anisotropic filtering. See `docs/GS_HW.md`. |
+| **Window and input** | `render/src/lib.rs`, `present.rs`, `input.rs`, `hle/input.c` | Rust static library (`wgpu`, `winit`) on Vulkan or Direct3D 12. Mouse and keyboard drive the actions of the game itself; XInput gamepads drive the emulated pad. |
+| **Widescreen** | `hle/widescreen.c` | Wider camera, HUD, menus and scope for 16:9 and 21:9. See `docs/WIDESCREEN.md`. |
 
 ## Building & Running (Windows x64)
 
@@ -50,7 +50,7 @@ $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$(rustc --print sysroot)\lib\r
 python tools\extract_iso.py
 python tools\analyze_elf.py
 python tools\recomp.py
-python tools\build.py
+python tools\build.py   # MOH_JOBS=3 limits it to three compile jobs
 ```
 
 ### Step 3: Run
@@ -102,11 +102,34 @@ On-screen texts name the bound key while the keyboard or mouse is in use and sho
 
 ### Settings: `moh.ini`
 
-The window build writes `moh.ini` next to the exe on its first start, with every setting and its default as a comment. Take the `#` away to change one. A key list looks like `bind_melee = f, v, mouse4`. The environment variable `MOH_<NAME>` (for example `MOH_SENSITIVITY`) wins over the file.
+The window build writes `moh.ini` next to the exe on its first start, with every setting and its default as a comment. Take the `#` away to change one. The environment variable `MOH_<NAME>` (for example `MOH_FPS=30`) wins over the file.
 
-At `sensitivity = 1` one mouse count turns 0.0012 radian (0.069 degrees) in both directions, whatever the frame rate, times the look speed option of the game and, when aiming, times the zoom.
+| Setting | Default | Values and meaning |
+|---|---|---|
+| `renderer` | `hw` | `hw` = graphics card, `sw` = software rasterizer at 640x448 |
+| `scale` | `window` | internal resolution: the picture size in the window, or `1` to `8` times 640x448 |
+| `aspect` | `16:9` | picture shape, from `4:3` to `21:9`; wider shows more at the sides; bars fill the rest of the window |
+| `fov` | `1.0` | field of view, times the game's own (`0.6` to `1.6`); above about 1.2 the cut end of the weapon shows |
+| `aa` | `4` | MSAA samples: `off`, `2`, `4`, `8` |
+| `anisotropy` | `8` | `1` to `16`; `1` = bilinear without mipmaps, as on the PS2 |
+| `fps` | `60` | `60`, `30` (as on the PS2) or `display` (60 for now); the game speed stays the same |
+| `vsync` | `1` | `0` = do not wait for the screen |
+| `window_size` | `1600x900` | picture area of the window at start |
+| `fullscreen` | `0` | `1` = start in full screen |
+| `backend` | `auto` | `vulkan`, `dx12`, or `gdi` (no GPU, software renderer; also used when no GPU API starts) |
+| `sensitivity`, `aim_sensitivity` | `1.0` | mouse speed; one mouse count turns 0.0012 radian (0.069 degrees) at any frame rate, times the look speed option of the game and, when aiming, times the zoom |
+| `invert_y` | `0` | `1` = mouse forward looks down |
+| `aim_toggle`, `sprint_toggle` | `0` | `1` = press instead of hold |
+| `crouch_toggle` | `1` | `0` = hold to crouch |
+| `aim_move` | `1` | walk while aiming; `0` = the movement keys lean, as on the PS2 |
+| `grenade_quick` | `1` | one key takes, aims and throws a grenade; `0` = the key takes it, fire throws it |
+| `key_prompts` | `1` | texts name your keys; `0` = PS2 buttons |
+| `pad_triggers`, `pad_player` | `0`, `1` | see "Gamepads and two players" |
+| `bind_<action>` | see above | a key list such as `bind_melee = f, v, mouse4`, or `none` |
 
-Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games elsewhere, `MOH_AUDIO_DEVICE=0` turns the sound off, `MOH_FMV=0` skips the movies.
+If a level does not reach 60 fps, try `scale = 2` and `aa = 2` when the graphics card is the limit. When the processor is the limit, `fps = 30` gives an even frame rate.
+
+Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games elsewhere, `MOH_AUDIO_DEVICE=0` turns the sound off, `MOH_AUDIO_WAV=<file>` records it, `MOH_FMV=0` skips the movies.
 
 ### Gamepads and two players
 
@@ -134,33 +157,4 @@ Multiplayer is split screen and starts with two or more players. Two gamepads ar
 
 `python tools/test/input_test.py <iso>` runs the game in such a background window, posts key, button and wheel messages to it and checks the player state for every action. Name parts to run only those: `look actions focus pause window`, and `toggles rebind gamepad`, which start the game again with other settings.
 
-Test aids (start level, scripts, logs) are described in `docs/STATUS.md`.
-### Graphics settings
-In `moh.ini` next to the exe (`name = value`), or as environment variables `MOH_<NAME>`:
-
-| Setting | Values (default first) | Meaning |
-|---|---|---|
-| `renderer` | `hw`, `sw` | GPU renderer, or the software rasterizer (640x448) |
-| `scale` | `window`, `1` .. `8` | internal resolution: the picture size in the window, or a multiple of 640x448 |
-| `aa` | `4`, `2`, `8`, `off` | MSAA samples of the 3D scene (as far as the GPU supports them) |
-| `anisotropy` | `8`, `1` .. `16` | anisotropic filtering with generated mipmaps; `1` = plain bilinear without mipmaps as on the PS2 |
-| `aspect` | `16:9`, `21:9`, `4:3`, a number | the finished frame is stretched to this shape, bars fill the rest of the window |
-| `window_size` | `1600x900`, `<w>x<h>` | picture area of the window at start |
-| `vsync` | `1`, `0` | |
-| `backend` | `auto`, `vulkan`, `dx12`, `gdi` | graphics API; `gdi` uses no GPU at all (software renderer), which is also what happens when no GPU API starts |
-
-Picture shape and field of view: settings `aspect` (default `16:9`) and `fov` (`1.0`), see `docs/WIDESCREEN.md`.
-
-## Controls (Mouse & Keyboard)
-- **W / A / S / D**: Move (Left Analog Stick)
-- **Mouse Motion**: Look / Aim (Right Analog Stick + raw delta accumulator)
-- **Left Click / Right Click**: Fire (`R1`) / Aim Down Sights (`L1`)
-- **Space / R / E / C**: Jump (`Cross`) / Reload (`Square`) / Use (`Triangle`) / Crouch (`Circle`)
-- **Enter / Esc**: `Start` / `Select`
-
-## Settings
-Put `name = value` lines in `moh.ini` next to the exe, or set `MOH_<NAME>` in the environment.
-
-- `fps`: `60` (default), `30` (the original frame rate) or `display` (60 for now). The game runs at the same
-  speed at each value, also when the PC cannot hold it.
-Other test aids (start level, logs) are described in `docs/STATUS.md`.
+Other test aids (start level, logs, replays) are described in `docs/STATUS.md`.

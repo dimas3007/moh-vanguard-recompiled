@@ -1,114 +1,101 @@
-# Status (2026-12-24: level 1_1 renders and is controllable)
+# Status (2026-12-25: single-player levels play in a 1080p 16:9 window at up to 60 fps)
 
 ## What runs
 
-Boot, EA logo and title movies, "PRESS ANY BUTTON", profile creation and loading on the
-emulated memory card, the main menu, difficulty select, the level 1_1 loading screens (clean
-story text), and level 1_1 itself: the "July 10, 1943 / Somewhere off the coast of Sicily"
-captions, then in-game tutorial prompts ("Press .. to Flare Chute", "Press .. to Change
-Weapons") and the pause menu (MISSION OBJECTIVES). The old level-entry crash (null call at
-`ra=0x004173EC`, a Lua error thrown without a setjmp frame) is fixed by the setjmp/longjmp bridge;
-a 10-minute in-level run ends cleanly. Music and UI/level sound render through the emulated
-SNDDRV (check with `MOH_AUDIO_WAV=<file>`).
+Boot, logo and title movies with sound, profile creation, saving and loading, the main menu, the briefing
+movie and level 1_1 from the menu to the ground. The other single-player levels were started directly
+(see "Levels"). In window mode the GPU draws the picture (1920x1080 in the tests), mouse and keyboard
+drive the game's own actions, and the camera, HUD and menus are made for 16:9.
 
-Reproduce headless with a script (see `src/main.c`, `--script`), for example
-`tools/test/tolevel_mc_new.txt` with an empty `MOH_MEMCARD_DIR` (see "Memory card" below).
-Script commands: `wait`, `frames`, `press`, `hold`, `release`, `stick`, `pad`, `peek`, `dump`,
-`dumpfb`, `memdump`, `state`, `perf`, `prof`, `live`, `exit`.
+No level has been played to its end, so the change from one level to the next is not verified.
 
-## Fixed
+## Speed
 
-- `0x00358750` "unmapped indirect call target" when starting the campaign. The analyzer split
-  functions one instruction late when GCC scheduled an instruction (here `lui`) before
-  `addiu $sp,$sp,-N`. `tools/analyze_elf.py` step 5 now starts a function at the first non-nop
-  instruction after `jr $ra` + delay slot, unless a branch spans it (+1,223 functions, 20,948 in
-  all). Splitting is safe: a function that runs off its end tail-calls the next one.
-- `tools/extra_entries.txt`: hex addresses of entries found at runtime, added by the analyzer.
-- The dispatcher's FATAL now prints all GPRs and 128 bytes at a0/s0-s7, and writes `crash.log`.
+Window mode, hardware renderer (Vulkan, GTX 1650), 1920x1080, 16:9, 4x MSAA, 8x anisotropy, `fps = 60`. CPU ms
+per frame and thread, from the script command `perf`; encoder and GPU ms from `hwstats`. All runs were at
+idle priority while the PC was in use; "host" is the CPU load of the whole machine, the game included.
 
-## Memory card
+| Scene | fps | Game | VU1 | GS | Encoder | GPU | Host |
+|---|---|---|---|---|---|---|---|
+| Main menu | 59.1 | | 0.6 | 2.1 | | | |
+| 1_1 plane | 59.4 - 59.8 | 3.7 - 4.0 | 4.2 - 5.8 | 4.2 - 5.5 | | | 26 - 44 % |
+| 1_1 beach | 55.8 - 58.9 | 6.7 - 7.3 | 8.6 - 10.2 | 13.7 - 15.3 | | | 45 - 68 % |
+| 1_1 beach, busier host | 44.3 - 47.7 | | 9.8 - 11.1 | 16.0 - 18.4 | 9.7 | 5.6 | 62 - 73 % |
+| 1_2, standing at the start | 45.2 | 10.9 | 11.9 | 20.6 | 10.7 | 5.9 | 52 - 66 % |
+| 1_2, moving and firing | 54.8 | 7.2 | 7.4 | 12.9 | | | 52 - 66 % |
+| 1_2, busier host | 20.8 - 40.1 | 9.2 - 14.7 | 9.7 - 14.1 | 15.8 - 26.9 | 13.9 | 6.5 | 83 - 97 % |
+| 1_5 | 56.1 - 58.3 | 4.4 - 5.0 | 6.2 - 6.3 | 8.8 - 9.5 | 5.6 | 5.1 | 73 - 83 % |
+| 1_11 | 58.0 - 58.4 | 5.6 | 8.1 - 8.7 | 13.8 - 13.9 | 6.2 | 5.2 | 45 - 55 % |
 
-`hle/memcard.c` emulates MCSERV (SIF RPC server `0x80000400`) for the game's libmc
-(`0x004AE2A0`..`0x004AF550`): init (`0xFE`), getInfo, open/mkdir, close, seek, read, write,
-flush, chdir, getDir, setFileInfo, delete and format. Slot 1 holds a formatted 8 MB PS2 card
-stored as plain files in `<exe dir>/memcard/slot0/` (override the parent folder with
-`MOH_MEMCARD_DIR`); slot 2 is empty. A profile save writes
-`BASLUS-21597<name>/{iconlist.ico, icon.sys, BASLUS-21597<name>}`.
+The GS thread (parsing, batching, texture hashing) is the slowest stage: in the heaviest scenes it comes
+close to the 16.7 ms of a 60 fps frame, so a busy host drops frames there. The GPU has room. Input to
+finished frame is about 15 ms (median) at 60 fps and 32 to 39 ms when frames are missed.
+With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 
-In the profile dialogs ("Do you want to save your profile?") the highlighted option is confirmed
-with CROSS; the CIRCLE=Yes rule only holds for dialogs that show button icons. When the host is
-loaded, hold buttons longer (`press cross 1000`): a 200 ms press can fall between game frames.
+## Open points
 
-The boot flow depends on the card folder, so the old `tomenuF.txt` / `tolevel.txt` no longer fit.
-Use the memcard scripts with a per-run `MOH_MEMCARD_DIR`:
-
-- `tools/test/tomenu_mc_new.txt` / `tolevel_mc_new.txt`: empty card folder. Creates the default
-  profile ("Keegan"), saves it, then main menu (and Single Player, Veteran, level 1_1).
-- `tools/test/tomenu_mc_load.txt` / `tolevel_mc_load.txt`: card that already holds that profile.
-  Loads it, then main menu (and level 1_1).
-
-They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
-
-## Open blockers
-
-1. (Fixed) No 3D world in level 1_1. The game's "set identity matrix" helper `0x004B0EB0` (about
-   270 call sites) reads a constant matrix from VU0 data memory with `vlqi`; the recompiler's
-   COP2 code ignored VU0 memory, so every such matrix held stale registers and all geometry was
-   far off screen. See "VU0" below. The same fix removes the stale captions and overlapping story
-   paragraphs, because the world now overwrites the back buffer.
-2. (Fixed) Pause menu overlay staying on screen, missing prompt glyphs, overlapping loading
-   paragraphs: all were the uncleared back buffer of blocker 1.
-3. Speed. VIF1/VU1 and the GS run on their own threads (`gs/gs_async.c`), the rasterizer uses bands, and
-   VU1 programs are recompiled (see "VU1 recompiler"). CPU time of the VU1 thread per frame in level 1_1,
-   interpreter -> recompiler: plane 56 -> 5 ms, standing on the ground 124 -> 10 ms, walking 136 -> 13 ms.
-   The game thread is no longer the slowest stage; see "Speed and frame rate" below.
-   Movies are on by default (`MOH_FMV=0` skips them) and play at 30 fps with sound. The old
-   coloured speckle was a bit-reversed coded block pattern in the IPU's BDEC (residual blocks
-   landed in the wrong place). Check with `MOH_IPU_DUMP=<file>.rgb` and `tools/moviecmp.py`:
-   logo, title, attract loop and husIntro match ffmpeg within rounding (max difference 5 of 255).
-4. Level audio clips (peaks at 32765) and has gaps under heavy host load. In an idle level run
-   (no input) the music stream stops after about 335 s of audio time, only sparse key-on
-   sounds follow, and from about 495 s the output is digital silence. The IOP side stays alive
-   (`MOH_AUDIO_LOG=1`: about 94 sound ticks/s, every tick answered, no timeouts, no drops); the
-   game simply stops issuing key-ons and set-switch commands. Probably game state (the player
-   stays in the parachute drop, with no world), not the audio pipeline; not confirmed.
-5. `host0:*.big` opens fail (`fd=-1`). These files are not on the disc; the game falls back to
-   the copies inside the `.VIV` archives, so this is expected, not missing data.
+- 60 fps is not held in the heaviest scenes when the PC is busy (table above). On an idle PC it was not measured.
+- `fps = display` means 60: the engine steps in whole VBLANKs of 59.94 Hz. Higher rates need frames in
+  between those steps.
+- Not tested with real devices: mouse motion through the raw input of the window (the test enters it one
+  call later), an XInput pad, a window that really has the focus in full screen.
+- The button pictures at the bottom of full-screen menus (Select, Back) are images and stay PS2 buttons. The
+  pointer does not choose menu entries.
+- Split screen was not looked at with widescreen or the new input. 2_3 crashed in an earlier build with a
+  null virtual call at `0x0040D23C` (in `fn_0040D1C8`) when the player walks after a direct start.
+- One window test before the merge (branch r4/wide) held the foreground for 25 s in spite of
+  `MOH_WINDOW_BACKGROUND=1`, cause unknown. It did not happen in any run after the merge.
+- Once, after New Profile and OK, the memory card save job did not start and the keyboard screen stayed. It
+  did not come back.
+- In an idle level run (before the merge) the music stopped after about 335 s of audio time; not explained.
+- The sniper scope was tested by changing memory, not with a sniper rifle in play.
+- `ALLOCATION FAILURE ... Pool (PlaybackTask)` in the game's debug text (`MOH_GAME_LOG=1`) comes in bursts in 1_1,
+  1_6 and 1_12, without a visible effect.
 
 ## Levels
 
 `DATA/GAME.XML` on the disc lists them. `MOH_START_LEVEL=<name>` (test aid) makes the game boot
 into one of them: it replaces `startLevel="1_99"` (the menu shell) while GAME.XML is read; the
-rest is the game's own loading code. There is no profile then. All results below are from headless
-runs with scripted input and looking at frame dumps.
+rest is the game's own loading code. There is no profile then. "Window" means seen in the merged build in
+the 1080p window; the other results are from earlier headless runs.
 
 | Level | Operation | Result |
 |---|---|---|
-| 1_1 | Husky | Also started from the menu: story text, plane, jump, landing, walk to the boat house, fire, reload, damage, pause, Quit to the title. No objective completed |
-| 1_2 | Husky | Loads and renders. Combat, damage, aim, weapon change, crouch, melee, reload, pause |
+| 1_1 | Husky | Window. Also started from the menu: story text, plane, jump, landing, walk to the boat house, fire, reload, damage, pause, Quit to the title. No objective completed |
+| 1_2 | Husky | Window. Loads and renders. Combat, damage, aim, weapon change, crouch, melee, reload, pause |
 | 1_4 | Market Garden | Loads and renders |
-| 1_5 | Market Garden | Loads and renders. Combat, death, restart |
+| 1_5 | Market Garden | Window. Loads and renders. Combat, death, restart |
 | 1_6 | Market Garden | Loads and renders. Death, restart |
 | 1_7 | Neptune | Loads. Seen up to the glider cutscene only |
 | 1_8, 1_9 | Neptune | Load and render |
-| 1_10, 1_11 | Varsity | Load and render |
-| 1_12 | Varsity | Ending cutscene, loads and renders |
+| 1_10 | Varsity | Window: story text, jump, landing. The tower MG42s kill a player who stands still after the landing; the level then restarts from the plane |
+| 1_11 | Varsity | Window: walking, looking, aiming, firing |
+| 1_12 | Varsity | Window: the closing scene of the campaign, then the awards screen |
 | 2_1 | multiplayer | Loads; the game reports that controller 1-B is missing |
 | 2_3 | multiplayer | Loads and renders, then a null virtual call at `0x0040D23C` (in `fn_0040D1C8`) when the player walks. Seen with a direct start only, which has no player setup; open |
 | 2_2, 2_4 - 2_6 | multiplayer | Not tested with the current build |
 
-3_1 and 5_8 are in the list but not on the disc. No missing geometry or textures were seen in the
-single-player levels. No level was played to its end, so the change from one level to the next
-is not verified.
+3_1 and 5_8 are in the list but not on the disc.
 
 Suspicious pixels in 1_1, checked and correct: the white patches in the plane windows are the
 searchlight beams (64x64 texture, four blended layers over the sky, seen through the openings), and
 the black wedges beside the hands under the chute are the parachute risers (1_4 shows the same
 straps in daylight).
 
-The game's debug text (`MOH_GAME_LOG=1`) reports `ALLOCATION FAILURE ... Pool (PlaybackTask)` in
-bursts in 1_1, 1_6 and 1_12: its animation pool is full for a moment. No visible effect was
-found; whether the console does the same is unknown.
+## Tests
+
+| Test | Checks | Merged build |
+|---|---|---|
+| `tools/test/ee_difftest.py`, `mmi_difftest.py`, `vu0_difftest.py` | recompiled instructions against exact models | 139,893, 1,687 encodings and 57,799 checks, no failure |
+| `tools/test/vujit_random.c` | VU1 recompiler against the interpreter | 3,000 programs, no mismatch |
+| `tools/test/gsfuzz.py <old gs.c>` | software rasterizer against an older one | 5,040 frames identical to main |
+| `tools/test/input_test.py <iso> [part ...]` | keys, mouse, focus, pause, window, toggles, rebinding, gamepad in a background window | 96 checks, all pass |
+
+Script commands (`--script <file>`, see `src/main.c`; `--window` keeps the window): `wait`, `frames`, `press`, `hold`,
+`release`, `stick`, `pad`, `key`, `wheel`, `motion`, `player`, `peek`, `poke`, `dump`, `shot`, `state`, `perf`, `prof`,
+`hwstats`, `gsrecord`, `live`, `exit`. `MOH_CRASH_RAM=<file>` writes guest RAM on a crash.
+`tools/extra_entries.txt` holds function entries found at run time; the dispatcher prints the registers and
+writes `crash.log` when it meets an unknown one.
 
 ## Input and window
 
@@ -123,29 +110,34 @@ found; whether the console does the same is unknown.
 - Escape in the pause menu sends TRIANGLE and START: the first page resumes on START, the options page
   goes back on TRIANGLE. A yes/no question gets TRIANGLE only.
 - `tools/test/input_test.py` checks all of it in a background window.
-- Open: the button pictures at the bottom of the full-screen menus (Select, Back) are not text and stay
-  PS2 buttons. Raw mouse motion cannot be posted to a window, so the test enters it one call later.
 - `MOH_INPUT_LOG=1` prints each change of a pad buffer. `MOH_XINPUT_DLL=<dll>` loads another XInput:
   `tools/test/fake_xinput.c` reads its state from the text file `MOH_FAKE_PAD`.
   `MOH_WINDOW_BACKGROUND=1` opens the window without taking focus or the cursor.
 - Closing the window stops the guest after a pending memory card write and exits with code 0.
 
-## Fixes behind the levels
+## Memory card
 
-- Sound transfers returned handle 0. The asynchronous bank loader (`0x0036FC50`) waits for a handle
-  above 0, so it never finished: effects were missing and the main loop refused to leave a level
-  (Quit hung on LOADING). Handles are now a counter.
-- The effect bank load was stubbed out, which left the mixer with null effect plugins and
-  crashed two multiplayer levels. The game's own code runs now.
-- `iWakeupThread` lost the wakeup when the alarm expired between `SetAlarm` and `SleepThread` (see
-  `hle_iWakeupThread` in `hle/kernel.c`). `MOH_SYSCALL_STATS=1` counts these as `self_wakes`.
-- Open: once, after New Profile and OK, the memory card save job did not start and the keyboard
-  screen stayed. The threads were not asleep in that snapshot, so the lost wakeup does not
-  explain it for certain. It did not come back in three later runs of the same steps.
+`hle/memcard.c` emulates MCSERV (SIF RPC server `0x80000400`) for the game's libmc
+(`0x004AE2A0`..`0x004AF550`): init (`0xFE`), getInfo, open/mkdir, close, seek, read, write,
+flush, chdir, getDir, setFileInfo, delete and format. Slot 1 holds a formatted 8 MB PS2 card
+stored as plain files in `<exe dir>/memcard/slot0/` (override the parent folder with
+`MOH_MEMCARD_DIR`); slot 2 is empty. A profile save writes
+`BASLUS-21597<name>/{iconlist.ico, icon.sys, BASLUS-21597<name>}`.
 
-Other test aids: `MOH_CRASH_RAM=<file>` writes guest RAM on a crash; script commands `poke` and
-`mouse`.
-## Speed and frame rate
+In the profile dialogs ("Do you want to save your profile?") the highlighted option is confirmed
+with CROSS; the CIRCLE=Yes rule only holds for dialogs that show button icons. When the host is
+loaded, hold buttons longer (`press cross 1000`): a 200 ms press can fall between game frames.
+
+The boot flow depends on the card folder. Scripts, with a `MOH_MEMCARD_DIR` per run:
+
+- `tools/test/tomenu_mc_new.txt` / `tolevel_mc_new.txt`: empty card folder. Creates the default
+  profile ("Keegan"), saves it, then main menu (and Single Player, Veteran, level 1_1).
+- `tools/test/tomenu_mc_load.txt` / `tolevel_mc_load.txt`: card that already holds that profile.
+  Loads it, then main menu (and level 1_1).
+
+They dump `build/mc_*.ppm` at the main menu and after 3 minutes in the level.
+
+## Recompiler and frame rate
 
 ### Recompiler
 
@@ -162,30 +154,6 @@ registers there unchanged; when they did not, the EA logo movie hung.
   of these functions: halve the list.
 - Checks: `tools/test/ee_difftest.py`, `mmi_difftest.py`, `vu0_difftest.py`. They compare single
   instructions and do not see faults at calls; for those, run the menu (with movies) and a level.
-
-CPU time per frame in ms. Times were taken at idle priority while the PC was in use, so an idle host
-is likely faster. "before" is r4/base at 30 fps, its only frame rate.
-
-| Scene | Build | Game | VU1 | GS | Raster workers | fps |
-|---|---|---|---|---|---|---|
-| Main menu | before | 30.9 | 0.3 | 1.5 | 8.6 | 27.0 |
-| | now, 30 | 5.1 | 0.2 | 1.1 | 8.0 | 29.9 |
-| | now, 60 | 2.3 | 0.2 | 1.2 | 9.0 | 59.9 |
-| 1_1 beach | before | 29.6 | 10.3 | 15.3 | 97.5 | 26.3 |
-| | now, 30 | 9.0 | 9.9 | 13.6 | 84.7 | 29.9 |
-| | now, 60 | 9.3 | 10.3 | 16.4 | 91.8 | 38.6 |
-| 1_2 | before | 25.9 | 10.5 | 29.3 | 113.7 | 17.7 |
-| | now, 30 | 8.7 | 10.1 | 25.3 | 100.8 | 28.8 |
-| | now, 60 | 10.0 | 10.3 | 26.8 | 108.7 | 27.7 |
-| 1_1 beach, rasterizer off | before | 30.5 | 10.4 | 8.1 | 0 | 27.0 |
-| | now, 30 | 7.8 | 7.7 | 7.1 | 0 | 29.9 |
-| | now, 60 | 5.5 | 7.7 | 7.0 | 0 | 59.8 |
-| 1_2, rasterizer off | before | 29.4 | 11.8 | 9.1 | 0 | 26.3 |
-| | now, 30 | 8.2 | 8.6 | 7.5 | 0 | 30.0 |
-| | now, 60 | 6.1 | 8.5 | 7.6 | 0 | 60.0 |
-
-The software rasterizer is what keeps levels below 60 fps. "Rasterizer off" (script command
-`raster 0`) shows what is left once the picture is drawn on the GPU.
 
 ### Frame rate setting
 
@@ -227,29 +195,16 @@ with a player in control), `vb N` (go on for N VBLANKs and stop there), `peekf`,
 `calls` (with code recompiled under `MOH_RECOMP_COUNT`). `perf` prints CPU time per stage, frame interval,
 input to finished frame and VBLANK rate since the last `perf`.
 
-## VU0
-
-- Macro mode (`runtime/ee_cop2.h`, arithmetic shared with the micro-mode interpreter in
-  `runtime/vu_fmac.h`) follows PCSX2, including MAC/status/clip flags (the game reads the MAC flags
-  with `cfc2 $17` at 81 places) and VU0 data memory. VU0 chops; VU1 keeps round-to-nearest
-  (`MOH_VU_ROUND=chop` changes it).
-- Micro mode (`gs/vu0.c`) is `gs/vu1.c` built with VU0's memory sizes. `vcallms` runs a program to
-  its E bit at once, on the VF/VI/ACC/Q/flags of the calling EE context. The game has one VU0
-  program image (0x14A instructions, ELF address 0x542300), the inner loops of its collision
-  library at `0x0048C7F0`..`0x0048E000`. `MOH_VU0_STATS=1` prints each start address and caller.
-- VIF0 (`gs/vif0.c`) is `gs/vif1.c` built for VU0: DMA channel 0, FIFO `0x10004000`, registers
-  `0x10003800`. The VU memories are mapped at `0x11000000`..`0x1100FFFF`.
-- Not modelled: the FMAC underflow flag, the overflow flag while chopping (the host returns Fmax,
-  as in PCSX2), D/T stops, and VU0 programs writing VU1's integer registers through `0x4200`.
-- `python tools/test/vu0_difftest.py [workdir] [seed]` checks every op (macro and micro, all
-  aliasing, masks and edge values), flow control, transfers and VIF0 against an exact model.
-
 ## Hardware GS renderer
 
-- Default in window mode (`renderer = hw`), see `docs/GS_HW.md`. Seen live at 1920x1080: menus, movies, 1_1
-  (plane and jump), 1_2, 1_5, 1_8 (DX12), 1_12. Headless runs stay on the software renderer.
+- Default in window mode (`renderer = hw`), see `docs/GS_HW.md`. Headless runs stay on the software renderer.
 - The thin red outlines around lit objects in the plane of 1_1 are in the software picture too.
 - Text and HUD keep the PS2 texture resolution, only filtered.
+- `tools/gsreplay.py [--hw]` replays a recording (`gsrecord <file> <flips>`) on either renderer. At 1x the last
+  frame of 14 recordings differs from the software picture by a mean of 0.00 to 1.43 of 255, and 2.84 in 1_12
+  (grass and leaves).
+- Full-screen covers must reach every edge above 1x: `hw_sprite_edge` in `gs/gs_hw_front.h` and
+  `hle_ws_hud_layout` in `hle/widescreen.c`.
 
 ## VU1 recompiler
 
@@ -268,11 +223,29 @@ input to finished frame and VBLANK rate since the last `perf`.
 - Tests: `tools/test/vujit_random.c` (random programs, both engines) and `tools/vureplay.c` (recorded
   runs: compare the hash with `MOH_VU_JIT=0`; the "fastest" column is the least disturbed by load).
 
-## Compared with downhill-revived
+## VU0
 
-downhill-revived is a matching decompilation (97% of game + engine as C that compiles back to
-the retail bytes). Only about 175 functions are mechanically recompiled, and the hardware layer
-uses PCSX2's GS code, a VU1 recompiler and a real SDL3 host. This project recompiles all
-~21,000 functions mechanically and replaces the kernel, IOP and GS with small HLE stubs tuned to
-hard-coded addresses, which is why it reaches the menus quickly but breaks in less-travelled
-paths.
+- Macro mode (`runtime/ee_cop2.h`, arithmetic shared with the micro-mode interpreter in
+  `runtime/vu_fmac.h`) follows PCSX2, including MAC/status/clip flags (the game reads the MAC flags
+  with `cfc2 $17` at 81 places) and VU0 data memory. VU0 chops; VU1 keeps round-to-nearest
+  (`MOH_VU_ROUND=chop` changes it).
+- Micro mode (`gs/vu0.c`) is `gs/vu1.c` built with VU0's memory sizes. `vcallms` runs a program to
+  its E bit at once, on the VF/VI/ACC/Q/flags of the calling EE context. The game has one VU0
+  program image (0x14A instructions, ELF address 0x542300), the inner loops of its collision
+  library at `0x0048C7F0`..`0x0048E000`. `MOH_VU0_STATS=1` prints each start address and caller.
+- VIF0 (`gs/vif0.c`) is `gs/vif1.c` built for VU0: DMA channel 0, FIFO `0x10004000`, registers
+  `0x10003800`. The VU memories are mapped at `0x11000000`..`0x1100FFFF`.
+- Not modelled: the FMAC underflow flag, the overflow flag while chopping (the host returns Fmax,
+  as in PCSX2), D/T stops, and VU0 programs writing VU1's integer registers through `0x4200`.
+- `python tools/test/vu0_difftest.py [workdir] [seed]` checks every op (macro and micro, all
+  aliasing, masks and edge values), flow control, transfers and VIF0 against an exact model.
+
+## Fixes behind the levels
+
+- Sound transfers returned handle 0. The asynchronous bank loader (`0x0036FC50`) waits for a handle
+  above 0, so it never finished: effects were missing and the main loop refused to leave a level
+  (Quit hung on LOADING). Handles are now a counter.
+- The effect bank load was stubbed out, which left the mixer with null effect plugins and
+  crashed two multiplayer levels. The game's own code runs now.
+- `iWakeupThread` lost the wakeup when the alarm expired between `SetAlarm` and `SleepThread` (see
+  `hle_iWakeupThread` in `hle/kernel.c`). `MOH_SYSCALL_STATS=1` counts these as `self_wakes`.
