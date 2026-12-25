@@ -299,10 +299,13 @@ static uint32_t guest_u32(EEContext *ctx, uint32_t addr) {
     return v;
 }
 
+static uint32_t g_given[3]; /* action ids given since the last "player" script command */
+
 static void give(EEContext *ctx, int id, int value) {
     uint8_t *p = ee_ptr(ctx, ACTION_VALUE((uint32_t)id));
     int32_t cur;
     if (!p) return;
+    if (value) g_given[id >> 5] |= 1u << (id & 31);
     memcpy(&cur, p, 4);
     if (abs(value) > abs(cur)) memcpy(p, &value, 4);
 }
@@ -789,7 +792,10 @@ int moh_input_script(EEContext *ctx, const char *line) {
     else if (strcmp(cmd, "focuslost") == 0) moh_host_release_all();
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;
-        printf("[PLAYER] p=%08X play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u time=%.4f\n",
+        printf("[PLAYER] given=");
+        for (int i = 0; i < 0x60; i++) if (g_given[i >> 5] >> (i & 31) & 1u) printf("%02X,", i);
+        memset(g_given, 0, sizeof(g_given));
+        printf(" p=%08X play=%d yaw=%.6f pitch=%.6f pos=(%.3f,%.3f,%.3f) stance=%u flags=%08X fov=%.2f dt=%.4f weapon=%08X slots=%08X,%08X upd=%u time=%.4f\n",
                p, moh_input_in_gameplay(), (double)guest_f32(ctx, p + 0x12Cu), (double)guest_f32(ctx, p + 0x110u),
                (double)guest_f32(ctx, p + 0x90u), (double)guest_f32(ctx, p + 0x94u), (double)guest_f32(ctx, p + 0x98u),
                guest_u32(ctx, p + P_STANCE), guest_u32(ctx, p + P_FLAGS), (double)guest_f32(ctx, p + 0x170u),
