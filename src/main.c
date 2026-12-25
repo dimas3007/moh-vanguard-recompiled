@@ -141,6 +141,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   vb <n>                    run until n VBLANKs (1/59.94 s) after the last stop, and stop the
  *                             game there until the next vb (vb 0: let it run on)
  *   gameplay                  run until a player is in control, and stop there like vb
+ *   calls <file>              write and clear the call counts (MOH_RECOMP_COUNT, tools/recomp.py)
  *   press <button> [hold_ms]  tap a pad button (default hold 200 ms)
  *   hold <button>             press and keep a pad button down
  *   release <button>|all      let go of a held button (all: every button, sticks centred)
@@ -247,6 +248,7 @@ static int script_button_bit(const char *name) {
 
 extern void moh_script_run_vblanks(int n); /* hle/kernel.c */
 extern uint32_t g_gameplay_player;
+extern void moh_dump_calls(const char *path);
 
 static DWORD WINAPI script_driver(LPVOID param) {
     EEContext *ctx = (EEContext *)param;
@@ -285,6 +287,8 @@ static DWORD WINAPI script_driver(LPVOID param) {
         } else if (strcmp(cmd, "gameplay") == 0) {
             moh_script_run_vblanks(-1);
             printf("[GAMEPLAY] player=0x%08X vblank=%u\n", g_gameplay_player, ee_rd32(ctx, 0x004EDB10u));
+        } else if (strcmp(cmd, "calls") == 0) {
+            moh_dump_calls(arg);
         } else if (strcmp(cmd, "press") == 0) {
             int bit = script_button_bit(arg);
             if (bit < 0) { fprintf(stderr, "[SCRIPT] unknown button %s\n", arg); continue; }

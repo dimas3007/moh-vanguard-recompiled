@@ -590,8 +590,60 @@ void moh_spin_wait(EEContext *ctx) {
  * and returns how many did; that number times 0x4EDB14 is the frame's time step (0x4F0458, in
  * 1/60 s), which the whole simulation is scaled by. The game asks for 2 (30 fps). */
 int g_moh_fps = -1;
+static uint32_t g_frame30;    /* number of the current 1/30 s step ... */
+static int g_new_step30 = 1;  /* ... and whether this frame is the first one in it */
+
+/* Frame number. One AI character per frame refreshes its path (frame % characters, 0x001CB104).
+ * That is meant for 30 frames a second: keep the pace when there are more. */
+void hle_frame_number(EEContext *ctx) {
+    uint32_t n = ee_rd32(ctx, 0x004F04CCu);
+    if (ctx->r[31].u32[0] == 0x001CB10Cu && g_moh_fps > 30) n = g_new_step30 ? g_frame30 : 0xFFFFFFFFu;
+    ctx->r[2].u64[0] = (uint64_t)(int64_t)(int32_t)n;
+}
+
+/* Voice request (type $a0, soldier $a1): the function lets a set percentage of the requests of each
+ * type through. Several callers repeat a request on every frame while its reason lasts, so more
+ * frames would mean more talk. A request that repeats the one of the frame before waits for the next
+ * 1/30 s step; new ones are taken at once. */
+int hle_voice_request(EEContext *ctx) {
+    static struct { uint32_t type, who, frame; } seen[64];
+    if (g_moh_fps <= 30) return 0;
+    uint32_t type = ctx->r[4].u32[0], who = ctx->r[5].u32[0], frame = ee_rd32(ctx, 0x004F04CCu);
+    unsigned h = (type * 31u + (who >> 4) * 7u) & 63u;
+    int repeat = seen[h].type == type && seen[h].who == who && frame - seen[h].frame == 1u;
+    seen[h].type = type; seen[h].who = who; seen[h].frame = frame;
+    if (!repeat || g_new_step30) return 0;
+    ctx->r[2].u64[0] = 1; /* what the function returns when it lets a request drop */
+    return 1;
+}
+
+/* Test aid: calls per (function, return address), see MOH_RECOMP_COUNT in tools/recomp.py. */
+static struct { uint32_t fn, ra, n; } g_calls[8192];
+void moh_count_call(uint32_t fn, uint32_t ra) {
+    unsigned h = (fn * 2654435761u ^ ra * 40503u) >> 19 & 8191u;
+    while (g_calls[h].n && (g_calls[h].fn != fn || g_calls[h].ra != ra)) h = (h + 1u) & 8191u;
+    g_calls[h].fn = fn; g_calls[h].ra = ra; g_calls[h].n++;
+}
+void moh_dump_calls(const char *path) {
+    FILE *f = fopen(path, "w");
+    for (int i = 0; f && i < 8192; i++) if (g_calls[i].n) fprintf(f, "%08X %08X %u\n", g_calls[i].fn, g_calls[i].ra, g_calls[i].n);
+    if (f) fclose(f);
+    memset(g_calls, 0, sizeof(g_calls));
+}
+
 void hle_frame_limiter(EEContext *ctx) {
+    static float steps;
+    float dt = 0;
+    uint32_t dt_bits = ee_rd32(ctx, 0x004F0458u);
     int fps = g_moh_fps;
+    memcpy(&dt, &dt_bits, 4);
+    steps += dt; /* in 1/60 s */
+    g_new_step30 = steps >= 1.99f;
+    if (g_new_step30) {
+        g_frame30++;
+        steps = steps < 4.0f ? steps - 2.0f : 0.0f;
+        if (steps < 0) steps = 0;
+    }
     if (fps < 0) {
         const char *v = moh_cfg_str("FPS", "60");
         fps = !_stricmp(v, "display") ? 60 : atoi(v);

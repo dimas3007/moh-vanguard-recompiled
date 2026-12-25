@@ -51,6 +51,8 @@ HLE_OVERRIDES = {
     # Debug printf, an empty stub in the retail build (about 1,000 call sites still pass their
     # messages). MOH_GAME_LOG=1 prints them.
     0x00412330: "hle_debug_printf",
+    # Returns the frame number (hle/kernel.c): AI characters take turns by it.
+    0x00279AA8: "hle_frame_number",
     # libc longjmp: restores the guest registers saved by setjmp, then jumps back to the host
     # frame of the setjmp call site (see SETJMP_FUNCS and hle/kernel.c hle_longjmp).
     0x00472AAC: "hle_longjmp",
@@ -70,6 +72,13 @@ ENTRY_HOOKS = {
     0x002AB4E8: "hle_menu_input_tick",
 }
 
+# Like ENTRY_HOOKS, but the hook returns an int: nonzero = return to the caller without running the
+# function ($v0 set by the hook).
+SKIP_HOOKS = {
+    # A soldier wants to say something; many callers ask on every frame (hle/kernel.c).
+    0x00231770: "hle_voice_request",
+}
+
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest
 # longjmp, so every `jal setjmp` site also takes a host setjmp in that C frame and
 # registers it for the guest jmp_buf address. Lua's luaD_rawrunprotected (0x004173F8) relies on
@@ -80,8 +89,15 @@ SETJMP_FUNCS = {0x00472A44}
 # are found by find_noreturn(). What follows such a call is unrelated code.
 NORETURN_FUNCS = {0x0010A200, 0x00472AAC}
 
+# Branches back to the start of a loop that only waits for an interrupt or the GS, in shapes
+# is_spin() does not see (both loops of the buffer swap call an optional idle function).
+WAIT_EDGES = {0x00325528, 0x0032552C, 0x00325578, 0x0032557C}
+
 # Debug: MOH_RECOMP_TRACE="0x0036CD04,0x0036CD50" prints registers when those instructions run.
 TRACE_ADDRS = {int(a, 16) for a in os.environ.get("MOH_RECOMP_TRACE", "").split(",") if a.strip()}
+# MOH_RECOMP_COUNT="0x004760B8,...": count the calls of these functions per return address; the script
+# command `calls <file>` writes the counts.
+COUNT_FUNCS = {int(a, 16) for a in os.environ.get("MOH_RECOMP_COUNT", "").split(",") if a.strip()}
 ALL_CTX_MODE = os.environ.get("MOH_RECOMP_MODE", "") == "ctx"
 # MOH_RECOMP_CTX="0x001EE670,...": these functions in ctx mode.
 CTX_FUNCS = {int(a, 16) for a in os.environ.get("MOH_RECOMP_CTX", "").split(",") if a.strip()}
@@ -954,7 +970,7 @@ def join_unaligned(st):
 class Func:
     def __init__(self, prog, addr, name):
         self.p, self.addr, self.name = prog, addr, name
-        self.hook = ENTRY_HOOKS.get(addr)
+        self.hook = ENTRY_HOOKS.get(addr) or SKIP_HOOKS.get(addr)
         self.hle = HLE_OVERRIDES.get(addr)
         self.ctx_mode = ALL_CTX_MODE or addr in CTX_FUNCS
         self.setjmp = False
@@ -1588,7 +1604,7 @@ def emit_function(f):
         """Jump from address frm; a jump back delivers pending interrupts (MOH_IRQ_POLL)."""
         if isinstance(k, int) and frm is not None and k <= frm:
             used.add(k)
-            return f"RC_POLL(); goto {label(k)};"
+            return f"{'moh_spin_wait(ctx)' if frm in WAIT_EDGES else 'RC_POLL()'}; goto {label(k)};"
         if pos is not None and pos + 1 < len(f.order) and f.order[pos + 1] == k:
             return ""
         used.add(k)
@@ -1705,9 +1721,11 @@ def emit_function(f):
             body.append("return;")
         out.append((k, [x for x in body if x]))
     lines = []
-    if f.hook: lines.append(f"void {f.hook}(EEContext *ctx);")
+    skip = f.addr in SKIP_HOOKS
+    if f.hook: lines.append(f"{'int' if skip else 'void'} {f.hook}(EEContext *ctx);")
     lines.append(f"void {f.name}(EEContext *restrict ctx) {{")
-    if f.hook: lines.append(f"    {f.hook}(ctx);")
+    if f.addr in COUNT_FUNCS: lines.append(f"    {{ void moh_count_call(uint32_t, uint32_t); moh_count_call(0x{f.addr:08X}u, ctx->r[31].u32[0]); }}")
+    if f.hook: lines.append(f"    if ({f.hook}(ctx)) return;" if skip else f"    {f.hook}(ctx);")
     text = []
     for k, body in out:
         if k in used: text.append(f"{label(k)}:;")
@@ -1755,13 +1773,13 @@ def abi_thunk(f):
 def program_from_analysis(analysis, text, text_base):
     fns = analysis["functions"]
     names_ = {fn["addr"]: fn["name"] for fn in fns}
-    real = {fn["addr"] for fn in fns if fn["direct"] or fn["addressed"]} | set(HLE_OVERRIDES) | set(ENTRY_HOOKS)
+    real = {fn["addr"] for fn in fns if fn["direct"] or fn["addressed"]} | set(HLE_OVERRIDES) | set(ENTRY_HOOKS) | set(SKIP_HOOKS)
     addressed = {fn["addr"] for fn in fns if fn["addressed"]}
     tables = {int(k, 16): v for k, v in analysis["jump_tables"].items()}
     # Only called functions end the function that runs into them. An address that is merely loaded
     # somewhere can be a chance match (0x00200000 + small offset); such code is compiled a second
     # time as an entry of its own, in case the address is a function pointer after all.
-    p = Program(text, text_base, {fn["addr"] for fn in fns if fn["direct"]} | set(HLE_OVERRIDES) | set(ENTRY_HOOKS),
+    p = Program(text, text_base, {fn["addr"] for fn in fns if fn["direct"]} | set(HLE_OVERRIDES) | set(ENTRY_HOOKS) | set(SKIP_HOOKS),
                 tables, addressed, names_)
     for a in sorted(real):
         p.add(a)
