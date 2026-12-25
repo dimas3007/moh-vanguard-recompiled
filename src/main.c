@@ -682,14 +682,12 @@ int main(int argc, char **argv) {
         if (g_test_yes || g_test_campaign) {
             CreateThread(NULL, 0, gui_test_yes_thread, NULL, 0, NULL);
         }
-        if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
-        HANDLE gt = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL);
+        g_prof_target = CreateThread(NULL, 8 * 1024 * 1024, game_thread_proc, &ctx, 0, NULL); /* perf, prof */
         if (g_script_path) CreateThread(NULL, 0, script_driver, &ctx, 0, NULL);
         moh_render_run_window(gs_get_framebuffer, &g_moh_fps_input);
         /* Window closed. The game thread never returns, so end the process here, but let a memory
          * card save finish first. TerminateProcess instead of ExitProcess: the game, VU1, GS and
          * audio threads may hold CRT or heap locks that exit handlers would wait for. */
-        (void)gt;
         for (int i = 0; i < 100 && hle_mc_busy(); i++) Sleep(50);
         printf("[EXIT] window closed\n");
         TerminateProcess(GetCurrentProcess(), 0);

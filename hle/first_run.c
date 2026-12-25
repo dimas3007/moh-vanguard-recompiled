@@ -17,7 +17,7 @@ static const char *const TEXT[] = {
     "# fov = 1.0               # field of view, times the game's own (0.6 to 1.6)\n"
     "# anisotropy = 8          # texture sharpness at flat angles: 1, 2, 4, 8, 16\n"
     "# aa = 4                  # edge smoothing (MSAA): off, 2, 4, 8\n"
-    "# fps = 60                # frame rate limit\n"
+    "# fps = 60                # frame rate: 60, 30 (as on the PS2) or display\n"
     "# vsync = 1               # 1 = wait for the screen, 0 = do not\n"
     "# window_size = 1600x900  # size of the window at start\n"
     "# fullscreen = 0          # 1 = start in full screen (F11 and Alt+Enter change it any time)\n"
