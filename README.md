@@ -155,6 +155,6 @@ Multiplayer is split screen and starts with two or more players. Two gamepads ar
 
 `--script <file>` accepts `key <name> down|up|<ms>`, `wheel <n>`, `motion <dx> <dy>`, `focuslost` and `player` (prints position, view angles, stance, weapon). They use the entry points the window uses. Add `--window` to keep the window; `MOH_WINDOW_BACKGROUND=1` opens it without taking the focus or the pointer.
 
-`python tools/test/input_test.py <iso>` runs the game in such a background window, posts key, button and wheel messages to it and checks the player state for every action. Name parts to run only those: `look actions focus pause window`, and `toggles rebind gamepad`, which start the game again with other settings.
+`python tools/test/input_test.py <iso>` runs the game in such a background window, posts key, button and wheel messages to it and checks the player state for every action. Name parts to run only those: `look actions focus pause window`, and `toggles rebind gamepad`, which start the game again with other settings. `raw` compares the counts of the real mouse with the turned angle; move the mouse while it runs.
 
 Other test aids (start level, logs, replays) are described in `docs/STATUS.md`.

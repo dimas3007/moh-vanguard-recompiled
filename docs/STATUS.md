@@ -37,8 +37,7 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - 60 fps is not held in the heaviest scenes when the PC is busy (table above). On an idle PC it was not measured.
 - `fps = display` means 60: the engine steps in whole VBLANKs of 59.94 Hz. Higher rates need frames in
   between those steps.
-- Not tested with real devices: mouse motion through the raw input of the window (the test enters it one
-  call later), an XInput pad, a window that really has the focus in full screen.
+- Not tested: the pointer grab and full screen in a window that really has the focus, and a real XInput pad.
 - The button pictures at the bottom of full-screen menus (Select, Back) are images and stay PS2 buttons. The
   pointer does not choose menu entries.
 - Split screen was not looked at with widescreen or the new input. 2_3 crashed in an earlier build with a
@@ -110,6 +109,10 @@ writes `crash.log` when it meets an unknown one.
 - Escape in the pause menu sends TRIANGLE and START: the first page resumes on START, the options page
   goes back on TRIANGLE. A yes/no question gets TRIANGLE only.
 - `tools/test/input_test.py` checks all of it in a background window.
+- Raw mouse motion cannot be posted to a window, so the default parts of the test enter it one call later.
+  `input_test.py <iso> raw` checks the device path while someone moves the mouse: it sums the `WM_INPUT` counts
+  and compares them with the angle the view turned (r4/input, before the merge: five runs of up to 1189
+  counts, equal to 0.0001 radian). It was not repeated on the merged build.
 - `MOH_INPUT_LOG=1` prints each change of a pad buffer. `MOH_XINPUT_DLL=<dll>` loads another XInput:
   `tools/test/fake_xinput.c` reads its state from the text file `MOH_FAKE_PAD`.
   `MOH_WINDOW_BACKGROUND=1` opens the window without taking focus or the cursor.

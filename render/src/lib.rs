@@ -124,6 +124,7 @@ pub extern "C" fn moh_render_run_window(fb_cb: FrameCallback, _input: *mut MohFp
     RUNNING.store(true, Ordering::SeqCst);
     let event_loop = EventLoop::new().expect("winit EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
+    input::listen(&event_loop);
     let mut app = MohApp {
         gpu: None,
         _fb_cb: fb_cb,
