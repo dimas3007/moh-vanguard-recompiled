@@ -427,7 +427,7 @@ static void gameplay_actions(EEContext *ctx) {
     int crouch = level(A_CROUCH, 0, &crouch_hit);
     int was = g_want_stance;
     if (jump) {
-        if (guest_u32(ctx, g_player + P_FLAGS) & F_CHUTE) give(ctx, G_USE, 1); /* flare; bind_use too */
+        if (guest_u32(ctx, g_player + P_FLAGS) & F_CHUTE) { give(ctx, G_USE_HELD, 255); give(ctx, G_LEAVE, 1); } /* flare; bind_use too */
         else if (stance < 2 && !g_look_idle) g_want_stance = 2;
         else give(ctx, G_UP, 1);
     }
