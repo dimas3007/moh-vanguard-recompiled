@@ -186,6 +186,7 @@ void hle_movie_input_tick(EEContext *ctx) {
     (void)ctx;
     g_movie_tick = GetTickCount64();
 }
+static int movie_live(void) { return g_movie_tick && GetTickCount64() - g_movie_tick < 500u; }
 
 /* With the lock held. On a change between menu and game the keys that are down stay "stale" until they
  * are released: the click on "Resume" does not fire, the Escape that paused does not leave the menu. */
@@ -216,7 +217,7 @@ static int mode(void) {
 enum { HOST_FULLSCREEN = 1 };
 
 /* The mouse in the menus and the typewriter: hle/menu_mouse.c. */
-extern int moh_menu_click(int down);
+extern int moh_menu_click(int down, int movie);
 extern int moh_menu_typing(void);
 extern void moh_menu_nav(int dir);
 extern void moh_pointer_hide(void);
@@ -225,6 +226,7 @@ extern void moh_host_char(uint32_t c);
 static uint16_t g_press_bits;      /* pad buttons a click stands for, held like a key ... */
 static uint32_t g_press_upd;       /* ... until this input update */
 static ULONGLONG g_press_end;
+static enum { PRESS_NONE, PRESS_NEW, PRESS_DOWN, PRESS_LET_GO } g_press; /* what the pad has shown of it */
 
 /* Keys that write on the typewriter. */
 static int is_text_key(int key) {
@@ -245,7 +247,8 @@ int moh_host_key(int key, int down) {
         return 0;
     }
     if (key == VK_LBUTTON) {
-        if (moh_menu_click(down) && !moh_input_in_gameplay()) { /* the menu looks what is under the pointer */
+        /* The menu looks what is under the pointer. */
+        if (!(down && moh_input_in_gameplay()) && moh_menu_click(down, movie_live())) {
             ReleaseSRWLockExclusive(&g_lock);
             return 0;
         }
@@ -877,7 +880,7 @@ static uint16_t menu_buttons(void) {
     static uint16_t bit[A_COUNT]; /* the button a key was pressed for, until it is let go */
     uint16_t bits = 0;
     ULONGLONG now = GetTickCount64();
-    int movie = g_movie_tick && now - g_movie_tick < 500u;
+    int movie = movie_live();
     for (int i = A_MENU_FIRST; i <= A_MENU_LAST; i++) {
         Action *a = &g_act[i];
         if (new_presses(a)) {
@@ -894,23 +897,45 @@ static uint16_t menu_buttons(void) {
     return bits;
 }
 
-/* Press pad buttons for a click in a menu (game thread). */
+/* Press pad buttons for a click in a menu (game thread). The pad is refreshed 60 times a second and the game
+ * may run at three times that rate, so the updates are counted from the refresh that shows the button: a
+ * count from the click could be over before any refresh, and the click was lost. */
 void moh_menu_press(uint16_t buttons) {
     AcquireSRWLockExclusive(&g_lock);
     g_press_bits = buttons;
-    g_press_upd = g_updates + 2u;
+    g_press = PRESS_NEW;
     g_press_end = GetTickCount64() + 1000u;
     g_question = 0;
     ReleaseSRWLockExclusive(&g_lock);
 }
-static int press_down(void) { return GetTickCount64() < g_press_end && (int32_t)(g_press_upd - g_updates) >= 0; }
+
+/* The buttons for this refresh of the pad. */
+static uint16_t press_buttons(void) {
+    ULONGLONG now = GetTickCount64();
+    if (g_press == PRESS_NEW) {
+        if (now >= g_press_end) { g_press = PRESS_NONE; return 0; }
+        g_press = PRESS_DOWN;
+        g_press_upd = g_updates + 2u;
+        g_press_end = now + 1000u;
+    }
+    if (g_press != PRESS_DOWN) return 0;
+    if (now < g_press_end && (int32_t)(g_press_upd - g_updates) >= 0) return g_press_bits;
+    g_press = PRESS_LET_GO;
+    g_press_upd = g_updates + 2u;
+    g_press_end = now + 1000u;
+    return 0;
+}
+
 /* Still down, or not let go long enough for a second press. */
-int moh_menu_press_busy(void) { return GetTickCount64() < g_press_end && (int32_t)(g_press_upd + 3u - g_updates) >= 0; }
+int moh_menu_press_busy(void) {
+    if (g_press == PRESS_NONE) return 0;
+    return GetTickCount64() < g_press_end && (g_press != PRESS_LET_GO || (int32_t)(g_press_upd - g_updates) >= 0);
+}
 
 /* Let the game read one of its own actions as pressed in this frame. */
 void moh_menu_action(EEContext *ctx, int id) { give(ctx, id, 1); }
 
-/* Called at 100 Hz by the tick thread. */
+/* Called at each VBLANK of the game, 60 times a second (hle_pad_refresh). */
 void moh_input_merge(MohPadState *out, MohPadState *out2) {
     const MohFpsInput *in = &g_moh_fps_input;
     config();
@@ -927,7 +952,8 @@ void moh_input_merge(MohPadState *out, MohPadState *out2) {
     AcquireSRWLockExclusive(&g_lock);
     int playing = mode();
     uint16_t keys = playing ? 0 : menu_buttons();
-    if (!playing && press_down()) keys |= g_press_bits;
+    if (playing) g_press = PRESS_NONE;
+    else keys |= press_buttons();
     if (gp.buttons || gp.lx != 0.0f || gp.ly != 0.0f || gp.rx != 0.0f || gp.ry != 0.0f) { g_kbm = 0; moh_pointer_hide(); }
     ReleaseSRWLockExclusive(&g_lock);
 

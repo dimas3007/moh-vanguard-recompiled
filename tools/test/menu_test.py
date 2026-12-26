@@ -38,6 +38,19 @@ class Menus(it.Game):
         u.PostMessageW(self.hw, 0x202, 0, self.at)
         time.sleep(wait)
 
+    def click_frozen(self, x, y, wait=1.2):
+        """Click while the game hangs for 0.6 s."""
+        self.move(x, y)
+        h, nt = it.ctypes.c_void_p(int(self.p._handle)), it.ctypes.windll.ntdll
+        nt.NtSuspendProcess(h)
+        try:
+            time.sleep(0.6)
+            u.PostMessageW(self.hw, 0x201, 1, self.at)
+            u.PostMessageW(self.hw, 0x202, 0, self.at)
+        finally:
+            nt.NtResumeProcess(h)
+        time.sleep(wait)
+
     def ask(self, fn, clip, *args):
         m = re.findall(r'\[APT\] .* = "(.*)"', self.do(' '.join(('apt', fn, clip) + args)))
         return m[-1] if m else ''
@@ -200,6 +213,17 @@ def multiplayer(g):
     g.click(0.806, 0.789, 6)
     g.click(0.34, 0.75, 2)
     g.check('a click on the place of another player does nothing', g.focus_of('ui_0.mcMenuProfiles') == '')
+    joined = lambda: g.focus_of('ui_0.mcMenuProfiles') != ''
+    g.click_frozen(0.34, 0.75)
+    g.check('nor does one while the game hangs', not joined())
+    lost = 0
+    for _ in range(8):  # clicks were lost at a high frame rate, about one in ten
+        g.click(0.34, 0.394, 0.8)
+        lost += not joined()
+        if joined():
+            g.tap('esc')
+            time.sleep(1.2)
+    g.check('eight clicks on "to join", none lost', lost == 0, lost)
     g.click(0.34, 0.394)
     g.shown('ui_0.mcMenuProfiles', 'click on "to join"')
     g.do('shot build/run/menu_join.ppm 960 540')

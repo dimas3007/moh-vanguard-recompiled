@@ -50,6 +50,7 @@ static SRWLOCK g_lock = SRWLOCK_INIT;
 static float g_fx, g_fy;           /* pointer as a fraction of the picture */
 static int g_ref, g_visible;       /* a first position is known; the player moved the mouse last */
 static int g_moved, g_clicks, g_held;
+static ULONGLONG g_click_at;       /* time of the last click */
 static char g_chars[32];
 static int g_nchars;
 static volatile ULONGLONG g_tick;  /* last time a menu took input */
@@ -93,12 +94,20 @@ int moh_pointer(float *fx, float *fy) {
     return on;
 }
 
+/* A menu that has not run for longer than menu_live() allows may only be held up. A click then waits this long
+ * for it: as the accept button it would press whatever has the focus, wherever the pointer is. */
+enum { CLICK_WAIT = 2000 };
+
 /* Left button. Returns 1 if a menu takes it; otherwise it is the accept button as on a pad (movies). */
-int moh_menu_click(int down) {
+int moh_menu_click(int down, int movie) {
     int take = 0;
     AcquireSRWLockExclusive(&g_lock);
     if (!down) g_held = 0;
-    else if (menu_live()) { g_held = take = 1; g_clicks++; }
+    else if (menu_live() || (!movie && g_tick && GetTickCount64() - g_tick < CLICK_WAIT)) {
+        g_held = take = 1;
+        g_clicks++;
+        g_click_at = GetTickCount64();
+    }
     ReleaseSRWLockExclusive(&g_lock);
     return take;
 }
@@ -575,7 +584,7 @@ static int take_events(float *fx, float *fy, int *moved, int *clicks, char *char
     int n = g_nchars;
     *fx = g_fx; *fy = g_fy;
     *moved = g_moved && g_visible;
-    *clicks = g_clicks;
+    *clicks = GetTickCount64() - g_click_at < CLICK_WAIT ? g_clicks : 0; /* not one meant for an earlier screen */
     memcpy(chars, g_chars, sizeof(g_chars));
     g_moved = g_clicks = g_nchars = 0;
     ReleaseSRWLockExclusive(&g_lock);
@@ -589,8 +598,15 @@ void hle_menu_mouse_tick(EEContext *ctx) {
     int moved, clicks;
     char chars[sizeof(g_chars)];
     if (g_log < 0) g_log = moh_cfg_int("input_log", 0);
-    g_tick = GetTickCount64();
+    ULONGLONG gap = GetTickCount64() - g_tick;
+    g_tick += gap;
     if (g_have) script(ctx);
+    /* After a hang the places of the texts are out of date: leave the events until they are drawn again. */
+    static int settle;
+    if (settle ? --settle > 0 : gap > 120u) {
+        if (!settle) settle = 4;
+        return;
+    }
     int n = take_events(&fx, &fy, &moved, &clicks, chars);
     float x = 427.0f + (fx - 0.5f) * 640.0f * moh_aspect() / (4.0f / 3.0f), y = 16.0f + fy * 448.0f;
     if (!moved && !clicks && !n && !g_nav && g_job.what == J_NONE && ++wait < 6) return;

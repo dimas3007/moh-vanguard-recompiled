@@ -40,11 +40,8 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - Above 60 fps: the rate of fire of soldiers and vehicles were not compared with 60.
 - Not tested: a real XInput pad, and a second monitor.
 - In the multiplayer player setup and lobby the mouse works only in the place of player 1 (top left).
-- One test run found player 1 already at "Ready" after the click on "to join", probably with the first profile
-  taken as well. It did not come back in 16 further joins; not explained. Back undoes it.
-  Later two of three full runs of `tools/test/menu_test.py` went wrong at the same place (the click was not
-  taken, or the profile list was gone before Options); the third passed 57 of 57 with the same build, and six
-  joins in a loop were right. Its log is now kept per part: `build/menu_test_1.log`.
+- `tools/test/window_test.py` moves the real pointer and fails when somebody uses the PC meanwhile. It was not
+  passed again after the two click fixes below; they do not touch the code that holds the pointer.
 - Multiplayer player setup: pictures above their text (Play, Back) stay PS2 buttons, and the free places name
   the keyboard's key although the keyboard is player 1.
 - Split screen starts from the lobby (seen at 16:9 with two players), but nobody has played a match. 2_3 crashed in an earlier build with a
@@ -57,6 +54,16 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - The sniper scope was tested by changing memory, not with a sniper rifle in play.
 - `ALLOCATION FAILURE ... Pool (PlaybackTask)` in the game's debug text (`MOH_GAME_LOG=1`) comes in bursts in 1_1,
   1_6 and 1_12, without a visible effect.
+
+## Clicks in the menus (fixed 2026-12-26)
+
+- Lost clicks, about one in ten above 60 fps: a click held its button for three input updates, which at 180 fps
+  could pass between two refreshes of the pad (60 a second). `hle/input.c` now counts from the refresh that
+  shows the button.
+- Player 1 at "Ready" right after "to join": when the menu hung for more than 0.3 s, a click became the accept
+  button wherever the pointer was. A click on another place joined player 1, and the click on "to join" then
+  took a profile. Clicks now wait up to 2 s for the menu, and until its texts are drawn again.
+- `tools/test/menu_test.py` checks both: eight joins in a row, and a click while the game is stopped.
 
 ## Levels
 
