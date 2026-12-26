@@ -60,6 +60,11 @@ into one of them: it replaces `startLevel="1_99"` (the menu shell) while GAME.XM
 rest is the game's own loading code. There is no profile then. "Window" means seen in the merged build in
 the 1080p window; the other results are from earlier headless runs.
 
+2026-12-26: `tools/test/campaign.py` finished all eleven levels in one run from a new profile (script command
+`endlevel`): autosave after each level, next level, medals after each operation, next operation unlocked, closing movie.
+After a restart the profile continued at the saved level. The levels were ended by the command, not by play.
+Walking for a minute in 2_3 (direct start) did not crash. The multiplayer menu waits for a second player.
+
 2026-12-26, merged build, window, `fps = display`, turning on the spot about 50 s after the start: 1_2 114 fps, 1_4 153,
 1_5 171, 1_6 87, 1_7 175 (still in the story text), 1_8 127, 1_9 130, 1_10 129, 1_11 122, 1_12 177 (closing scene); no errors.
 

@@ -505,6 +505,32 @@ static void script_mouse(void) { /* the --script "mouse" command writes g_moh_fp
     g_mouse_y += dy;
 }
 
+/* Test aid (--script "endlevel"): finishes the level the way an EndLevelTrigger does (0x002FB440),
+ * without its prompt and camera: mission complete (game state +0xE24 bit 6), level over (0x002834C8),
+ * end screens (0x004FE9C0, 0x004EDFF8), player controls off (0x0028D108). The trigger itself only
+ * exists once the level's last part is reached. */
+static volatile int g_endlevel;
+
+extern void moh_dispatch(EEContext *ctx, uint32_t target);
+
+static void script_endlevel(EEContext *ctx) {
+    if (!g_endlevel) return;
+    g_endlevel = 0;
+    uint32_t gs = guest_u32(ctx, 0x005B4290u);
+    EECpuSave sv;
+    EE_CPU_SAVE(ctx, sv);
+    ee_wr32(ctx, gs + 0xE24u, guest_u32(ctx, gs + 0xE24u) | 0x40u);
+    ctx->r[4].u64[0] = 0x006303D8u;
+    ctx->r[5].u64[0] = 1;
+    moh_dispatch(ctx, 0x002834C8u);
+    ee_wr32(ctx, 0x004FE9C0u, 1);
+    ee_wr32(ctx, 0x004EDFF8u, 1);
+    ctx->r[4].u64[0] = 0;
+    moh_dispatch(ctx, 0x0028D108u);
+    EE_CPU_RESTORE(ctx, sv);
+    printf("[ENDLEVEL] level finished\n");
+}
+
 /* Entry hook of 0x0020FB98, the last call of the per-frame input update 0x00210020. */
 void hle_input_update(EEContext *ctx) {
     config();
@@ -524,6 +550,7 @@ void hle_input_update(EEContext *ctx) {
         g_want_stance = -1; g_aim_on = g_sprint_on = g_lean_on = g_zoom = g_quick = 0;
     }
     ReleaseSRWLockExclusive(&g_lock);
+    script_endlevel(ctx);
 }
 
 /* ---- Mouse look ---- */
@@ -878,6 +905,7 @@ int moh_input_script(EEContext *ctx, const char *line) {
         if (strcmp(b, "down") != 0) moh_host_key(k, 0);
     } else if (strcmp(cmd, "wheel") == 0) moh_host_wheel((float)atof(a));
     else if (strcmp(cmd, "motion") == 0) moh_host_motion((float)atof(a), (float)atof(b));
+    else if (strcmp(cmd, "endlevel") == 0) g_endlevel = 1;
     else if (strcmp(cmd, "focuslost") == 0) { moh_host_release_all(); moh_host_focus_lost(); }
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;

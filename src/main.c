@@ -144,6 +144,7 @@ static DWORD WINAPI headless_watchdog(LPVOID param) {
  *   vb <n>                    run until n VBLANKs (1/59.94 s) after the last stop, and stop the
  *                             game there until the next vb (vb 0: let it run on)
  *   gameplay                  run until a player is in control, and stop there like vb
+ *   endlevel                  finish the level as its end trigger does (hle/input.c)
  *   calls <file>              write and clear the call counts (MOH_RECOMP_COUNT, tools/recomp.py)
  *   press <button> [hold_ms]  tap a pad button (default hold 200 ms)
  *   hold <button>             press and keep a pad button down
