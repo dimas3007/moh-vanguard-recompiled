@@ -3,6 +3,8 @@
 #include <stddef.h>
 
 int  iso_mount(const char *iso_path);
+int  iso_check_size(void);
+char *iso_file_table(size_t *len);
 int  iso_find(const char *ps2_path, uint32_t *out_lba, uint32_t *out_size);
 int  iso_read_sectors(uint32_t lba, uint32_t count, void *dst);
 int  iso_read_bytes(uint32_t lba, uint32_t offset, uint32_t len, void *dst);

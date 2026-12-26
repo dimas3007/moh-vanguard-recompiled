@@ -55,6 +55,15 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - `ALLOCATION FAILURE ... Pool (PlaybackTask)` in the game's debug text (`MOH_GAME_LOG=1`) comes in bursts in 1_1,
   1_6 and 1_12, without a visible effect.
 
+## Launcher and release package (2026-12-27)
+
+- `launcher/` (Tauri 2) chooses and checks the disc image, writes `moh.ini` and starts the game. The game reads its
+  program from the image (`src/disc.c`); `build/extracted` is needed only to build.
+- `tools/test/launcher_test.mjs` drives a freshly unpacked package: 22 checks, up to the running game, passed in a folder
+  with a non-Latin name. Drag and drop and the file dialog were not tested by it, nor a PC without the build tools.
+- There is no update check: it needs the address of the public repository. The programs are not signed.
+- The program and the file table of the disc are checked, the content of the other files is not.
+
 ## Clicks in the menus (fixed 2026-12-26)
 
 - Lost clicks, about one in ten above 60 fps: a click held its button for three input updates, which at 180 fps

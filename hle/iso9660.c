@@ -27,19 +27,23 @@ static FILE    *g_iso = NULL;
 static SRWLOCK  g_iso_lock = SRWLOCK_INIT; /* file position: the game thread and the reader thread (hle/sif.c) */
 static IsoEntry g_entries[MAX_ISO_FILES];
 static int      g_entry_count = 0;
+static int      g_walk_ok;
 static IsoFd    g_fds[MAX_OPEN_FDS];
 
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static void walk_dir(uint32_t lba, uint32_t size, const char *prefix) {
+/* Returns 0 when the directory and everything under it is readable and well formed. */
+static int walk_dir(uint32_t lba, uint32_t size, const char *prefix, int depth) {
+    if (depth > 8 || size == 0 || size > 1024u * 1024u) return -1; /* 8 levels are the limit of ISO 9660 */
+    int bad = 0;
     uint8_t *buf = (uint8_t *)malloc(size);
-    if (!buf) return;
+    if (!buf) return -1;
     _fseeki64(g_iso, (int64_t)lba * 2048LL, SEEK_SET);
     if (fread(buf, 1, size, g_iso) != size) {
         free(buf);
-        return;
+        return -1;
     }
 
     uint32_t pos = 0;
@@ -49,6 +53,7 @@ static void walk_dir(uint32_t lba, uint32_t size, const char *prefix) {
             pos = ((pos / 2048u) + 1u) * 2048u;
             continue;
         }
+        if (rec_len < 34 || pos + rec_len > size || 33u + buf[pos + 32] > rec_len) { bad = -1; break; }
         uint32_t ext_lba  = rd_le32(buf + pos + 2);
         uint32_t ext_size = rd_le32(buf + pos + 10);
         uint8_t  flags    = buf[pos + 25];
@@ -71,7 +76,7 @@ static void walk_dir(uint32_t lba, uint32_t size, const char *prefix) {
         snprintf(full, sizeof(full), "%s/%s", prefix, name);
 
         if (flags & 2) {
-            walk_dir(ext_lba, ext_size, full);
+            if (walk_dir(ext_lba, ext_size, full, depth + 1) != 0) { bad = -1; break; }
         } else if (g_entry_count < MAX_ISO_FILES) {
             strncpy(g_entries[g_entry_count].path, full, sizeof(g_entries[g_entry_count].path) - 1);
             g_entries[g_entry_count].lba = ext_lba;
@@ -80,6 +85,7 @@ static void walk_dir(uint32_t lba, uint32_t size, const char *prefix) {
         }
     }
     free(buf);
+    return bad;
 }
 
 int iso_mount(const char *iso_path) {
@@ -104,8 +110,29 @@ int iso_mount(const char *iso_path) {
 
     uint32_t root_lba  = rd_le32(pvd + 156 + 2);
     uint32_t root_size = rd_le32(pvd + 156 + 10);
-    walk_dir(root_lba, root_size, "");
+    g_walk_ok = walk_dir(root_lba, root_size, "", 1) == 0;
     printf("[ISO] Mounted '%s': %d files indexed.\n", iso_path, g_entry_count);
+    return 0;
+}
+
+/* The table of files as text: "path lba size" per line. NULL when a directory is damaged. */
+char *iso_file_table(size_t *len) {
+    if (!g_iso || !g_walk_ok) return NULL;
+    size_t cap = (size_t)g_entry_count * 192u + 1u, n = 0;
+    char *s = (char *)malloc(cap);
+    for (int i = 0; s && i < g_entry_count; i++)
+        n += (size_t)snprintf(s + n, cap - n, "%s %u %u\n", g_entries[i].path, g_entries[i].lba, g_entries[i].size);
+    *len = n;
+    return s;
+}
+
+/* Are all files within the image? 0 = yes. */
+int iso_check_size(void) {
+    if (!g_iso || g_entry_count == 0) return -1;
+    _fseeki64(g_iso, 0, SEEK_END);
+    int64_t size = _ftelli64(g_iso);
+    for (int i = 0; i < g_entry_count; i++)
+        if ((int64_t)g_entries[i].lba * 2048LL + g_entries[i].size > size) return -1;
     return 0;
 }
 

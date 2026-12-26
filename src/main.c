@@ -4,6 +4,8 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "moh_config.h"
+#include "disc.h"
 #include "ee_ctx.h"
 #include "ee_mem.h"
 #include "iso9660.h"
@@ -25,7 +27,7 @@ extern int moh_input_script(EEContext *ctx, const char *line); /* hle/input.c */
 static int g_test_yes = 0;
 static int g_test_campaign = 0;
 static EEContext *g_crash_ctx = NULL;
-static char g_crash_log_path[MAX_PATH] = "crash.log";
+static char g_crash_log_path[1100] = "crash.log";
 
 void moh_write_crash_log(const char *reason, uint32_t pc, uint32_t code, void *rip, uint64_t fault_va) {
     /* MOH_CRASH_RAM=<path>: guest RAM at the time of the crash, for offline analysis. */
@@ -521,50 +523,25 @@ static DWORD WINAPI game_thread_proc(LPVOID param) {
     return 0;
 }
 
-static int load_elf_segments(const char *elf_path, uint8_t *ram) {
-    FILE *f = fopen(elf_path, "rb");
-    if (!f) {
-        fprintf(stderr, "[BOOT] ERROR: cannot open %s\n", elf_path);
-        return -1;
-    }
-    uint8_t ehdr[52];
-    if (fread(ehdr, 1, sizeof(ehdr), f) != sizeof(ehdr) || memcmp(ehdr, "\x7f""ELF", 4) != 0) {
-        fprintf(stderr, "[BOOT] ERROR: invalid ELF header\n");
-        fclose(f);
-        return -1;
-    }
-    uint32_t phoff = *(uint32_t *)(ehdr + 28);
-    uint16_t phentsize = *(uint16_t *)(ehdr + 42);
-    uint16_t phnum = *(uint16_t *)(ehdr + 44);
+static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint32_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
-    for (uint16_t i = 0; i < phnum; i++) {
-        uint8_t ph[32];
-        fseek(f, (long)(phoff + i * phentsize), SEEK_SET);
-        if (fread(ph, 1, 32, f) != 32) continue;
-        uint32_t p_type   = *(uint32_t *)(ph + 0);
-        uint32_t p_offset = *(uint32_t *)(ph + 4);
-        uint32_t p_vaddr  = *(uint32_t *)(ph + 8);
-        uint32_t p_filesz = *(uint32_t *)(ph + 16);
-        uint32_t p_memsz  = *(uint32_t *)(ph + 20);
-        if (p_type != 1) continue; /* PT_LOAD */
-
-        uint32_t phys = p_vaddr & 0x1FFFFFFFu;
-        if (phys + p_memsz > EE_RAM_SIZE) {
-            fprintf(stderr, "[BOOT] ERROR: segment 0x%08X + 0x%08X exceeds 32MB EE RAM\n", phys, p_memsz);
-            fclose(f);
-            return -1;
-        }
-        memset(ram + phys, 0, p_memsz);
-        fseek(f, (long)p_offset, SEEK_SET);
-        if (fread(ram + phys, 1, p_filesz, f) != p_filesz) {
-            fprintf(stderr, "[BOOT] ERROR: short read on segment %u\n", i);
-            fclose(f);
-            return -1;
-        }
-        printf("[BOOT] Loaded PT_LOAD[%u]: vaddr=0x%08X filesz=0x%X memsz=0x%X\n",
-               i, p_vaddr, p_filesz, p_memsz);
+/* The game program from the disc into guest memory. disc_open has checked that it is the known file. */
+static int load_elf_segments(const uint8_t *elf, uint32_t size, uint8_t *ram) {
+    if (size < 52u || memcmp(elf, "\x7f""ELF", 4) != 0) return -1;
+    uint32_t phoff = rd32(elf + 28), phentsize = rd16(elf + 42), phnum = rd16(elf + 44);
+    for (uint32_t i = 0; i < phnum; i++) {
+        uint64_t at = (uint64_t)phoff + (uint64_t)i * phentsize;
+        if (at + 32u > size) return -1;
+        const uint8_t *ph = elf + at;
+        uint32_t offset = rd32(ph + 4), vaddr = rd32(ph + 8), filesz = rd32(ph + 16), memsz = rd32(ph + 20);
+        if (rd32(ph) != 1u) continue; /* PT_LOAD */
+        uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if ((uint64_t)phys + memsz > EE_RAM_SIZE || filesz > memsz || (uint64_t)offset + filesz > size) return -1;
+        memset(ram + phys, 0, memsz);
+        memcpy(ram + phys, elf + offset, filesz);
+        printf("[BOOT] Loaded PT_LOAD[%u]: vaddr=0x%08X filesz=0x%X memsz=0x%X\n", i, vaddr, filesz, memsz);
     }
-    fclose(f);
     return 0;
 }
 
@@ -573,37 +550,22 @@ static int file_exists(const char *p) {
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
-static void resolve_default_paths(char *elf_out, size_t elf_sz, char *iso_out, size_t iso_sz) {
-    char exe_dir[MAX_PATH] = {0};
-    GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
-    char *slash = strrchr(exe_dir, '\\');
-    if (!slash) slash = strrchr(exe_dir, '/');
-    if (slash) *slash = '\0';
-
-    const char *elf_cands[4];
-    char e0[MAX_PATH], e1[MAX_PATH], e2[MAX_PATH];
-    snprintf(e0, sizeof(e0), "%s\\extracted\\MOH5RDVD.ELF", exe_dir);
-    snprintf(e1, sizeof(e1), "%s\\build\\extracted\\MOH5RDVD.ELF", exe_dir);
-    snprintf(e2, sizeof(e2), "build/extracted/MOH5RDVD.ELF");
-    elf_cands[0] = e0; elf_cands[1] = e1; elf_cands[2] = e2; elf_cands[3] = "extracted/MOH5RDVD.ELF";
-    snprintf(elf_out, elf_sz, "%s", e0);
-    for (int i = 0; i < 4; i++) {
-        if (file_exists(elf_cands[i])) { snprintf(elf_out, elf_sz, "%s", elf_cands[i]); break; }
+/* The disc image: iso = ... in moh.ini (the launcher writes it), else one with the usual name near the exe. */
+static void default_iso_path(char *out, size_t n) {
+    static const char NAME[] = "Medal of Honor - Vanguard (USA).iso";
+    static const char *const UP[] = { "", "..\\", "..\\..\\" };
+    const char *set = moh_cfg_str("iso", "");
+    if (*set) { snprintf(out, n, "%s", set); return; }
+    for (int i = 0; i < 3; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "%s%s", UP[i], NAME);
+        if (moh_beside_exe(out, n, name) == 0 && file_exists(out)) return;
     }
-
-    const char *iso_cands[5];
-    char i0[MAX_PATH], i1[MAX_PATH], i2[MAX_PATH];
-    snprintf(i0, sizeof(i0), "%s\\Medal of Honor - Vanguard (USA).iso", exe_dir);
-    snprintf(i1, sizeof(i1), "%s\\..\\Medal of Honor - Vanguard (USA).iso", exe_dir);
-    snprintf(i2, sizeof(i2), "%s\\..\\..\\Medal of Honor - Vanguard (USA).iso", exe_dir);
-    iso_cands[0] = i0; iso_cands[1] = i1; iso_cands[2] = i2;
-    iso_cands[3] = "../Medal of Honor - Vanguard (USA).iso";
-    iso_cands[4] = "Medal of Honor - Vanguard (USA).iso";
-    snprintf(iso_out, iso_sz, "%s", i2);
-    for (int i = 0; i < 5; i++) {
-        if (file_exists(iso_cands[i])) { snprintf(iso_out, iso_sz, "%s", iso_cands[i]); break; }
-    }
+    out[0] = 0;
 }
+
+extern void moh_print_default_ini(FILE *f); /* hle/first_run.c */
+extern void moh_write_default_ini(void);
 
 /* A start error: on the console, and in a message box unless a script or a test runs the game. */
 static void boot_message(const char *msg, const char *title) {
@@ -615,45 +577,56 @@ static void boot_message(const char *msg, const char *title) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    {
-        char exe_dir[MAX_PATH] = {0};
-        GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
-        char *slash = strrchr(exe_dir, '\\');
-        if (!slash) slash = strrchr(exe_dir, '/');
-        if (slash) *slash = '\0';
-        snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s\\crash.log", exe_dir);
-    }
+    moh_beside_exe(g_crash_log_path, sizeof(g_crash_log_path), "crash.log");
     SetUnhandledExceptionFilter(moh_crash_handler);
 
     int headless = 0, windowed = 0;
-    char default_elf[MAX_PATH], default_iso[MAX_PATH];
-    resolve_default_paths(default_elf, sizeof(default_elf), default_iso, sizeof(default_iso));
-    const char *elf_path = default_elf;
-    const char *iso_path = default_iso;
+    char default_iso[1024];
+    const char *iso_path = NULL;
+    /* For the launcher: the settings with their defaults; is this a usable disc image? */
+    if (argc == 2 && strcmp(argv[1], "--print-ini") == 0) { moh_print_default_ini(stdout); return 0; }
+    if (argc == 3 && strcmp(argv[1], "--check-disc") == 0) {
+        char why[1400];
+        uint32_t size;
+        if (!disc_open(argv[2], &size, why, sizeof(why))) { printf("%s\n", why); return 1; }
+        return 0;
+    }
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) headless = 1;
         else if (strcmp(argv[i], "--test-yes") == 0) g_test_yes = 1;
         else if (strcmp(argv[i], "--test-campaign") == 0) g_test_campaign = 1;
         else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) { g_script_path = argv[++i]; headless = 1; }
         else if (strcmp(argv[i], "--window") == 0) windowed = 1; /* with --script: keep the window */
-        else if (strstr(argv[i], ".ELF") || strstr(argv[i], ".elf")) elf_path = argv[i];
-        else if (strstr(argv[i], ".iso") || strstr(argv[i], ".ISO")) iso_path = argv[i];
+        else if (strncmp(argv[i], "--", 2) == 0) fprintf(stderr, "[BOOT] unknown option %s\n", argv[i]);
+        else iso_path = argv[i];
     }
 
     if (windowed) headless = 0;
+    if (!g_script_path && !headless) { /* two games would write the same memory card */
+        CreateMutexA(NULL, FALSE, "MohVanguardRecomp.Game"); /* the launcher looks for it; held until the end */
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            boot_message("The game is already running.", "Medal of Honor: Vanguard");
+            return 1;
+        }
+    }
     gs_init();
     {
         extern void audio_set_device_default(int on);
         audio_set_device_default(!headless); /* hle/audio.c: speakers on for the window build */
     }
-    if (!headless) {
-        extern void moh_write_default_ini(void);
-        moh_write_default_ini(); /* hle/first_run.c */
+    if (!headless) moh_write_default_ini(); /* hle/first_run.c */
+    if (!iso_path) {
+        default_iso_path(default_iso, sizeof(default_iso));
+        iso_path = default_iso;
     }
-    if (iso_mount(iso_path) != 0 && !headless) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "Gagal membuka ISO:\n%s\n\nPastikan file 'Medal of Honor - Vanguard (USA).iso' tersedia.", iso_path);
-        boot_message(msg, "MOH Vanguard Recomp - ISO Error");
+    char why[1400];
+    uint32_t elf_size = 0;
+    uint8_t *elf = *iso_path ? disc_open(iso_path, &elf_size, why, sizeof(why)) : NULL;
+    if (!elf) {
+        if (!*iso_path) snprintf(why, sizeof(why), "No disc image is chosen. Start the launcher and choose your own disc image of "
+                                                   "Medal of Honor: Vanguard (USA, SLUS-21597).");
+        boot_message(why, "Medal of Honor: Vanguard - disc image");
+        return 1;
     }
 
     EEContext ctx;
@@ -667,14 +640,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (load_elf_segments(elf_path, ctx.ram) != 0) {
-        if (!headless) {
-            char msg[512];
-            snprintf(msg, sizeof(msg), "Gagal membuka ELF:\n%s\n\nJalankan 'python tools/extract_iso.py' terlebih dahulu.", elf_path);
-            boot_message(msg, "MOH Vanguard Recomp - Boot Error");
-        }
+    if (load_elf_segments(elf, elf_size, ctx.ram) != 0) {
+        boot_message("The game program on the disc image cannot be loaded.", "Medal of Honor: Vanguard");
         return 1;
     }
+    free(elf);
 
     /* Initial stack pointer (SetupThread will finalize it) */
     ctx.r[29].u64[0] = EE_RAM_SIZE - 0x1000u; /* $sp */

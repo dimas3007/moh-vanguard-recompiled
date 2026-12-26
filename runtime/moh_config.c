@@ -7,7 +7,7 @@
 #include "moh_config.h"
 
 #define CFG_MAX 256
-static struct { char key[48], val[208]; } g_cfg[CFG_MAX];
+static struct { char key[48], val[1000]; } g_cfg[CFG_MAX];
 static int g_cfg_n = 0;
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
@@ -18,29 +18,36 @@ static char *trim(char *s) {
     return s;
 }
 
+int moh_beside_exe(char *out, size_t n, const char *name) {
+    char path[1024];
+    DWORD len = GetModuleFileNameA(NULL, path, sizeof(path));
+    char *slash = len && len < sizeof(path) ? strrchr(path, '\\') : NULL;
+    out[0] = 0;
+    if (!slash) return -1;
+    slash[1] = 0;
+    int k = snprintf(out, n, "%s%s", path, name);
+    if (k >= 0 && (size_t)k < n) return 0;
+    out[0] = 0;
+    return -1;
+}
+
 static FILE *open_ini(void) {
-    char path[MAX_PATH + 16];
-    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (n && n < MAX_PATH) {
-        char *slash = strrchr(path, '\\');
-        if (slash) {
-            strcpy(slash + 1, "moh.ini");
-            FILE *f = fopen(path, "r");
-            if (f) return f;
-        }
-    }
-    return fopen("moh.ini", "r");
+    char path[1100];
+    FILE *f = moh_beside_exe(path, sizeof(path), "moh.ini") == 0 ? fopen(path, "r") : NULL;
+    return f ? f : fopen("moh.ini", "r");
 }
 
 static BOOL CALLBACK load(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
     FILE *f = open_ini();
-    char line[512];
+    char line[1100];
     while (f && g_cfg_n < CFG_MAX && fgets(line, sizeof(line), f)) {
         char *s = trim(line), *eq = strchr(s, '=');
         if (*s == '#' || *s == ';' || *s == '[' || !eq) continue;
         *eq = 0;
-        for (char *h = eq + 1; (h = strchr(h, '#')) != NULL; h++) /* a comment after the value */
+        char *v = trim(eq + 1), *end = *v == '"' ? strchr(v + 1, '"') : NULL;
+        if (end) { *end = 0; eq = v; } /* "value": may hold a # */
+        else for (char *h = eq + 1; (h = strchr(h, '#')) != NULL; h++) /* a comment after the value */
             if (isspace((unsigned char)h[-1]) || h == eq + 1) { *h = 0; break; }
         snprintf(g_cfg[g_cfg_n].key, sizeof(g_cfg[0].key), "%s", trim(s));
         snprintf(g_cfg[g_cfg_n].val, sizeof(g_cfg[0].val), "%s", trim(eq + 1));

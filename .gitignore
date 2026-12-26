@@ -20,3 +20,5 @@ render/target/
 *.log
 crash.log
 memcard/
+launcher/target/
+launcher/gen/

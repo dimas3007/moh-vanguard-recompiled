@@ -34,6 +34,7 @@
 #include "ee_ctx.h"
 #include "ee_mem.h"
 #include "memcard.h"
+#include "moh_config.h"
 
 /* sceMcRes* result codes */
 #define MC_OK            0
@@ -68,7 +69,8 @@ typedef struct {
 static McFile g_mc_fd[MC_MAX_FD];
 static char g_mc_cwd[2][MC_PATH_MAX] = { "/", "/" };
 static int g_mc_info_seen[2];
-static char g_mc_root[MAX_PATH];
+#define HOST_PATH_MAX 1500 /* UTF-8 */
+static char g_mc_root[1100];
 static McDirEnt *g_mc_list[2];
 static int g_mc_list_n[2], g_mc_list_pos[2];
 static int g_mc_log;
@@ -79,15 +81,9 @@ static int mc_card_present(int port) { return port == 0; }
 
 static const char *mc_root(void) {
     if (!g_mc_root[0]) {
-        char base[MAX_PATH];
+        char base[1024];
         DWORD n = GetEnvironmentVariableA("MOH_MEMCARD_DIR", base, sizeof(base));
-        if (n == 0 || n >= sizeof(base)) {
-            n = GetModuleFileNameA(NULL, base, sizeof(base));
-            char *slash = strrchr(base, '\\');
-            if (!slash) slash = strrchr(base, '/');
-            if (slash) *slash = '\0'; else strcpy(base, ".");
-            strncat(base, "\\memcard", sizeof(base) - strlen(base) - 1);
-        }
+        if ((n == 0 || n >= sizeof(base)) && moh_beside_exe(base, sizeof(base), "memcard") != 0) strcpy(base, "memcard");
         CreateDirectoryA(base, NULL);
         snprintf(g_mc_root, sizeof(g_mc_root), "%s\\slot0", base);
         CreateDirectoryA(g_mc_root, NULL);
@@ -166,7 +162,7 @@ static void mc_host_path(const char *cpath, char *out, size_t outsz) {
 
 static int mc_resolve(int port, const char *name, char *cpath, char *host) {
     if (!mc_normalize(port, name, cpath, MC_PATH_MAX)) return 0;
-    mc_host_path(cpath, host, MAX_PATH * 2);
+    mc_host_path(cpath, host, HOST_PATH_MAX);
     return 1;
 }
 
@@ -184,7 +180,7 @@ static void mc_parent(const char *host, char *out, size_t outsz) {
 }
 
 static int mc_dir_count(const char *host_dir) {
-    char pat[MAX_PATH * 2];
+    char pat[HOST_PATH_MAX];
     snprintf(pat, sizeof(pat), "%s\\*", host_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
@@ -199,7 +195,7 @@ static int mc_dir_count(const char *host_dir) {
 
 /* Clusters (1 KB) used below a host directory, counting 2 entries (512 B each) per cluster. */
 static int mc_used_clusters(const char *host_dir, int depth) {
-    char pat[MAX_PATH * 2];
+    char pat[HOST_PATH_MAX];
     snprintf(pat, sizeof(pat), "%s\\*", host_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
@@ -210,7 +206,7 @@ static int mc_used_clusters(const char *host_dir, int depth) {
         entries++;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (depth < 8) {
-                char sub[MAX_PATH * 2];
+                char sub[HOST_PATH_MAX];
                 snprintf(sub, sizeof(sub), "%s\\%s", host_dir, fd.cFileName);
                 used += mc_used_clusters(sub, depth + 1);
             }
@@ -268,7 +264,7 @@ static void mc_list_add(int port, int *cap, const McDirEnt *e) {
 
 /* New search: list the entries of the path's directory whose names match its last component. */
 static int mc_build_list(int port, const char *name) {
-    char dir[MC_PATH_MAX], host_dir[MAX_PATH * 2];
+    char dir[MC_PATH_MAX], host_dir[HOST_PATH_MAX];
     const char *pat;
     g_mc_list_n[port] = 0;
     g_mc_list_pos[port] = 0;
@@ -303,7 +299,7 @@ static int mc_build_list(int port, const char *name) {
     strcpy(e.name, "..");
     if (mc_match(pat, e.name)) mc_list_add(port, &cap, &e);
 
-    char spec[MAX_PATH * 2];
+    char spec[HOST_PATH_MAX];
     snprintf(spec, sizeof(spec), "%s\\*", host_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(spec, &fd);
@@ -318,7 +314,7 @@ static int mc_build_list(int port, const char *name) {
             e.ctime = fd.ftCreationTime;
             e.mtime = fd.ftLastWriteTime;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                char sub[MAX_PATH * 2];
+                char sub[HOST_PATH_MAX];
                 snprintf(sub, sizeof(sub), "%s\\%s", host_dir, fd.cFileName);
                 e.attr = ATTR_DIR;
                 e.size = (uint32_t)mc_dir_count(sub);
@@ -369,7 +365,7 @@ static int mc_alloc_fd(void) {
 }
 
 static int mc_open(int port, const char *name, uint32_t flags) {
-    char cpath[MC_PATH_MAX], host[MAX_PATH * 2], parent[MAX_PATH * 2];
+    char cpath[MC_PATH_MAX], host[HOST_PATH_MAX], parent[HOST_PATH_MAX];
     if (!mc_resolve(port, name, cpath, host) || strcmp(cpath, "/") == 0) return MC_NOENTRY;
     int kind = mc_kind(host);
     mc_parent(host, parent, sizeof(parent));
@@ -405,7 +401,7 @@ static FILE *mc_fp(int fd) {
 }
 
 static int mc_delete(int port, const char *name) {
-    char cpath[MC_PATH_MAX], host[MAX_PATH * 2];
+    char cpath[MC_PATH_MAX], host[HOST_PATH_MAX];
     if (!mc_resolve(port, name, cpath, host) || strcmp(cpath, "/") == 0) return MC_NOENTRY;
     int kind = mc_kind(host);
     if (kind == 0) return MC_NOENTRY;
@@ -417,14 +413,14 @@ static int mc_delete(int port, const char *name) {
 }
 
 static void mc_wipe(const char *host_dir) {
-    char pat[MAX_PATH * 2];
+    char pat[HOST_PATH_MAX];
     snprintf(pat, sizeof(pat), "%s\\*", host_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-        char sub[MAX_PATH * 2];
+        char sub[HOST_PATH_MAX];
         snprintf(sub, sizeof(sub), "%s\\%s", host_dir, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { mc_wipe(sub); RemoveDirectoryA(sub); }
         else DeleteFileA(sub);
@@ -549,7 +545,7 @@ void hle_mc_rpc(EEContext *ctx, uint32_t fn, uint32_t send_ptr, uint32_t send_si
             memset(o, 0, 0x400);
             memcpy(o, g_mc_cwd[port], strlen(g_mc_cwd[port]));
         }
-        char cpath[MC_PATH_MAX], host[MAX_PATH * 2];
+        char cpath[MC_PATH_MAX], host[HOST_PATH_MAX];
         if (!mc_card_present(port)) ret = MC_NOCARD;
         else if (!mc_resolve(port, name, cpath, host) || mc_kind(host) != 2) ret = MC_NOENTRY;
         else { snprintf(g_mc_cwd[port], MC_PATH_MAX, "%s", cpath); ret = MC_OK; }
@@ -568,7 +564,7 @@ void hle_mc_rpc(EEContext *ctx, uint32_t fn, uint32_t send_ptr, uint32_t send_si
     }
     case 0x0Eu: { /* setFileInfo: timestamps/attributes are not kept on the host */
         int port = (int)ee_rd32(ctx, send_ptr + 0) & 1;
-        char cpath[MC_PATH_MAX], host[MAX_PATH * 2];
+        char cpath[MC_PATH_MAX], host[HOST_PATH_MAX];
         mc_read_name(ctx, send_ptr, name);
         if (!mc_card_present(port)) ret = MC_NOCARD;
         else ret = (mc_resolve(port, name, cpath, host) && mc_kind(host)) ? MC_OK : MC_NOENTRY;

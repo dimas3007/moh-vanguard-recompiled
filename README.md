@@ -1,8 +1,50 @@
-# moh-vanguard-recomp
+# Medal of Honor: Vanguard - PC port
 
-Static MIPS R5900 -> C11 recompiler and native Windows x64 runtime for **Medal of Honor: Vanguard (USA, `SLUS_215.97`)**, inspired by `downhill-revived`.
+An unofficial native Windows port of *Medal of Honor: Vanguard* (PlayStation 2, 2007), made by static recompilation of the
+USA release. It runs in widescreen at the resolution and frame rate of your screen, with mouse and keyboard.
 
-> **Legal Notice:** Bring your own legally dumped `Medal of Honor - Vanguard (USA).iso`. No copyrighted game binaries, assets, IRX modules, or extracted files are committed to this repository.
+## Playing
+
+1. Download `VanguardPCPort-<version>-win64.zip` from the Releases page and unpack it into a folder you can write to (not
+   Program Files).
+2. Start `Launcher.exe`. It is not signed, so Windows may ask: **More info**, **Run anyway**.
+3. Choose your disc image, then press **Play**. The launcher remembers the image; settings and keys are on its other pages.
+
+You need Windows 10 (1903 or newer) or 11, 64-bit, and a graphics card with Vulkan or Direct3D 12. The launcher uses the
+WebView2 runtime, which is part of Windows 11 and of most Windows 10 installations.
+
+### Which disc image
+
+The game is **not included**. You need an image of your own disc, and exactly this release:
+
+| | |
+|---|---|
+| Game | Medal of Honor: Vanguard |
+| Region | **USA** (NTSC-U) |
+| Serial | **SLUS-21597** (on the disc and the spine of the box; `SLUS_215.97` on the disc image) |
+| Format | `.iso`, unchanged and uncompressed (unpack CSO, CHD or ZIP first) |
+| Size | 1,240,137,728 bytes |
+| CRC-32 | `54aeaefb` |
+| MD5 | `6b57bc6bde6b74af3a1376f697f4dec7` |
+| SHA-1 | `7e128ab46f740271252303da41b6a2aab376944b` |
+
+These are the values of the image the port was made and tested with. To compare yours:
+`Get-FileHash -Algorithm SHA1 "your image.iso"` in PowerShell. The file name does not matter. European and Japanese discs do not
+work; the launcher says which disc it found. It checks the game program and the list of files, not every byte, so compare the
+SHA-1 when the game stops in one place again and again.
+
+### State of the port
+
+All eleven levels of the campaign load and follow each other, with saves, movies and sound. They have not all been played
+from start to end yet. The list of known problems is in [docs/STATUS.md](docs/STATUS.md).
+
+## Legal notice
+
+- This is a fan project. It is not made, endorsed or supported by Electronic Arts or Sony. The game, its names and its
+  content belong to their owners.
+- This repository holds no disc image, game program, textures, sound, music or movies, and no code generated from the game.
+- The program in a release contains the game's code translated for the PC, but none of its data files. It reads those from your
+  disc image at every start, after checking it.
 
 ## Architecture
 
@@ -17,33 +59,25 @@ Static MIPS R5900 -> C11 recompiler and native Windows x64 runtime for **Medal o
 | **VIF1 + VU1 + GS** | `gs/vif1.c`, `gs/vu1_jit.c`, `gs/vu1.c`, `gs/gs.c`, `gs/gs_async.c` | VU1 programs are compiled to x86-64 at run time. VU1 and the GS have a thread each. `gs/gs.c` is the software rasterizer (AVX2, several threads): the reference and the fallback. |
 | **Hardware GS renderer** | `gs/gs_hw_front.h`, `render/src/gs_hw.rs`, `gs_hw.wgsl` | Default in window mode: draws the GS primitives on the GPU at window resolution, with MSAA and anisotropic filtering. See `docs/GS_HW.md`. |
 | **Window and input** | `render/src/lib.rs`, `present.rs`, `input.rs`, `hle/input.c` | Rust static library (`wgpu`, `winit`) on Vulkan or Direct3D 12. Mouse and keyboard drive the actions of the game itself; XInput gamepads drive the emulated pad. |
+| **Disc check** | `src/disc.c` | Accepts only the USA release and reads the game program from the image. |
+| **Launcher** | `launcher/` | `Launcher.exe` (Tauri 2): disc image, settings and keys. It writes `moh.ini` and starts the game; the checks and the defaults come from the game exe (`--check-disc`, `--print-ini`). |
 | **Widescreen** | `hle/widescreen.c` | Wider camera, HUD, menus and scope for 16:9 and 21:9. See `docs/WIDESCREEN.md`. |
 
-## Building & Running (Windows x64)
+## Building (Windows x64)
 
 ### Prerequisites
 - Python 3.10+
 - LLVM-MinGW UCRT (`clang`)
 - Rust (`cargo`) with target `x86_64-pc-windows-gnullvm`
-- Your own `Medal of Honor - Vanguard (USA).iso` placed in the parent directory (`../Medal of Honor - Vanguard (USA).iso`).
+- Your own `Medal of Honor - Vanguard (USA).iso` placed in the parent directory (`../Medal of Honor - Vanguard (USA).iso`). The build translates the program on it.
 
 ### Step 1 — Build the Native Rust GPU Renderer (`libmoh_render.a`)
-```powershell
-$llvmBin = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\*LLVM-MinGW*" -Directory | Select-Object -First 1 | Get-ChildItem -Directory | Select-Object -First 1).FullName + "\bin"
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = "$llvmBin\x86_64-w64-mingw32-clang.exe"
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_AR = "$llvmBin\llvm-ar.exe"
-Set-Location render
-cargo build --release --target x86_64-pc-windows-gnullvm
+In Git Bash, with LLVM-MinGW's `bin` folder and `cargo` on `PATH`:
+```sh
+sh tools/build_rust.sh render
 ```
-
-On a host toolchain `stable-x86_64-pc-windows-gnu`, a from-scratch build (empty `render/target`)
-also links host build scripts (`proc-macro2`, `serde_core`, ...) for `x86_64-pc-windows-gnu`.
-Cargo then uses the first `x86_64-w64-mingw32-gcc` on `PATH`. When that is LLVM-MinGW's clang
-wrapper, the link fails with `unable to find library -lgcc_eh`. Point the host linker at the
-Rust toolchain's own self-contained gcc before `cargo build`:
-```powershell
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$(rustc --print sysroot)\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe"
-```
+The script links build scripts with LLVM too, which a `windows-gnu` Rust host needs, and keeps the folders of your PC out of
+the programs.
 
 ### Step 2 — Extract, Analyze, Recompile & Build Standalone EXE
 ```powershell
@@ -53,7 +87,17 @@ python tools\recomp.py
 python tools\build.py   # MOH_JOBS=3 limits it to three compile jobs
 ```
 
-### Step 3: Run
+### Step 3 - Launcher and release package (optional)
+```powershell
+sh tools/build_rust.sh launcher test  # tests of the moh.ini reader and writer
+sh tools/build_rust.sh launcher       # launcher/target/x86_64-pc-windows-gnullvm/release/Launcher.exe
+python tools/package_release.py       # build/release/VanguardPCPort-<version>-win64.zip
+```
+The version is the one in `launcher/Cargo.toml`. The packer refuses programs that hold pieces of the game program, need a missing
+DLL or name folders of your PC. During
+development `MOH_GAME_DIR` tells the launcher where `moh_vanguard.exe` is.
+
+### Step 4 - Run without the launcher
 Double-click `build\moh_vanguard.exe`, or from a terminal in the repository folder:
 ```powershell
 # ISO found as "Medal of Honor - Vanguard (USA).iso" next to the repository folder:
@@ -72,7 +116,7 @@ finished first.
 First start: press a key at the title, choose **New Profile**, confirm the name with OK, answer
 the save question, then **Single Player**.
 
-## Controls
+## Controls and settings
 
 Keys are bound to the actions of the game itself, not to pad buttons (`hle/input.c`), so reload and use, which share one button on the PS2, have a key each.
 
@@ -115,6 +159,7 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 
 | Setting | Default | Values and meaning |
 |---|---|---|
+| `iso` | empty | the disc image, in quotes; empty = `Medal of Honor - Vanguard (USA).iso` next to the exe or up to two folders above it |
 | `renderer` | `hw` | `hw` = graphics card, `sw` = software rasterizer at 640x448 |
 | `scale` | `window` | internal resolution: the picture size in the window, or `1` to `8` times 640x448 |
 | `aspect` | `16:9` | picture shape, from `4:3` to `21:9`; wider shows more at the sides; bars fill the rest of the window |

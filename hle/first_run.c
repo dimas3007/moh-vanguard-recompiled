@@ -4,11 +4,15 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "moh_config.h"
 
 static const char *const TEXT[] = {
     "# Medal of Honor: Vanguard - settings.\n"
     "# Take the # away from a line and change the value; the game reads this file when it starts.\n"
     "# Each line shows the default. Delete the file to get a fresh one.\n"
+    "\n"
+    "# ---- Disc ----\n"
+    "# iso =                   # your disc image of the USA release (SLUS-21597); the launcher fills this in\n"
     "\n"
     "# ---- Picture ----\n"
     "# renderer = hw           # hw = graphics card, sw = processor\n"
@@ -49,17 +53,19 @@ static const char *const TEXT[] = {
 
 extern int moh_input_describe(int i, char *out, size_t n); /* hle/input.c: "bind_x = keys" */
 
+void moh_print_default_ini(FILE *f) {
+    char line[256];
+    for (int i = 0; TEXT[i]; i++) fputs(TEXT[i], f);
+    for (int i = 0; moh_input_describe(i, line, sizeof(line)); i++) fprintf(f, "# %s\n", line);
+}
+
 void moh_write_default_ini(void) {
-    char path[MAX_PATH + 16], line[256];
-    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
-    char *slash = n && n < MAX_PATH ? strrchr(path, '\\') : NULL;
+    char path[1100];
     FILE *f;
-    if (!slash) return;
-    strcpy(slash + 1, "moh.ini");
+    if (moh_beside_exe(path, sizeof(path), "moh.ini") != 0) return;
     if (GetFileAttributesA("moh.ini") != INVALID_FILE_ATTRIBUTES) return;
     f = fopen(path, "wx"); /* fails when it exists */
     if (!f) return;
-    for (int i = 0; TEXT[i]; i++) fputs(TEXT[i], f);
-    for (int i = 0; moh_input_describe(i, line, sizeof(line)); i++) fprintf(f, "# %s\n", line);
+    moh_print_default_ini(f);
     fclose(f);
 }

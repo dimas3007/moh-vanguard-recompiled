@@ -78,6 +78,7 @@ def main():
         os.path.join(ROOT, "gs", "vif0.c"),
         os.path.join(ROOT, "gs", "vu0.c"),
         os.path.join(ROOT, "src", "main.c"),
+        os.path.join(ROOT, "src", "disc.c"),
         os.path.join(GEN_DIR, "recomp_table.c"),
     ] + sorted(glob.glob(os.path.join(GEN_DIR, "recomp_*.c")))
     # Deduplicate recomp_table.c
@@ -119,7 +120,8 @@ def main():
     old_sig = open(stamp_path).read() if os.path.isfile(stamp_path) else ""
     header_mtime = max([os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "runtime", "*.h"))] +
                        [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "hle", "*.h"))] +
-                       [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "gs", "*.h"))] + [0])
+                       [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "gs", "*.h"))] +
+                       [os.path.getmtime(h) for h in glob.glob(os.path.join(ROOT, "src", "*.h"))] + [0])
     force_all = old_sig != flag_sig
 
     print(f"Compiler : {clang}")
@@ -167,12 +169,21 @@ def main():
         print(f"Build FAILED with {len(errors)} error(s).", file=sys.stderr)
         sys.exit(1)
 
+    # Icon, and a manifest that makes UTF-8 the code page of file names
+    res_dir, res_obj = os.path.join(ROOT, "res"), os.path.join(OBJ_DIR, "game_res.o")
+    windres = os.path.join(os.path.dirname(clang), "llvm-windres.exe")
+    res = subprocess.run([windres if os.path.isfile(windres) else "windres", "game.rc", res_obj], cwd=res_dir, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("RESOURCES FAILED:\n" + res.stderr[:2000], file=sys.stderr)
+        sys.exit(1)
+    objs.append(res_obj)
+
     print(f"Linking {OUT_EXE}...")
     link_cmd = [clang, "-o", OUT_EXE, "-static-libgcc"] + objs
     if has_render:
         print(f"  + Native Rust wgpu (DX12/Vulkan) renderer: {render_lib}")
         link_cmd += [render_lib] + RENDER_LIBS
-    link_cmd += ["-lwinmm", "-lm"]
+    link_cmd += ["-lwinmm", "-lbcrypt", "-lm"]
     res = subprocess.run(link_cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print("LINK FAILED:\n" + res.stderr[:2000], file=sys.stderr)

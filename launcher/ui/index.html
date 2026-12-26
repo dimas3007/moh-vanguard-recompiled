@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Medal of Honor: Vanguard - PC port</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav aria-label="Pages">
+  <img src="icon.png" alt="" width="56" height="56">
+  <button data-page="play" aria-current="page">Play</button>
+  <button data-page="settings">Settings</button>
+  <button data-page="keys">Keys</button>
+  <button data-page="about">About</button>
+</nav>
+<main>
+  <section id="play">
+    <h1>Medal of Honor: Vanguard</h1>
+    <p class="sub">Unofficial PC port</p>
+    <div class="disc" id="disc">
+      <h2 id="disc-title">Checking the disc image</h2>
+      <p id="disc-text"></p>
+      <button id="choose">Choose disc image</button>
+    </div>
+  </section>
+  <section id="settings" hidden></section>
+  <section id="keys" hidden>
+    <h1>Keys</h1>
+    <p class="sub">Change replaces the keys of an action, Add gives it one more. Then press a key, a mouse button or turn the wheel.</p>
+    <div id="key-rows"></div>
+  </section>
+  <section id="about" hidden>
+    <h1>About</h1>
+    <p>This is a fan project. Electronic Arts did not make it and does not endorse or support it. The names and the
+    game belong to their owners.</p>
+    <p>No game files come with this program. It reads them from your own copy of the USA disc (SLUS-21597), which stays
+    unchanged.</p>
+    <p>Saves are in the folder <code>memcard</code>, settings in <code>moh.ini</code>, both in the game's folder. To move
+    to a newer version, copy these two into its folder.</p>
+    <p id="version"></p>
+    <button id="folder">Open the game's folder</button>
+  </section>
+</main>
+<footer>
+  <p id="message" role="status"></p>
+  <button id="start" class="primary" disabled>Play</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
