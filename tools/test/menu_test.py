@@ -120,8 +120,8 @@ def main():
     pad2(0)
     it.build_fake_pad()
     env = dict(MOH_MEMCARD_DIR=CARD, MOH_XINPUT_DLL=it.FAKE_DLL, MOH_FAKE_PAD=it.FAKE_PAD, MOH_PAD_PLAYER='2')
-    for part in ((new_profile, menus), (load, medals, multiplayer), (delete,)):
-        g = Menus(iso, '', os.path.join(ROOT, 'build', 'menu_test.log'), env)
+    for n, part in enumerate(((new_profile, menus), (load, medals, multiplayer), (delete,))):
+        g = Menus(iso, '', os.path.join(ROOT, 'build', 'menu_test_%d.log' % n), env)
         try:
             for f in part:
                 print(f.__name__, flush=True)

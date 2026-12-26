@@ -42,6 +42,9 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - In the multiplayer player setup and lobby the mouse works only in the place of player 1 (top left).
 - One test run found player 1 already at "Ready" after the click on "to join", probably with the first profile
   taken as well. It did not come back in 16 further joins; not explained. Back undoes it.
+  Later two of three full runs of `tools/test/menu_test.py` went wrong at the same place (the click was not
+  taken, or the profile list was gone before Options); the third passed 57 of 57 with the same build, and six
+  joins in a loop were right. Its log is now kept per part: `build/menu_test_1.log`.
 - Multiplayer player setup: pictures above their text (Play, Back) stay PS2 buttons, and the free places name
   the keyboard's key although the keyboard is player 1.
 - Split screen starts from the lobby (seen at 16:9 with two players), but nobody has played a match. 2_3 crashed in an earlier build with a

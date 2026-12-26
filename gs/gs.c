@@ -1000,6 +1000,7 @@ static const uint32_t *gs_palette(int is8) {
 }
 
 static int gs_have_avx2(void);
+int ipu_movie_active(void); /* hle/ipu.c */
 static void gs_setup_draw(uint32_t ep) {
     static int s_debug = -1; /* per-draw debug output wanted: never skip */
     if (g_d_valid && ep == g_d_ep && g_d.csr == (_mm_getcsr() & 0xFFC0u) && g_stats_on <= 0 && !s_debug) return;
@@ -1072,6 +1073,14 @@ static void gs_setup_draw(uint32_t ep) {
         static int s_bil = -1;
         if (s_bil < 0) { const char *e = getenv("MOH_GS_BILINEAR"); s_bil = (e && *e == '0') ? 0 : 1; }
         d->bilinear = lin && d->textured && s_bil;
+        /* Movie pictures are drawn in strips 16 texels wide with nearest filtering. Widescreen scales them
+         * (hle/widescreen.c), so they are filtered; clamped, or each strip would blend its two edges. */
+        if (!d->bilinear && s_bil && d->textured && d->fbw >= 8u && d->tw == 16 && d->th >= 256 &&
+            (d->tpsm & 0x3Eu) == 0 && ipu_movie_active()) {
+            d->bilinear = 1;
+            if (d->wms == 0) d->wms = 1;
+            if (d->wmt == 0) d->wmt = 1;
+        }
     }
 
     d->asel = (uint32_t)(c->alpha & 3u);

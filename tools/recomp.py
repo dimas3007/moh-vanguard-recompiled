@@ -120,8 +120,8 @@ MID_HOOKS = {
     0x002B454C: ("hle_ws_menu_text_width", "", "f0"),
     # Clock of the Flash menus: milliseconds of this frame just computed (hle/kernel.c).
     0x002AC870: ("hle_menu_clock", "f20", "r17"),
-    # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop.
-    0x002C054C: ("hle_ws_movie_place", "r20", "f21 f22 f23 f24"),
+    # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop; $f6 x $f5 = its size.
+    0x002C054C: ("hle_ws_movie_place", "r20 f5 f6", "f21 f22 f23 f24"),
     # Cinematic bars: height in $s0.
     0x002A5DC8: ("hle_ws_letterbox", "", "r16"),
     # Sniper scope: texture coordinates of the scope picture.

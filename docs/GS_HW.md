@@ -50,7 +50,8 @@ positions. Sprites compute their texture coordinate from the pixel position and 
 they cover at 1x. Pairs of triangles that form a screen-aligned rectangle (text, HUD) are turned into
 sprites for the same reason. Vertices on the left and top border are not shifted, so that no MSAA sample
 of the first row stays open. Movies and pictures that the game copies 1:1 with nearest filtering are
-filtered linearly at higher resolutions. With MSAA, alpha tests of the kind A >= ref on scene textures
+filtered linearly at higher resolutions. Movies that widescreen scales are filtered in both renderers
+(`gs_setup_draw` in `gs/gs.c`). With MSAA, alpha tests of the kind A >= ref on scene textures
 become sample coverage (smooth foliage and wire).
 
 Above 1x a sprite covers the output pixels of exactly those GS pixels that it covers on the PS2: its edges are

@@ -29,7 +29,7 @@ horizontal tangent is `1/S` times as large.
 | `0x291FD8` | HUD layout: elements keep their side anchor; rows wider than 480 units are centred as a whole (pause menu) |
 | `0x2B2F68` | Flash view: 854-unit stage centred |
 | `0x2B1870`, `0x2B0F28`, `0x2B4600` | Flash shapes and text: 4:3 backdrops are enlarged evenly to cover the screen, covers of the whole stage (from 630 units wide, the Credits one has 794) are widened, things parked beside the stage stay hidden on screens wider than 16:9 |
-| `0x2C054C`, `0x317780` | movies: full screen ones keep 4:3 with black sides, the title movie covers the screen; movie subtitles |
+| `0x2C054C`, `0x317780` | movies: the story movies (640x368, square pixels, 1.74 wide) cover the screen; where that would cut more than 10% (21:9, or below 1.57) they are shown whole with black bars; logo and attract movie (640x448) keep 4:3 with black sides; the title movie covers the screen; movie subtitles |
 | `0x2A5DC8` | cinematic bars: no negative height |
 | `0x2505D8`, `0x2506BC` | scripted text without a side anchor: centred 4:3 area |
 | `0x2B4494`, `0x2B454C` | Flash text: the retail code moves the baseline by the X scale and returns the width in screen units; corrected to Y scale and stage units |
@@ -50,7 +50,8 @@ The scope was tested on the M1 Garand of 1_2 by setting the weapon's "always sco
 ## Known limits
 
 - Backdrops lose their top and bottom edge (a quarter of the height at 16:9).
-- Full-screen movies are 4:3 material and keep black sides.
+- The EA logo and the attract movie are 4:3 material and keep black sides. The story movies lose 2% of their
+  height at 16:9 and 8% of their width at 16:10; at 21:9 they have black sides.
 - `fov` applies to the weapon as well; above about 1.3 the cut end of the weapon model shows.
 - On screens wider than 16:9 main menu entries outside the 854-unit stage are hidden.
 - Not tested: split-screen multiplayer, and world-anchored multiplayer icons.

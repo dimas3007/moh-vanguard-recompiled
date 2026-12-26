@@ -123,9 +123,13 @@ void hle_ws_script_text(EEContext *ctx) {
     wrf(ctx, e + 0x20u, rdf(ctx, e + 0x20u) + (float)rd32(ctx, SCREEN_W) * 0.5f * (1.0f - ws_scale()));
 }
 
-/* 0x002C0268 places a movie: $f22/$f21 = X/Y scale, $f23/$f24 = left/top. Movies are 4:3 pictures.
- * Played full screen they keep their shape, with black sides; the title movie behind the main menu
- * ($s4 = 1, stage units) is enlarged evenly like the other menu backdrops. */
+/* 0x002C0268 places a movie: $f22/$f21 = X/Y scale, $f23/$f24 = left/top, $f6/$f5 = width/height
+ * of the picture. The logo and the attract movie are 640x448, 4:3: they keep their shape, with black sides.
+ * The title movie behind the main menu ($s4 = 1, stage units) is enlarged evenly like the other menu backdrops.
+ * The story movies are 640x368, made with square pixels (lettering and logos have the same shape in both
+ * sizes): 1.74 wide. They cover the screen, which cuts 2% at 16:9. Where that would cut more than
+ * MOVIE_CUT (21:9, or nearly 4:3), the whole picture is shown with black bars. */
+#define MOVIE_CUT 0.1f
 void hle_ws_movie_place(EEContext *ctx) {
     if (!ws_on()) return;
     float s = ws_scale();
@@ -134,6 +138,17 @@ void hle_ws_movie_place(EEContext *ctx) {
         ctx->f[21].f /= s;
         ctx->f[23].f = STAGE_W * 0.5f - (STAGE_W * 0.5f - ctx->f[23].f) / s;
         ctx->f[24].f = STAGE_H * 0.5f - (STAGE_H * 0.5f - ctx->f[24].f) / s;
+    } else if (ctx->f[5].f > 0.0f && ctx->f[6].f / ctx->f[5].f > 1.5f) {
+        float pw = ctx->f[6].f, ph = ctx->f[5].f, w = (float)rd32(ctx, SCREEN_W), h = (float)rd32(ctx, SCREEN_H);
+        float rel = pw / ph / moh_aspect(); /* shape of the picture relative to the screen */
+        int cover = (rel < 1.0f ? rel : 1.0f / rel) >= 1.0f - MOVIE_CUT;
+        int by_width = cover == (rel < 1.0f);
+        float over = 1.0f + 2.0f / w; /* a pixel beyond each side: the picture starts half a pixel late */
+        float show_w = over * (by_width ? w : w * rel), show_h = over * (by_width ? h / rel : h);
+        ctx->f[22].f = show_w / pw;
+        ctx->f[21].f = show_h / ph;
+        ctx->f[23].f = (w - show_w) * 0.5f;
+        ctx->f[24].f = (h - show_h) * 0.5f;
     } else {
         float mid = (float)rd32(ctx, SCREEN_W) * 0.5f;
         ctx->f[22].f *= s;
