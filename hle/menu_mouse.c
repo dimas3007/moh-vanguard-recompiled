@@ -29,7 +29,11 @@ enum { KEY_LEFT = 1, KEY_RIGHT = 2, KEY_UP = 0x0E, KEY_DOWN = 0x0F, KEY_NONE = 0
 #define BAR_RIGHT 657.0f
 #define ARROWS_LEFT 425.0f
 #define ARROWS_MIDDLE 565.0f
-enum { B_TRIANGLE = 1 << 12, B_CIRCLE = 1 << 13, B_CROSS = 1 << 14 };
+/* Multiplayer player setup and lobby: four places; keyboard and mouse are the first, at the top left. */
+#define SETUP       "ui_0."
+#define PLACE_RIGHT 427.0f
+#define PLACE_BOTTOM 261.0f
+enum { B_RIGHT = 1 << 5, B_LEFT = 1 << 7, B_TRIANGLE = 1 << 12, B_CIRCLE = 1 << 13, B_CROSS = 1 << 14 };
 
 extern void moh_dispatch(EEContext *ctx, uint32_t pc);
 extern float moh_aspect(void);
@@ -76,7 +80,8 @@ void moh_host_pointer_reset(void) {
 }
 
 /* Keyboard or gamepad in use. */
-void moh_pointer_hide(void) { g_visible = 0; }
+static volatile int g_row; /* row of the game settings that the pointer chose, see menu() */
+void moh_pointer_hide(void) { g_visible = 0; g_row = 0; }
 
 /* Where the window draws the arrow; 0 = nowhere. */
 int moh_pointer(float *fx, float *fy) {
@@ -171,27 +176,38 @@ static int hit(EEContext *ctx, const char *clip, float x, float y) {
 /* ---- Help texts: "(Enter) Select", "(Esc) Back" ---- */
 
 typedef struct { uint16_t button; float l, t, r, b; ULONGLONG seen; } Help;
-static Help g_help[8];
+enum { N_HELP = 24 }; /* up to five per place in the multiplayer screens */
+static Help g_help[N_HELP];
+static int fresh(const Help *h) { return h->button && GetTickCount64() - h->seen < 150u; }
 
 /* hle/menu_keys.c draws the picture or name of a button and its text here (stage units of the texts). */
 void moh_menu_help(uint16_t button, float l, float t, float r, float b) {
     Help *h = NULL;
     ULONGLONG now = GetTickCount64();
-    for (int i = 0; i < 8; i++) {
-        if (g_help[i].button == button) { h = &g_help[i]; break; }
+    for (int i = 0; i < N_HELP; i++) {
+        if (g_help[i].button == button && fabsf(g_help[i].l - l) < 4.0f && fabsf(g_help[i].t - t) < 4.0f) { h = &g_help[i]; break; }
         if (!h || g_help[i].seen < h->seen) h = &g_help[i];
     }
     *h = (Help){ button, l, t, r, b, now };
 }
 static int helps(void) {
     int n = 0;
-    for (int i = 0; i < 8; i++) n += g_help[i].button && GetTickCount64() - g_help[i].seen < 150u;
+    for (int i = 0; i < N_HELP; i++) n += fresh(&g_help[i]);
     return n;
 }
 static uint16_t help_at(float x, float y) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < N_HELP; i++) {
         const Help *h = &g_help[i];
-        if (h->button && GetTickCount64() - h->seen < 150u && x > h->l - 6.0f && x < h->r + 6.0f && y > h->t - 6.0f && y < h->b + 6.0f) return h->button;
+        if (fresh(h) && x > h->l - 6.0f && x < h->r + 6.0f && y > h->t - 6.0f && y < h->b + 6.0f) return h->button;
+    }
+    return 0;
+}
+
+/* "Press (Enter) to join", "Ready": the words around the picture of the button belong to it. */
+static int accept_near(float x, float y) {
+    for (int i = 0; i < N_HELP; i++) {
+        const Help *h = &g_help[i];
+        if (fresh(h) && h->button == B_CROSS && fabsf(x - (h->l + h->r) * 0.5f) < 75.0f && y > h->t - 40.0f && y < h->b + 30.0f) return 1;
     }
     return 0;
 }
@@ -314,16 +330,16 @@ static void typewriter(EEContext *ctx, float x, float y, int moved, int clicks, 
 
 static const char *const MENUS[] = { "profileMenu", "mainmenu", "campMenu", "extrasMenu", "sp_diff_menu", "MissSelect_Husky",
     "ms_neptune_menu", "ms_mg_menu", "ms_varsity_menu", "medalMenu", "optionsMenu", "avOptionMenu", "gameSetOptionsMenu",
-    "cntrConfigMenu", "aMenu", "aMenu1", "aMenu3", "levelListMenu", "menuInput0", "menuInput1", "menuInput2", "menuInput3",
-    "mcMenuProfiles", "mcMenuPlayerName", "mcMenuCtrlConfig", "mcMenuCtrlOptions" };
+    "cntrConfigMenu", "aMenu", "aMenu1", "aMenu3", "levelListMenu", "menuInput0",
+    SETUP "mcMenuProfiles", SETUP "mcMenuPlayerName", SETUP "mcMenuCtrlConfig", SETUP "mcMenuCtrlOptions" };
 enum { N_MENUS = sizeof(MENUS) / sizeof(MENUS[0]) };
 
 /* What a click or a movement started and later frames finish. */
 static struct {
     enum { J_NONE, J_LINE, J_SLIDER, J_CAROUSEL } what;
     char clip[96], text[32], now[32];
-    int line, accept, last, same;
-    float want, y;
+    int line, accept, last, same, pad;
+    float want, y, left, right; /* left, right: the bar of the slider */
     ULONGLONG end, since;
 } g_job;
 
@@ -336,6 +352,14 @@ static const char *find_menu(EEContext *ctx) {
         if (*call(ctx, clip, "get_focusIndex")) { last = m; return MENUS[m]; }
     }
     return NULL;
+}
+
+/* One step to the previous or next value. The multiplayer screens with four places do not take the key
+ * events, so press the button of the first pad. (Their function nextButton compares its argument with
+ * numbers, and arguments from here are strings.) */
+static void step(EEContext *ctx, int pad, int right) {
+    if (pad) moh_menu_press(right ? B_RIGHT : B_LEFT);
+    else key(ctx, right ? KEY_RIGHT : KEY_LEFT);
 }
 
 static void job(EEContext *ctx) {
@@ -353,14 +377,14 @@ static void job(EEContext *ctx) {
             key(ctx, now < g_job.line ? KEY_DOWN : KEY_UP);
         }
     } else if (g_job.what == J_SLIDER) {
-        /* All option pages have the bar in the same place: 0..100 in steps of 5. */
+        /* 0..100 in steps of 5 */
         int now = atoi(call(ctx, g_job.clip, "get_selection"));
-        int want = 5 * (int)lrintf(20.0f * fminf(fmaxf((g_job.want - BAR_LEFT) / (BAR_RIGHT - BAR_LEFT), 0.0f), 1.0f));
+        int want = 5 * (int)lrintf(20.0f * fminf(fmaxf((g_job.want - g_job.left) / (g_job.right - g_job.left), 0.0f), 1.0f));
         if (now == want) { if (!g_held) g_job.what = J_NONE; }
         else if (now != g_job.last || ++g_job.same > 6) {
             g_job.last = now;
             g_job.same = 0;
-            key(ctx, now < want ? KEY_RIGHT : KEY_LEFT);
+            step(ctx, g_job.pad, now < want);
         }
     } else { /* J_CAROUSEL: turn until the text that was clicked is in the middle */
         char now[32];
@@ -407,17 +431,84 @@ static int list_row(EEContext *ctx, const char *clip, float y) {
     return k;
 }
 
+/* Service Record. The controls of the menu have no area, the medals beside them do; those areas overlap, so
+ * take the one that reaches furthest to both sides. */
+static void medals(EEContext *ctx, const char *m, float x, float y) {
+    static const char *const CLIPS[] = { "mcCampaignMedal", "mcBronzeStars", "mcSilverStar", "mcWings", "mcWwIiVictory",
+        "mcOakLeaf", "mcWeaponExperts", "mcMarksmans" }; /* in the order of the controls */
+    int best = -1, most = -1;
+    for (int i = 0; i < 8; i++) {
+        char c[64];
+        int n = 0;
+        snprintf(c, sizeof(c), PATH "%s", CLIPS[i]);
+        if (hit(ctx, c, x, y) != 1) continue;
+        if (i == 3 && strcmp(call(ctx, PATH "wingsBtn", "getlock"), "true") == 0) continue; /* not in every campaign */
+        for (int d = 12; d <= 144; d += 12) n += (hit(ctx, c, x - (float)d, y) == 1) + (hit(ctx, c, x + (float)d, y) == 1);
+        if (n > most) { most = n; best = i; }
+    }
+    if (best < 0 || best == atoi(call(ctx, m, "get_focusIndex"))) return;
+    if (g_log) printf("[MOUSE] medal %s\n", CLIPS[best]);
+    calli(ctx, m, "setFocus", best);
+    call1(ctx, "_global", "playMenuSound", "Navigate");
+}
+
+/* Multiplayer game settings: two rows below the third are missing from the menu's list of controls. The
+ * arrow keys reach them from the third row. Returns 1 if the pointer is on one of them. */
+static int extra_row(EEContext *ctx, const char *m, float x, float y, int clicks) {
+    static const char *const ROWS[] = { PATH "spnMaxTime", PATH "spnFriendlyFire" };
+    for (int i = 0; i < 2; i++) {
+        if (hit(ctx, ROWS[i], x, y) != 1) continue;
+        if (strcmp(call(ctx, ROWS[i], "getlock"), "true") == 0) return 1;
+        if (g_row != i + 1 || atoi(call(ctx, m, "get_focusIndex")) != -1) {
+            calli(ctx, m, "setFocus", 2);
+            for (int k = 0; k <= i; k++) calli(ctx, m, "nextButton", 1);
+            g_row = i + 1;
+        }
+        if (clicks) key(ctx, x > ARROWS_LEFT && x < ARROWS_MIDDLE ? KEY_LEFT : KEY_RIGHT);
+        return 1;
+    }
+    g_row = 0;
+    return 0;
+}
+
+/* hitTest finds nothing in the player setup: the places of its controls, for the first player. */
+static int setup_hit(const char *control, float x, float y) {
+    static const struct { const char *name; float t, b; } ROWS[] = {
+        { "spnInvertY", 119.0f, 153.0f }, { "spnVibration", 153.0f, 191.0f }, { "sliderXYSensitivity", 191.0f, 224.0f } };
+    static const char PROFILE[] = "mcMiniProfile"; /* 0..7: two columns of four */
+    if (strncmp(control, PROFILE, sizeof(PROFILE) - 1) == 0) {
+        int k = atoi(control + sizeof(PROFILE) - 1);
+        float left = k < 4 ? 156.0f : 292.0f, top = 119.0f + 26.2f * (float)(k & 3);
+        return x >= left && x < left + 135.0f && y >= top && y < top + 26.2f;
+    }
+    for (int i = 0; i < 3; i++) if (strcmp(control, ROWS[i].name) == 0) return x > 156.0f && y >= ROWS[i].t && y < ROWS[i].b;
+    return 0;
+}
+
+/* Does a click at x choose the previous value? */
+static int previous(const char *name, const char *control, float x) {
+    if (strcmp(name, "menuInput0") == 0) return x > 392.0f && x < 409.0f; /* both arrows at the right edge */
+    if (strncmp(name, SETUP, sizeof(SETUP) - 1) == 0) return x < 250.0f;
+    if (strcmp(control, "spnMap") == 0) return x < 250.0f;
+    return x > ARROWS_LEFT && x < ARROWS_MIDDLE;
+}
+
 static void menu(EEContext *ctx, const char *name, float x, float y, int clicks) {
     char m[64], c[96], id[32];
+    int setup = strncmp(name, SETUP, sizeof(SETUP) - 1) == 0;
+    int places = setup || strcmp(name, "menuInput0") == 0;
+    if (places && (x >= PLACE_RIGHT || y >= PLACE_BOTTOM)) return;
     snprintf(m, sizeof(m), PATH "%s", name);
     uint16_t help = clicks ? help_at(x, y) : 0;
     if (help) { moh_menu_press(help); return; }
+    if (strcmp(name, "medalMenu") == 0) { medals(ctx, m, x, y); return; }
+    if (strcmp(name, "avOptionMenu") == 0 && extra_row(ctx, m, x, y, clicks)) return;
     int focus = atoi(call(ctx, m, "get_focusIndex"));
     for (int i = 0; i < 16; i++) {
         const char *control = calli(ctx, m, "getControl", i);
         if (!*control || strcmp(control, "undefined") == 0) break;
-        snprintf(c, sizeof(c), "%s%s", strncmp(control, "_level0", 7) == 0 ? "" : PATH, control);
-        if (hit(ctx, c, x, y) != 1) continue;
+        snprintf(c, sizeof(c), "%s%s", strncmp(control, "_level0", 7) == 0 ? "" : setup ? PATH SETUP : PATH, control);
+        if (setup ? !setup_hit(control, x, y) : hit(ctx, c, x, y) != 1) continue;
         snprintf(id, sizeof(id), "%s", call(ctx, c, "getID"));
         if (g_log && clicks) printf("[MOUSE] click %s %d %s (%s) at %.0f,%.0f\n", name, i, c, id, (double)x, (double)y);
         if (strcmp(call(ctx, c, "getlock"), "true") == 0) return;
@@ -425,7 +516,7 @@ static void menu(EEContext *ctx, const char *name, float x, float y, int clicks)
             if (g_log) printf("[MOUSE] focus %s %d %s (%s) from %d\n", name, i, c, id, focus);
             calli(ctx, m, "setFocus", i);
             call1(ctx, "_global", "playMenuSound", "Navigate");
-            key(ctx, KEY_NONE); /* some menus look at the focus after a key only */
+            if (!places) key(ctx, KEY_NONE); /* some menus look at the focus after a key only */
         }
         if (strcmp(id, "ScrollingList") == 0) {
             int k = list_row(ctx, c, y);
@@ -437,8 +528,12 @@ static void menu(EEContext *ctx, const char *name, float x, float y, int clicks)
             }
         } else if (!clicks) {
         } else if (strcmp(id, "std_slider") == 0) {
-            if (x >= BAR_LEFT - 8.0f && x <= BAR_RIGHT + 8.0f) {
+            float left = setup ? 201.0f : BAR_LEFT, right = setup ? 382.0f : BAR_RIGHT;
+            if (x >= left - 8.0f && x <= right + 8.0f) {
                 start_job(J_SLIDER, c, y, 60000);
+                g_job.left = left;
+                g_job.right = right;
+                g_job.pad = places;
                 g_job.want = x;
             }
         } else if (strcmp(control, "mainMenuSpinner") == 0) {
@@ -451,7 +546,7 @@ static void menu(EEContext *ctx, const char *name, float x, float y, int clicks)
             }
         } else if (id[0]) moh_menu_press(B_CROSS);
         else { /* a value between two arrows */
-            key(ctx, x > ARROWS_LEFT && x < ARROWS_MIDDLE ? KEY_LEFT : KEY_RIGHT);
+            step(ctx, places, !previous(name, strrchr(c, '.') + 1, x));
         }
         return;
     }
@@ -513,7 +608,15 @@ void hle_menu_mouse_tick(EEContext *ctx) {
         else if (clicks) { /* a question, or "Press any button" */
             uint16_t b = help_at(x, y);
             if (g_log) printf("[MOUSE] click without a menu: alert %d, %d help texts, button %04X\n", alert, helps(), b);
-            if (b) moh_menu_press(b);
+            if (!alert && hit(ctx, PATH "ui_0", 0.0f, 0.0f) >= 0) { /* player setup without a menu: join, ready, waiting */
+                if (x >= PLACE_RIGHT || y >= PLACE_BOTTOM) return;
+                char text[32];
+                float at; /* the triangle of the first page is a picture of its own, not recognised as a button */
+                if (!b && (moh_menu_text_at(x, y, text, sizeof(text), &at) || moh_menu_text_at(x + 24.0f, y, text, sizeof(text), &at))
+                    && strcmp(text, "Back") == 0) b = B_TRIANGLE;
+                if (!b && accept_near(x, y)) b = B_CROSS;
+                if (b) moh_menu_press(b);
+            } else if (b) moh_menu_press(b);
             else if (helps() < 2) moh_menu_press(B_CROSS);
         }
     }

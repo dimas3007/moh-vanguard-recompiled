@@ -1,8 +1,9 @@
-"""menu_test.py <iso>: mouse and typed text in the menus, driven by window messages. About three minutes.
+"""menu_test.py <iso>: mouse and typed text in the menus, driven by window messages. About five minutes.
 
 Starts with an empty memory card (build/run/menu_card), types a profile name, saves it, visits the menus with
 the mouse, then starts the game again and loads the
-profile, and at last deletes it. See input_test.py for the window harness."""
+profile, looks at the medals, sets up a multiplayer game against a synthetic second gamepad, and at last
+deletes the profile. See input_test.py for the window harness."""
 import os
 import re
 import shutil
@@ -115,8 +116,12 @@ def main():
     shutil.rmtree(CARD, ignore_errors=True)
     os.makedirs(CARD)
     bad = 0
-    for part in ((new_profile, menus), (load,), (delete,)):
-        g = Menus(iso, '', os.path.join(ROOT, 'build', 'menu_test.log'), dict(MOH_MEMCARD_DIR=CARD))
+    os.makedirs(os.path.dirname(it.FAKE_PAD), exist_ok=True)
+    pad2(0)
+    it.build_fake_pad()
+    env = dict(MOH_MEMCARD_DIR=CARD, MOH_XINPUT_DLL=it.FAKE_DLL, MOH_FAKE_PAD=it.FAKE_PAD, MOH_PAD_PLAYER='2')
+    for part in ((new_profile, menus), (load, medals, multiplayer), (delete,)):
+        g = Menus(iso, '', os.path.join(ROOT, 'build', 'menu_test.log'), env)
         try:
             for f in part:
                 print(f.__name__, flush=True)
@@ -140,6 +145,118 @@ def load(g):
     g.wait('the list is back', lambda: not alert(g) and g.focus_of('profileMenu') != '')
     g.click(0.39, 0.44)
     g.shown('mainmenu', 'click on the saved profile loads it')
+
+
+def medals(g):
+    """Service Record: the medals under the pointer, in the order of the menu's controls."""
+    time.sleep(2)
+    g.click(0.806, 0.789)  # Multiplayer turns to the middle and opens
+    time.sleep(5)
+    g.click(0.35, 0.51)  # Back
+    g.shown('mainmenu', 'Back leaves the player setup')
+    g.tap('right')  # each visit starts at Single Player; Service Record is two further
+    time.sleep(1.5)
+    g.click(0.8, 0.789)
+    g.shown('medalMenu', 'click on Service Record')
+    time.sleep(2)
+    got = []
+    for x, y in ((0.705, 0.31), (0.51, 0.31), (0.284, 0.31), (0.289, 0.49), (0.519, 0.51), (0.723, 0.49), (0.292, 0.66), (0.709, 0.66)):
+        g.move(x, y)
+        got.append(g.focus_of('medalMenu'))
+    g.check('the pointer chooses each medal', got == list('21034567'), got)
+    g.do('shot build/run/menu_medals.ppm 960 540')
+    g.click(0.5, 0.9)
+    g.shown('mainmenu', 'Back leaves the medals')
+
+
+def pad2(buttons):
+    with open(it.FAKE_PAD, 'w') as f:
+        f.write('%x 0 0 0 0 0 0' % buttons)
+
+
+def press2(buttons, wait=2.5):
+    pad2(buttons)
+    time.sleep(0.15)
+    pad2(0)
+    time.sleep(wait)
+
+
+def value(g, clip, fn='getValue'):
+    return g.ask(fn, '_level0.mcFG.' + clip)
+
+
+def clicks(g, name, clip, steps, fn='getValue'):
+    """steps: (x, y, change), change = +1, -1 or 0 values, or the text of the value expected."""
+    for x, y, want in steps:
+        a = value(g, clip, fn)
+        g.click(x, y, 1.5)
+        b = value(g, clip, fn)
+        g.check('%s at %.2f' % (name, x), b == want if isinstance(want, str) else a != '' and b == str(int(a) + want), (a, b))
+
+
+def multiplayer(g):
+    A = 0x1000
+    time.sleep(2)
+    g.click(0.806, 0.789, 6)
+    g.click(0.34, 0.75, 2)
+    g.check('a click on the place of another player does nothing', g.focus_of('ui_0.mcMenuProfiles') == '')
+    g.click(0.34, 0.394)
+    g.shown('ui_0.mcMenuProfiles', 'click on "to join"')
+    g.do('shot build/run/menu_join.ppm 960 540')
+    press2(A)
+    got = []
+    for x, y in ((0.26, 0.38), (0.42, 0.32), (0.26, 0.435), (0.58, 0.38), (0.42, 0.26)):
+        g.move(x, y)
+        got.append(g.focus_of('ui_0.mcMenuProfiles'))
+    g.check('the pointer chooses a player profile, only in the first place', got == list('25334'), got)
+    g.click(0.42, 0.32, 5)
+    g.click(0.27, 0.515, 5)  # Options
+    g.click(0.34, 0.435)  # Next, past the name
+    g.shown('ui_0.mcMenuCtrlOptions', 'Options')
+    clicks(g, 'invert y', 'ui_0.spnInvertY', ((0.446, 0.287, '1'), (0.228, 0.287, '2')))
+    clicks(g, 'vibration', 'ui_0.spnVibration', ((0.446, 0.373, '2'), (0.228, 0.373, '1')))
+    clicks(g, 'sensitivity', 'ui_0.sliderXYSensitivity', ((0.375, 0.453, '70'), (0.237, 0.453, '0')), 'get_selection')
+    g.click(0.387, 0.515, 5)  # Next
+    g.click(0.34, 0.435, 3)  # Play
+    press2(A)
+    press2(A)
+    g.wait('changed options: the game asks to save', lambda: alert(g))
+    saved = lambda: max(os.path.getmtime(os.path.join(d, f)) for d, _, fs in os.walk(CARD) for f in fs)
+    old = saved()
+    g.do('shot build/run/menu_save1.ppm 960 540')
+    g.click(0.45, 0.617, 6)  # Yes
+    g.do('shot build/run/menu_save2.ppm 960 540')
+    for _ in range(3):  # overwrite: Yes, on the right here; then Continue
+        if not alert(g):
+            break
+        g.click(0.55, 0.617, 6)
+    g.check('the profile was saved', saved() > old)
+    g.shown('avOptionMenu', 'choice of the game')
+    g.move(0.32, 0.433)
+    g.check('the pointer chooses the game', g.focus_of('avOptionMenu') == '2')
+    g.click(0.32, 0.249, 5)
+    clicks(g, 'map', 'spnMap', ((0.787, 0.327, 1), (0.212, 0.327, -1)))
+    clicks(g, 'score', 'spnScore', ((0.584, 0.442, -1), (0.811, 0.442, 1)))
+    clicks(g, 'time', 'spnMaxTime', ((0.811, 0.618, 1), (0.584, 0.618, -1)))
+    clicks(g, 'locked friendly fire', 'spnFriendlyFire', ((0.811, 0.707, 0),))
+    clicks(g, 'team', 'spnTeamPlay', ((0.811, 0.531, '1'),))
+    clicks(g, 'friendly fire', 'spnFriendlyFire', ((0.811, 0.707, 1), (0.584, 0.707, -1)))
+    g.click(0.437, 0.9)  # Select
+    g.shown('menuInput0', 'lobby')
+    clicks(g, 'team of player 1', 'spnTeamP0', ((0.486, 0.267, '2'), (0.4725, 0.267, '1')))
+    clicks(g, 'skin of player 1', 'spnSkinP0', ((0.486, 0.333, '2'), (0.4725, 0.333, '1')))
+    clicks(g, 'team of player 2', 'spnTeamP1', ((0.804, 0.267, 0),))
+    g.click(0.55, 0.515, 1)  # Confirm of player 2
+    clicks(g, 'not confirmed by the click on player 2', 'spnTeamP0', ((0.486, 0.267, '2'), (0.4725, 0.267, '1')))
+    g.click(0.231, 0.515, 1.5)  # Confirm
+    clicks(g, 'confirmed: locked', 'spnTeamP0', ((0.486, 0.267, 0),))
+    g.do('shot build/run/menu_lobby.ppm 960 540')
+    g.click(0.381, 0.515, 1.5)  # Change
+    clicks(g, 'after Change', 'spnTeamP0', ((0.486, 0.267, '2'), (0.4725, 0.267, '1')))
+    g.click(0.231, 0.515, 1.5)
+    press2(A)
+    g.wait('both confirmed: the game starts', lambda: g.focus_of('menuInput0') == '' and 'play=1' in g.do('player'), 60)
+    g.do('shot build/run/menu_match.ppm 960 540')
 
 
 def delete(g):

@@ -136,6 +136,10 @@ int hle_menu_shape(EEContext *ctx) {
             float bottom = best->middle * 2.0f - best->top;
             moh_menu_help(b, right - (label ? 9.0f * (float)(strlen(label) + 2) : 32.0f * rdf(ctx, MENU_MATRIX)), best->top, best->right, bottom);
         }
+        else { /* player setup: the text is above and below the picture, or further away */
+            float left = right - 32.0f * rdf(ctx, MENU_MATRIX);
+            moh_menu_help(b, left - 12.0f, y - 14.0f, right + (b == 1u << 12 ? 40.0f : 12.0f), y + 30.0f);
+        }
         if (label) {
             float left = best->left, top = best->top;
             for (int i = 0; i < n; i++) /* once more for each layer: shadow and text */

@@ -159,7 +159,7 @@ Other environment variables: `MOH_MEMCARD_DIR=<folder>` puts the saved games els
 
 `pad_triggers = 1` puts fire and aim on RT and LT, grenade and sprint on RB and LB.
 
-Multiplayer is split screen and starts with two or more players. Two gamepads are controllers 1 and 2; keyboard and mouse always belong to player 1. To play keyboard and mouse against one gamepad, set `pad_player = 2`. The multitap (players 3 and 4) is not emulated.
+Multiplayer is split screen and starts with two or more players. Two gamepads are controllers 1 and 2; keyboard and mouse always belong to player 1. To play keyboard and mouse against one gamepad, set `pad_player = 2`. The mouse works in the player setup, the game settings and the lobby, for player 1 in the place at the top left. The multitap (players 3 and 4) is not emulated.
 
 ### Input tests
 

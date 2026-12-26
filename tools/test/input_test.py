@@ -171,8 +171,9 @@ class Game:
         self.check('level started, gameplay keys active', self.mode() == 'gameplay', 'after %.0f s, frame %.0f ms' % (time.time() - t, s['dt'] * 1000))
 
     def close(self):
-        with open(self.live, 'a') as f:
-            f.write('exit\n')
+        if self.p.poll() is None:  # the file belongs to the next game otherwise
+            with open(self.live, 'a') as f:
+                f.write('exit\n')
         try:
             self.p.wait(30)
         except subprocess.TimeoutExpired:

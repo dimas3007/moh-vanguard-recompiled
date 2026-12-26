@@ -39,10 +39,12 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - The heaviest scenes stay near 60 fps on a busy PC, far from 180 (table above).
 - Above 60 fps: the rate of fire of soldiers and vehicles were not compared with 60.
 - Not tested: a real XInput pad, and a second monitor.
-- The pointer does not choose medals or the entries of the multiplayer lobby; the keys do.
+- In the multiplayer player setup and lobby the mouse works only in the place of player 1 (top left).
+- One test run found player 1 already at "Ready" after the click on "to join", probably with the first profile
+  taken as well. It did not come back in 16 further joins; not explained. Back undoes it.
 - Multiplayer player setup: pictures above their text (Play, Back) stay PS2 buttons, and the free places name
   the keyboard's key although the keyboard is player 1.
-- Split screen was not looked at with widescreen or the new input. 2_3 crashed in an earlier build with a
+- Split screen starts from the lobby (seen at 16:9 with two players), but nobody has played a match. 2_3 crashed in an earlier build with a
   null virtual call at `0x0040D23C` (in `fn_0040D1C8`) when the player walks after a direct start.
 - Texture memory: a second program that fills the video memory of a 4 GB card makes the game drop to a few fps;
   there is no fallback.
@@ -147,7 +149,7 @@ The boot flow depends on the card folder. Scripts, with a `MOH_MEMCARD_DIR` per 
 - `tools/test/window_test.py <iso>`: full screen, pointer and title bar in a window that really has the focus. It
   uses the real mouse pointer for about a minute.
 - `tools/test/menu_test.py <iso>`: mouse and typed text in the menus through window messages: new profile, save,
-  difficulty, load, delete. The code is `hle/menu_mouse.c`, which calls the functions of the Flash menus by name.
+  difficulty, load, medals, multiplayer up to the start of a match, delete. The code is `hle/menu_mouse.c`, which calls the functions of the Flash menus by name.
 - `tools/test/tomenu_mc_new.txt` / `tolevel_mc_new.txt`: empty card folder. Creates the default
   profile ("Keegan"), saves it, then main menu (and Single Player, Veteran, level 1_1).
 - `tools/test/tomenu_mc_load.txt` / `tolevel_mc_load.txt`: card that already holds that profile.
