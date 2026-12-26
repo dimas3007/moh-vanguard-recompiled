@@ -14,6 +14,9 @@ extern "C" {
     fn moh_host_release_all();
     fn moh_host_focus_lost();
     fn moh_host_capture() -> i32;
+    fn moh_host_pointer(fx: f32, fy: f32);
+    fn moh_host_pointer_reset();
+    fn moh_host_char(c: u32);
     fn moh_cfg_int(name: *const std::ffi::c_char, def: i32) -> i32;
 }
 
@@ -90,19 +93,27 @@ impl WindowInput {
     fn set_pointer(&mut self, win: &Window, pointer: i32) {
         if pointer == self.pointer { return; }
         let was_held = self.pointer != POINTER_FREE;
+        let left_play = self.pointer == POINTER_PLAY;
         self.pointer = pointer;
+        unsafe { moh_host_pointer_reset() }
         if background_test() {
             let mode = match pointer { POINTER_FREE => "pointer free", POINTER_PLAY => "gameplay", _ => "menu" };
             win.set_title(&format!("{TITLE} | AUTOMATED TEST, no sound, do not play here | {mode}"));
             return;
         }
         let on = pointer != POINTER_FREE;
-        if on == was_held { return; }
+        let centre = || {
+            let size = win.inner_size();
+            let _ = win.set_cursor_position(PhysicalPosition::new(size.width / 2, size.height / 2));
+        };
+        if on == was_held {
+            if left_play { centre(); } // a menu opens with its pointer in the middle
+            return;
+        }
         if on {
             // Confined, not Locked: Windows updates the visibility only when the pointer can move.
             let _ = win.set_cursor_grab(CursorGrabMode::Confined);
-            let size = win.inner_size();
-            let _ = win.set_cursor_position(PhysicalPosition::new(size.width / 2, size.height / 2));
+            centre();
         } else {
             let _ = win.set_cursor_grab(CursorGrabMode::None);
         }
@@ -165,7 +176,16 @@ impl WindowInput {
                 };
                 self.key(win, key, down);
             }
+            // The hidden pointer of Windows moves the arrow of the menus.
+            WindowEvent::CursorMoved { position, .. } if self.pointer != POINTER_FREE && self.pointer != POINTER_PLAY => {
+                let size = win.inner_size();
+                let r = crate::present::picture(size.width, size.height);
+                unsafe { moh_host_pointer((position.x as f32 - r[0]) / r[2].max(1.0), (position.y as f32 - r[1]) / r[3].max(1.0)) }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    for c in event.text.iter().flat_map(|t| t.chars()) { unsafe { moh_host_char(c as u32) } }
+                }
                 if event.repeat { return; }
                 let down = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {

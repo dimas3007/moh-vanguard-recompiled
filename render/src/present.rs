@@ -16,7 +16,7 @@ extern "C" {
 }
 
 const SHADER: &str = r#"
-struct P { taps: vec2<f32>, size: vec2<f32> };
+struct P { taps: vec2<f32>, size: vec2<f32>, arrow: vec4<f32> };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 @group(0) @binding(2) var<uniform> p: P;
@@ -37,13 +37,37 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             s += textureSampleLevel(tex, smp, v.uv + d, 0.0).rgb;
         }
     }
-    return vec4<f32>(s / (p.taps.x * p.taps.y), 1.0);
+    return vec4<f32>(arrow(s / (p.taps.x * p.taps.y), v.pos.xy), 1.0);
+}
+// The menu pointer: arrow.xy = tip, arrow.z = output pixels per unit, 0 = not shown.
+fn arrow(under: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
+    if (p.arrow.z <= 0.0) { return under; }
+    let q = (pos - p.arrow.xy) / p.arrow.z;
+    if (q.x < -3.0 || q.y < -3.0 || q.x > 17.0 || q.y > 24.0) { return under; }
+    var pt = array<vec2<f32>, 7>(vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 17.0), vec2<f32>(4.0, 13.3), vec2<f32>(6.7, 19.5),
+                                 vec2<f32>(9.4, 18.3), vec2<f32>(6.8, 12.3), vec2<f32>(12.2, 12.2));
+    var d = 1e9;
+    var inside = false;
+    var j = 6;
+    for (var i = 0; i < 7; i++) {
+        let a = pt[i];
+        let e = pt[j] - a;
+        let w = q - a;
+        let c = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(c, c));
+        if ((a.y > q.y) != (pt[j].y > q.y) && q.x < e.x * (q.y - a.y) / e.y + a.x) { inside = !inside; }
+        j = i;
+    }
+    let s = select(sqrt(d), -sqrt(d), inside);
+    let aa = 0.5 / p.arrow.z;
+    let edge = mix(under, vec3<f32>(0.05), 1.0 - smoothstep(1.2 - aa, 1.2 + aa, s));
+    return mix(edge, vec3<f32>(0.96), 1.0 - smoothstep(-aa, aa, s));
 }
 "#;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct P { taps: [f32; 2], size: [f32; 2] }
+struct P { taps: [f32; 2], size: [f32; 2], arrow: [f32; 4] }
 
 /// Largest rectangle of the given shape centred in w x h.
 fn fit(w: u32, h: u32, aspect: f32) -> [f32; 4] {
@@ -53,6 +77,17 @@ fn fit(w: u32, h: u32, aspect: f32) -> [f32; 4] {
     if (pw - fw).abs() < 2.0 { pw = fw; }
     if (ph - fh).abs() < 2.0 { ph = fh; }
     [((fw - pw) * 0.5).floor(), ((fh - ph) * 0.5).floor(), pw, ph]
+}
+
+/// Rectangle of the picture in a window of w x h.
+pub fn picture(w: u32, h: u32) -> [f32; 4] { fit(w, h, parse_aspect()) }
+
+/// Where hle/menu_mouse.c wants the menu pointer in picture r: tip in pixels, pixels per unit (0 = hidden), 0.
+fn arrow(r: [f32; 4]) -> [f32; 4] {
+    extern "C" { fn moh_pointer(fx: *mut f32, fy: *mut f32) -> i32; }
+    let (mut x, mut y) = (0f32, 0f32);
+    if unsafe { moh_pointer(&mut x, &mut y) } == 0 { return [0.0; 4]; }
+    [r[0] + x * r[2], r[1] + y * r[3], (r[3] / 800.0).max(0.6), 0.0]
 }
 
 /// Setting aspect: "16:9" or "1.778", limited to 4:3 .. 2.4.
@@ -104,11 +139,11 @@ impl Composer {
         p
     }
 
-    fn bind(&self, src: &wgpu::TextureView, taps: [f32; 2], size: [f32; 2]) -> wgpu::BindGroup {
+    fn bind(&self, src: &wgpu::TextureView, taps: [f32; 2], size: [f32; 2], arrow: [f32; 4]) -> wgpu::BindGroup {
         let d = &self.gpu.device;
-        let b = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let p = P { taps, size };
-        self.gpu.queue.write_buffer(&b, 0, unsafe { std::slice::from_raw_parts(&p as *const P as *const u8, 16) });
+        let b = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let p = P { taps, size, arrow };
+        self.gpu.queue.write_buffer(&b, 0, unsafe { std::slice::from_raw_parts(&p as *const P as *const u8, 32) });
         d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.bgl, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.smp) },
@@ -119,7 +154,7 @@ impl Composer {
                 src: &wgpu::TextureView, sw: u32, sh: u32) {
         let r = self.rect(w, h);
         let taps = |s: u32, d: f32| (s as f32 / d - 0.05).ceil().clamp(1.0, 8.0);
-        let b = self.bind(src, [taps(sw, r[2]), taps(sh, r[3])], [r[2], r[3]]);
+        let b = self.bind(src, [taps(sw, r[2]), taps(sh, r[3])], [r[2], r[3]], arrow(r));
         let p = self.pipe(format);
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -268,6 +303,14 @@ impl GpuState {
         }
         let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.buf.len() * 4) };
         let Some(g) = &mut self.wg else {
+            let a = arrow([0.0, 0.0, SOFT_W as f32, SOFT_H as f32]);
+            for y in 0..14usize { for x in 0..=y * 2 / 3 { // a plain triangle is enough here
+                let (px, py) = (a[0] as usize + x, a[1] as usize + y);
+                if a[2] > 0.0 && px < SOFT_W as usize && py < SOFT_H as usize {
+                    self.buf[py * SOFT_W as usize + px] = if x == 0 || x == y * 2 / 3 || y == 13 { 0xFF00_0000 } else { 0xFFFF_FFFF };
+                }
+            } }
+            let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.buf.len() * 4) };
             gdi::show(&self.window, &self.buf, SOFT_W, SOFT_H, fit(self.size.0, self.size.1, parse_aspect()), self.size);
             if let Some(p) = path { save_ppm(&p, SOFT_W, SOFT_H, bytes, SOFT_W as usize * 4); }
             return;

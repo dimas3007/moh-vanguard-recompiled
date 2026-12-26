@@ -25,6 +25,7 @@ extern void hle_ws_menu_shape(EEContext *ctx);
 extern void hle_ws_menu_text(EEContext *ctx);
 extern const char *moh_menu_key_label(uint16_t button); /* hle/input.c; NULL = draw the picture */
 extern void moh_menu_circle_yes(void);
+extern void moh_menu_help(uint16_t button, float l, float t, float r, float b); /* hle/menu_mouse.c */
 
 static uint32_t rd(EEContext *ctx, uint32_t a) { return ee_rd32(ctx, a); }
 static float rdf(EEContext *ctx, uint32_t a) { uint32_t u = rd(ctx, a); float f; memcpy(&f, &u, 4); return f; }
@@ -63,7 +64,7 @@ static uint16_t shape_button(EEContext *ctx, uint32_t m) {
 
 /* Texts of the last frame and of this one, as they were drawn. A picture's text can come before or after it,
  * so the picture looks for its text in the last frame. */
-typedef struct { uint8_t obj[TEXT_SIZE], matrix[64]; float left, right, top, middle; int yes; } Text;
+typedef struct { uint8_t obj[TEXT_SIZE], matrix[64]; float left, right, top, middle; int yes; char s[32]; } Text;
 #define MAX_TEXTS 128 /* the typewriter for the profile name has 60 */
 static Text g_text[2][MAX_TEXTS];
 static int g_texts[2], g_cur;
@@ -131,6 +132,10 @@ int hle_menu_shape(EEContext *ctx) {
         }
         if (best && b == 1u << 13 && best->yes) moh_menu_circle_yes();
         const char *label = best ? moh_menu_key_label(b) : NULL;
+        if (best) {
+            float bottom = best->middle * 2.0f - best->top;
+            moh_menu_help(b, right - (label ? 9.0f * (float)(strlen(label) + 2) : 32.0f * rdf(ctx, MENU_MATRIX)), best->top, best->right, bottom);
+        }
         if (label) {
             float left = best->left, top = best->top;
             for (int i = 0; i < n; i++) /* once more for each layer: shadow and text */
@@ -168,7 +173,44 @@ void hle_menu_text(EEContext *ctx) {
     x->top = rdf(ctx, t + 0xCu) * sy + dy;
     x->middle = x->top + line * 0.5f * sy;
     x->yes = w[0] == 'Y' && w[1] == 'e' && w[2] == 's' && !w[3];
+    size_t n = 0;
+    for (; n < sizeof(x->s) - 1 && w[n]; n++) x->s[n] = w[n] < 128 ? (char)w[n] : '?';
+    x->s[n] = 0;
     memcpy(x->obj, ee_ptr(ctx, t), TEXT_SIZE);
     memcpy(x->matrix, ee_ptr(ctx, MENU_MATRIX), 64);
     g_texts[g_cur]++;
+}
+
+/* Text of the last frame at a position; *middle = its centre. */
+int moh_menu_text_at(float x, float y, char *out, size_t n, float *middle) {
+    const Text *t = g_text[g_cur ^ 1];
+    for (int i = 0; i < g_texts[g_cur ^ 1]; i++) {
+        if (x < t[i].left - 8.0f || x > t[i].right + 8.0f || fabsf(y - t[i].middle) > 16.0f) continue;
+        *middle = (t[i].left + t[i].right) * 0.5f;
+        snprintf(out, n, "%s", t[i].s);
+        return 1;
+    }
+    return 0;
+}
+
+/* Text of the last frame nearest to the middle of the screen, on the line at y. */
+int moh_menu_text_centre(float y, char *out, size_t n, float *x) {
+    const Text *t = g_text[g_cur ^ 1];
+    float best = 1e9f;
+    for (int i = 0; i < g_texts[g_cur ^ 1]; i++) {
+        float m = (t[i].left + t[i].right) * 0.5f, d = fabsf(m - 427.0f);
+        if (fabsf(y - t[i].middle) > 20.0f || d >= best) continue;
+        best = d;
+        *x = m;
+        snprintf(out, n, "%s", t[i].s);
+    }
+    return best < 1e9f;
+}
+
+/* Position of text i of the last frame; 0 = there are not that many. */
+int moh_menu_text(int i, float *left, float *right, float *middle) {
+    const Text *t = &g_text[g_cur ^ 1][i];
+    if (i >= g_texts[g_cur ^ 1]) return 0;
+    *left = t->left; *right = t->right; *middle = t->middle;
+    return 1;
 }

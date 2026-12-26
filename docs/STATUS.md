@@ -39,7 +39,7 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 - The heaviest scenes stay near 60 fps on a busy PC, far from 180 (table above).
 - Above 60 fps: the rate of fire of soldiers and vehicles were not compared with 60.
 - Not tested: the pointer grab and full screen in a window that really has the focus, and a real XInput pad.
-- The pointer does not choose menu entries, and the profile name cannot be typed.
+- The pointer does not choose medals or the entries of the multiplayer lobby; the keys do.
 - Multiplayer player setup: pictures above their text (Play, Back) stay PS2 buttons, and the free places name
   the keyboard's key although the keyboard is player 1.
 - Split screen was not looked at with widescreen or the new input. 2_3 crashed in an earlier build with a
@@ -144,6 +144,8 @@ loaded, hold buttons longer (`press cross 1000`): a 200 ms press can fall betwee
 
 The boot flow depends on the card folder. Scripts, with a `MOH_MEMCARD_DIR` per run:
 
+- `tools/test/menu_test.py <iso>`: mouse and typed text in the menus through window messages: new profile, save,
+  difficulty, load, delete. The code is `hle/menu_mouse.c`, which calls the functions of the Flash menus by name.
 - `tools/test/tomenu_mc_new.txt` / `tolevel_mc_new.txt`: empty card folder. Creates the default
   profile ("Keegan"), saves it, then main menu (and Single Player, Veteran, level 1_1).
 - `tools/test/tomenu_mc_load.txt` / `tolevel_mc_load.txt`: card that already holds that profile.

@@ -35,16 +35,18 @@ FIRE, RELOAD, USE, MELEE, WEAPON, JUMP = '0F', '10', '0C', '17', '14', '0A'  # i
 
 
 class Game:
+    files = 'input'  # start of the names in build/run
+
     def __init__(self, iso, level, log, env):
         run = os.path.join(ROOT, 'build', 'run')
         os.makedirs(run, exist_ok=True)
-        self.live = os.path.join(run, 'input_live.txt')
+        self.live = os.path.join(run, self.files + '_live.txt')
         open(self.live, 'w').close()
-        with open(os.path.join(run, 'input_start.txt'), 'w') as f:
-            f.write('live build/run/input_live.txt\n')
+        with open(os.path.join(run, self.files + '_start.txt'), 'w') as f:
+            f.write('live build/run/%s_live.txt\n' % self.files)
         e = dict(os.environ, MOH_INPUT_LOG='1', MOH_WINDOW_BACKGROUND='1', MOH_AUDIO_DEVICE='0', MOH_FMV='0',
                  MOH_START_LEVEL=level, **env)
-        self.p = subprocess.Popen([os.path.join(ROOT, 'build', 'moh_vanguard.exe'), '--script', 'build/run/input_start.txt',
+        self.p = subprocess.Popen([os.path.join(ROOT, 'build', 'moh_vanguard.exe'), '--script', 'build/run/%s_start.txt' % self.files,
                                    '--window', iso], cwd=ROOT, env=e, stdin=subprocess.DEVNULL, stdout=open(log, 'w'),
                                   stderr=subprocess.STDOUT, creationflags=0x40)  # idle priority
         self.log, self.n, self.last, self.hw = log, 0, '', None
@@ -474,9 +476,14 @@ def pause(g):
     g.tap('tab')
     menu(g, 'tab: objectives')
     g.do('player;dump ' + shot % 'objectives')
+    r = W.RECT()
+    u.GetClientRect(g.hw, ctypes.byref(r))
+    for x in (0.25, 0.236):  # Resume
+        u.PostMessageW(g.hw, 0x200, 0, int(0.78 * r.bottom) << 16 | int(x * r.right))
+        time.sleep(0.2)
     g.button('l', 1)
     time.sleep(0.05)
-    resumed(g, 'click: game goes on')
+    resumed(g, 'click on Resume: game goes on')
     s = g.state('frames 10')
     g.check('the held click does not fire', FIRE not in s['given'], s['given'])
     g.button('l', 0)

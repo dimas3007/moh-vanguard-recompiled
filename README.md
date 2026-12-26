@@ -105,7 +105,7 @@ Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter
 | Start, Select | P, Tab | `bind_menu_start`, `bind_menu_select` | Start, Select |
 | Previous, next page | Q, E | `bind_menu_l1`, `bind_menu_r1` | L1, R1 |
 
-The line at the bottom of each screen names the keys that work there. The pointer does not choose menu entries, and the profile name is entered on the typewriter with the arrow keys.
+The line at the bottom of each screen names the keys that work there. Moving the mouse shows an arrow that chooses menu entries: click an entry, a value, a volume bar (or drag it), or a text at the bottom such as "(Esc) Back". The arrow disappears when a key or the gamepad is used. The profile name (at most 8 characters) can be typed; the first character replaces the proposed name, Backspace deletes and Enter confirms.
 
 On-screen texts, menu footers and questions name the bound key while the keyboard or mouse is in use and show the PS2 buttons after gamepad input. An XInput gamepad works at the same time with the original layout.
 

@@ -215,6 +215,23 @@ static int mode(void) {
 
 enum { HOST_FULLSCREEN = 1 };
 
+/* The mouse in the menus and the typewriter: hle/menu_mouse.c. */
+extern int moh_menu_click(int down);
+extern int moh_menu_typing(void);
+extern void moh_menu_nav(int dir);
+extern void moh_pointer_hide(void);
+extern void moh_host_pointer(float fx, float fy);
+extern void moh_host_char(uint32_t c);
+static uint16_t g_press_bits;      /* pad buttons a click stands for, held like a key ... */
+static uint32_t g_press_upd;       /* ... until this input update */
+static ULONGLONG g_press_end;
+
+/* Keys that write on the typewriter. */
+static int is_text_key(int key) {
+    return isalnum(key) || key == VK_SPACE || key == VK_BACK || key == VK_OEM_MINUS || key == VK_OEM_PERIOD ||
+           (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) || key == VK_SUBTRACT || key == VK_DECIMAL;
+}
+
 /* A key went down or up (no auto-repeat needed or harmful). Returns HOST_* requests for the window. */
 int moh_host_key(int key, int down) {
     config();
@@ -226,6 +243,22 @@ int moh_host_key(int key, int down) {
         g_freed = 0;
         ReleaseSRWLockExclusive(&g_lock);
         return 0;
+    }
+    if (key == VK_LBUTTON) {
+        if (moh_menu_click(down) && !moh_input_in_gameplay()) { /* the menu looks what is under the pointer */
+            ReleaseSRWLockExclusive(&g_lock);
+            return 0;
+        }
+    } else if (down && key != VK_RBUTTON) {
+        moh_pointer_hide();
+        if (moh_menu_typing()) {
+            int dir = key == VK_UP ? 0 : key == VK_DOWN ? 1 : key == VK_LEFT ? 2 : key == VK_RIGHT ? 3 : -1;
+            if (dir >= 0) moh_menu_nav(dir);
+            if (dir >= 0 || is_text_key(key)) {
+                ReleaseSRWLockExclusive(&g_lock);
+                return 0;
+            }
+        }
     }
     if (down && !g_down[key]) {
         g_presses[key]++;
@@ -861,6 +894,22 @@ static uint16_t menu_buttons(void) {
     return bits;
 }
 
+/* Press pad buttons for a click in a menu (game thread). */
+void moh_menu_press(uint16_t buttons) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_press_bits = buttons;
+    g_press_upd = g_updates + 2u;
+    g_press_end = GetTickCount64() + 1000u;
+    g_question = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static int press_down(void) { return GetTickCount64() < g_press_end && (int32_t)(g_press_upd - g_updates) >= 0; }
+/* Still down, or not let go long enough for a second press. */
+int moh_menu_press_busy(void) { return GetTickCount64() < g_press_end && (int32_t)(g_press_upd + 3u - g_updates) >= 0; }
+
+/* Let the game read one of its own actions as pressed in this frame. */
+void moh_menu_action(EEContext *ctx, int id) { give(ctx, id, 1); }
+
 /* Called at 100 Hz by the tick thread. */
 void moh_input_merge(MohPadState *out, MohPadState *out2) {
     const MohFpsInput *in = &g_moh_fps_input;
@@ -878,7 +927,8 @@ void moh_input_merge(MohPadState *out, MohPadState *out2) {
     AcquireSRWLockExclusive(&g_lock);
     int playing = mode();
     uint16_t keys = playing ? 0 : menu_buttons();
-    if (gp.buttons || gp.lx != 0.0f || gp.ly != 0.0f || gp.rx != 0.0f || gp.ry != 0.0f) g_kbm = 0;
+    if (!playing && press_down()) keys |= g_press_bits;
+    if (gp.buttons || gp.lx != 0.0f || gp.ly != 0.0f || gp.rx != 0.0f || gp.ry != 0.0f) { g_kbm = 0; moh_pointer_hide(); }
     ReleaseSRWLockExclusive(&g_lock);
 
     out->buttons = (uint16_t)(in->pad_buttons | gp.buttons | keys);
@@ -893,7 +943,9 @@ void moh_input_merge(MohPadState *out, MohPadState *out2) {
 /* ---- Script commands for tests (src/main.c --script) ---- */
 
 /* key <name> down|up|<ms>   wheel <notches>   motion <dx> <dy>   focuslost   player
+ * point <x> <y> (fractions of the picture)   type <text>
  * Same entry points as the window. Returns 0 for a command it does not know. */
+extern void moh_menu_apt_script(const char *line);
 int moh_input_script(EEContext *ctx, const char *line) {
     char cmd[32] = "", a[32] = "", b[32] = "";
     int n = sscanf(line, "%31s %31s %31s", cmd, a, b);
@@ -901,11 +953,23 @@ int moh_input_script(EEContext *ctx, const char *line) {
         int k = key_code(a);
         if (!k) printf("[SCRIPT] unknown key %s\n", a);
         if (strcmp(b, "up") != 0) moh_host_key(k, 1);
+        if (k == VK_BACK && strcmp(b, "up") != 0) moh_host_char(8);
         if (isdigit((unsigned char)b[0])) Sleep((DWORD)atoi(b));
         if (strcmp(b, "down") != 0) moh_host_key(k, 0);
     } else if (strcmp(cmd, "wheel") == 0) moh_host_wheel((float)atof(a));
     else if (strcmp(cmd, "motion") == 0) moh_host_motion((float)atof(a), (float)atof(b));
-    else if (strcmp(cmd, "endlevel") == 0) g_endlevel = 1;
+    else if (strcmp(cmd, "point") == 0) {
+        g_kbm = 1;
+        moh_host_pointer((float)atof(a) + 0.01f, (float)atof(b));
+        moh_host_pointer((float)atof(a), (float)atof(b));
+    } else if (strcmp(cmd, "type") == 0) {
+        for (const char *c = a; *c; c++) {
+            moh_host_key(toupper((unsigned char)*c), 1);
+            moh_host_char((uint8_t)*c);
+            moh_host_key(toupper((unsigned char)*c), 0);
+        }
+    } else if (strcmp(cmd, "endlevel") == 0) g_endlevel = 1;
+    else if (strcmp(cmd, "apt") == 0) moh_menu_apt_script(line + 4);
     else if (strcmp(cmd, "focuslost") == 0) { moh_host_release_all(); moh_host_focus_lost(); }
     else if (strcmp(cmd, "player") == 0) {
         uint32_t p = g_player;

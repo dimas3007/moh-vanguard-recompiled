@@ -83,6 +83,8 @@ ENTRY_HOOKS = {
     0x001DBEB0: "hle_look_pitch",
     # Menu input poll (front end, pause menu, dialogues).
     0x002AB4E8: "hle_menu_input_tick",
+    0x002A83B0: "hle_pause_menu",     # first page of the pause menu
+    0x002ACCD8: "hle_menu_mouse_tick", # the Flash menus take the pad buttons (hle/menu_mouse.c)
     # Movie skip poll.
     0x0027A358: "hle_movie_input_tick",
     # End of the per-frame input update: keyboard actions go into the game's action table.

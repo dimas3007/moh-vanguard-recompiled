@@ -64,6 +64,7 @@ def main():
         os.path.join(ROOT, "hle", "first_run.c"),
         os.path.join(ROOT, "hle", "widescreen.c"),
         os.path.join(ROOT, "hle", "menu_keys.c"),
+        os.path.join(ROOT, "hle", "menu_mouse.c"),
         os.path.join(ROOT, "hle", "memcard.c"),
         os.path.join(ROOT, "hle", "audio.c"),
         os.path.join(ROOT, "hle", "iop.c"),
