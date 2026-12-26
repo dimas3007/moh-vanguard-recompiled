@@ -16,6 +16,7 @@ extern "C" {
     fn moh_host_capture() -> i32;
     fn moh_host_pointer(fx: f32, fy: f32);
     fn moh_host_pointer_reset();
+    fn moh_pointer_hide();
     fn moh_host_char(c: u32);
     fn moh_cfg_int(name: *const std::ffi::c_char, def: i32) -> i32;
 }
@@ -68,8 +69,13 @@ pub fn listen(event_loop: &EventLoop<()>) {
 const POINTER_FREE: i32 = 0;
 const POINTER_PLAY: i32 = 2;
 
+#[derive(PartialEq, Clone, Copy)]
+enum Hold { Free, HiddenInside, Held }
+
 pub struct WindowInput {
     pointer: i32,
+    hold: Hold,
+    inside: bool,
     focused: bool,
     focus_time: Instant,
     alt: bool,
@@ -77,7 +83,7 @@ pub struct WindowInput {
 
 impl WindowInput {
     pub fn new() -> Self {
-        Self { pointer: POINTER_FREE, focused: false, focus_time: Instant::now(), alt: false }
+        Self { pointer: POINTER_FREE, hold: Hold::Free, inside: true, focused: false, focus_time: Instant::now(), alt: false }
     }
 
     /// Once, after the window was made.
@@ -85,14 +91,13 @@ impl WindowInput {
         win.set_title(TITLE);
         if background_test() { show_inactive(win); }
         self.focused = !background_test() && win.has_focus();
-        if unsafe { moh_cfg_int(c"fullscreen".as_ptr(), 0) } != 0 && !background_test() {
+        if unsafe { moh_cfg_int(c"fullscreen".as_ptr(), 1) } != 0 && !background_test() {
             win.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
     }
 
     fn set_pointer(&mut self, win: &Window, pointer: i32) {
         if pointer == self.pointer { return; }
-        let was_held = self.pointer != POINTER_FREE;
         let left_play = self.pointer == POINTER_PLAY;
         self.pointer = pointer;
         unsafe { moh_host_pointer_reset() }
@@ -101,30 +106,41 @@ impl WindowInput {
             win.set_title(&format!("{TITLE} | AUTOMATED TEST, no sound, do not play here | {mode}"));
             return;
         }
-        let on = pointer != POINTER_FREE;
-        let centre = || {
-            let size = win.inner_size();
-            let _ = win.set_cursor_position(PhysicalPosition::new(size.width / 2, size.height / 2));
+        // A menu opens with its pointer in the middle.
+        if left_play && pointer != POINTER_FREE { centre(win); }
+    }
+
+    /// How Windows treats its pointer: held in the picture during play and in full screen, free in the
+    /// menus of a window, so that the title bar, the borders and other windows can be reached.
+    fn set_hold(&mut self, win: &Window) {
+        if background_test() { return; }
+        let hold = match self.pointer {
+            POINTER_FREE => Hold::Free,
+            POINTER_PLAY => Hold::Held,
+            _ if win.fullscreen().is_some() => Hold::Held,
+            _ => Hold::HiddenInside,
         };
-        if on == was_held {
-            if left_play { centre(); } // a menu opens with its pointer in the middle
-            return;
-        }
-        if on {
+        if hold == self.hold { return; }
+        if hold == Hold::Held && window_being_moved() { return; } // play began: hold it after the button is let go
+        self.hold = hold;
+        win.set_cursor_visible(true); // winit takes back its own step of the ShowCursor counter
+        if hold == Hold::Held {
             // Confined, not Locked: Windows updates the visibility only when the pointer can move.
             let _ = win.set_cursor_grab(CursorGrabMode::Confined);
-            centre();
+            centre(win);
         } else {
             let _ = win.set_cursor_grab(CursorGrabMode::None);
         }
-        show_pointer(!on);
+        show_pointer(hold != Hold::Held);
+        if hold == Hold::HiddenInside { win.set_cursor_visible(false); } // over the picture only, not over the title bar
     }
 
-    /// The pointer is hidden and held as long as the window has the focus, in menus too; another
+    /// The pointer of Windows is not seen over the picture as long as the window has the focus; another
     /// program (Alt+Tab) or bind_free_mouse gives it back.
     pub fn update_capture(&mut self, win: &Window) {
         let want = if self.focused || background_test() { unsafe { moh_host_capture() } } else { POINTER_FREE };
         self.set_pointer(win, want);
+        self.set_hold(win);
     }
 
     fn key(&mut self, win: &Window, key: i32, down: bool) {
@@ -153,7 +169,18 @@ impl WindowInput {
                 unsafe { moh_host_release_all() }
                 if self.focused { unsafe { moh_host_focus_lost() } }
                 self.focused = false;
-                self.set_pointer(win, POINTER_FREE);
+                self.update_capture(win);
+            }
+            // The arrow of the menus does not stay behind at the edge.
+            // (Tests post their moves while the real pointer is elsewhere: Windows reports that it left.)
+            WindowEvent::CursorLeft { .. } if !background_test() => {
+                self.inside = false;
+                unsafe { moh_pointer_hide() }
+            }
+            WindowEvent::CursorEntered { .. } => self.inside = true,
+            // winit renews the limits of the pointer only when it is told to.
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) if self.focused && self.hold == Hold::Held => {
+                let _ = win.set_cursor_grab(CursorGrabMode::Confined);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let notches = match delta {
@@ -175,6 +202,7 @@ impl WindowInput {
                     _ => return,
                 };
                 self.key(win, key, down);
+                if !down && !self.inside { unsafe { moh_pointer_hide() } } // a volume bar was dragged out of the window
             }
             // The hidden pointer of Windows moves the arrow of the menus.
             WindowEvent::CursorMoved { position, .. } if self.pointer != POINTER_FREE && self.pointer != POINTER_PLAY => {
@@ -235,8 +263,35 @@ fn show_pointer(show: bool) {
         fn ShowCursor(show: i32) -> i32;
     }
     unsafe {
-        if show { while ShowCursor(1) < 0 {} } else { while ShowCursor(0) >= 0 {} }
+        // Exactly 0 or -1: winit hides the pointer with a single step.
+        let want = if show { 0 } else { -1 };
+        let mut n = ShowCursor(1);
+        while n < want { n = ShowCursor(1); }
+        while n > want { n = ShowCursor(0); }
     }
+}
+
+/// The player drags the title bar or a border.
+fn window_being_moved() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info { size: u32, flags: u32, windows: [isize; 6], caret: [i32; 4] }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGUIThreadInfo(thread: u32, info: *mut Info) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    const IN_MOVE_SIZE: u32 = 2;
+    let mut info = Info { size: std::mem::size_of::<Info>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & IN_MOVE_SIZE != 0 }
+}
+
+fn centre(win: &Window) {
+    let size = win.inner_size();
+    let _ = win.set_cursor_position(PhysicalPosition::new(size.width / 2, size.height / 2));
 }
 
 fn toggle_fullscreen(win: &Window) {

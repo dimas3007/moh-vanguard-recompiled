@@ -94,7 +94,7 @@ Keys are bound to the actions of the game itself, not to pad buttons (`hle/input
 | Lean | X with W A S D while aiming | `bind_lean`, `aim_move` |
 | Objectives, pause | Tab, Escape | `bind_objectives`, `bind_pause` |
 | Full screen | F11, Alt+Enter | `bind_fullscreen`, `fullscreen` |
-| Show the pointer (it is hidden while the game has the focus, in menus too) | Alt+Tab, F1 or middle button; click to return | `bind_free_mouse` |
+| Show the pointer (hidden over the picture; in the menus of a window it can leave the window) | Alt+Tab, F1 or middle button; click to return | `bind_free_mouse` |
 
 Menus: arrows or W A S D to choose (the wheel moves up and down in lists), Enter, Space or left click to accept, Escape or right click to go back; on the first page of the pause menu that resumes the game. In every question Enter is Yes and Escape is No. The other keys of the menus:
 
@@ -124,7 +124,7 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 | `fps` | `display` | `display` = refresh rate of the screen, or a number from `60` to `360`, or `30` (as on the PS2); the game speed stays the same |
 | `vsync` | `1` | `0` = do not wait for the screen |
 | `window_size` | `1600x900` | picture area of the window at start |
-| `fullscreen` | `0` | `1` = start in full screen |
+| `fullscreen` | `1` | `0` = start in a window |
 | `backend` | `auto` | `vulkan`, `dx12`, or `gdi` (no GPU, software renderer; also used when no GPU API starts) |
 | `sensitivity`, `aim_sensitivity` | `1.0` | mouse speed; one mouse count turns 0.0012 radian (0.069 degrees) at any frame rate, times the look speed option of the game and, when aiming, times the zoom |
 | `invert_y` | `0` | `1` = mouse forward looks down |

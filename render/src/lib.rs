@@ -45,10 +45,16 @@ impl ApplicationHandler for MohApp {
             let size = gpu::cfg("window_size", "1600x900");
             let (w, h) = size.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
                 .filter(|&(w, h): &(u32, u32)| (320..=16384).contains(&w) && (180..=16384).contains(&h)).unwrap_or((1600, 900));
-            let attrs = Window::default_attributes()
+            let mut attrs = Window::default_attributes()
                 .with_active(!background_test())
                 .with_visible(!background_test())
                 .with_inner_size(PhysicalSize::new(w, h));
+            // In the middle of the screen: Windows' own choice put the lower part outside it.
+            if let Some(m) = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()) {
+                let (at, all) = (m.position(), m.size());
+                let edge = |all: u32, size: u32, frame: u32| (all.saturating_sub(size + frame) / 2) as i32;
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(at.x + edge(all.width, w, 16), at.y + edge(all.height, h, 80)));
+            }
             let win = Arc::new(event_loop.create_window(attrs).expect("create_window"));
             self.input.attach(&win);
             self.gpu = Some(GpuState::new(win, self._fb_cb));

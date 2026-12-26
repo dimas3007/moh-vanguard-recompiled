@@ -20,7 +20,7 @@ static const char *const TEXT[] = {
     "# fps = display           # frame rate: display (as fast as the screen), 60 to 360, or 30 (as on the PS2)\n"
     "# vsync = 1               # 1 = wait for the screen, 0 = do not\n"
     "# window_size = 1600x900  # size of the window at start\n"
-    "# fullscreen = 0          # 1 = start in full screen (F11 and Alt+Enter change it any time)\n"
+    "# fullscreen = 1          # 0 = start in a window (F11 and Alt+Enter change it any time)\n"
     "\n",
     "# ---- Mouse and aiming ----\n"
     "# sensitivity = 1.0       # mouse speed; 1.0 turns 0.069 degrees per mouse count\n"
