@@ -5,7 +5,8 @@ USA release. It runs in widescreen at the resolution and frame rate of your scre
 
 ## Playing
 
-1. Download `VanguardPCPort-<version>-win64.zip` from the Releases page and unpack it into a folder you can write to (not
+1. Download `VanguardPCPort-<version>-win64.zip` from the
+   [Releases](https://github.com/dimas3007/moh-vanguard-recompiled/releases) page and unpack it into a folder you can write to (not
    Program Files).
 2. Start `Launcher.exe`. It is not signed, so Windows may ask: **More info**, **Run anyway**.
 3. Choose your disc image, then press **Play**. The launcher remembers the image; settings and keys are on its other pages.
