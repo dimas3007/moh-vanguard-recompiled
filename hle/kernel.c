@@ -336,7 +336,8 @@ uint64_t moh_vsint_cleared(void) {
 static uint32_t g_gameplay_frames;       /* frames with a player in control (hle_player_input_tick) */
 uint32_t g_gameplay_player;              /* that player's guest address */
 uint64_t moh_vblanks(uint64_t *dropped) { *dropped = g_vb_dropped; return g_pump_vblanks; }
-void moh_gameplay_frame(uint32_t player) { gs_async_note_input(); g_gameplay_frames++; g_gameplay_player = player; }
+static uint32_t g_log_player; /* test aid, see hle_log_bullet */
+void moh_gameplay_frame(uint32_t player) { g_log_player = player; gs_async_note_input(); g_gameplay_frames++; g_gameplay_player = player; }
 static volatile LONG64 g_script_vb = 0;  /* VBLANK to stop at, 0 = none, -1 = first gameplay frame */
 static uint64_t g_script_vb_last;
 static HANDLE g_script_reached, g_script_go;
@@ -646,6 +647,13 @@ int hle_voice_request(EEContext *ctx) {
  * fired 10 rounds a second at 30, 12 at 60 and 14 at 180. Look only every 1/30 s after a shot. */
 static double g_game_vb, g_game_vb_last; /* game time in 1/60 s, now and one frame ago */
 static struct { uint32_t state; double at; } g_shot[16];
+/* Weapons fired by a first-person state machine: their pause is timed there. */
+static struct { uint32_t weapon, actor; } g_player_weapon[8];
+static int player_weapon(EEContext *ctx, uint32_t w) { /* and still in the player's hands: addresses are used again */
+    for (unsigned k = 0; k < 8; k++)
+        if (g_player_weapon[k].weapon == w && ee_rd32(ctx, g_player_weapon[k].actor + 0x113Cu) == w) return 1;
+    return 0;
+}
 void hle_shot(EEContext *ctx) { /* 0x002EA6D0, 0x002EA7C0: the fire animation of weapon state $a0 starts */
     static unsigned next;
     unsigned i = 0;
@@ -653,6 +661,11 @@ void hle_shot(EEContext *ctx) { /* 0x002EA6D0, 0x002EA7C0: the fire animation of
     if (i == 16) i = next++ & 15u;
     g_shot[i].state = ctx->r[4].u32[0];
     g_shot[i].at = g_game_vb;
+    uint32_t actor = ee_rd32(ctx, ctx->r[4].u32[0] + 0x20u), weapon = ee_rd32(ctx, actor + 0x113Cu);
+    if (player_weapon(ctx, weapon)) return;
+    static unsigned nw;
+    g_player_weapon[nw & 7u].weapon = weapon;
+    g_player_weapon[nw++ & 7u].actor = actor;
 }
 static int between_shots(uint32_t state) {
     if (g_moh_fps <= 30) return 0;
@@ -669,6 +682,101 @@ int hle_may_fire(EEContext *ctx) { /* 0x002EA298: the trigger is held, may weapo
     if (!between_shots(ctx->r[4].u32[0])) return 0;
     ctx->r[2].u64[0] = 0;
     return 1;
+}
+
+/* Test aid, MOH_SHOT_LOG=1: game time in VBLANKs, weapon, interval, timer, rounds, pitch, recoil left. */
+static uint32_t g_log_player;
+static float rdf(EEContext *ctx, uint32_t a) { uint32_t u = ee_rd32(ctx, a); float f; memcpy(&f, &u, 4); return f; }
+static int shot_log(void) { static int on = -1; if (on < 0) on = getenv("MOH_SHOT_LOG") != NULL; return on; }
+static void log_bullet(EEContext *ctx) {
+    if (!shot_log()) return;
+    uint32_t w = ctx->r[4].u32[0], p = g_log_player;
+    printf("[BULLET] vb=%.3f w=%08X int=%d timer=%.3f rounds=%d mine=%d", g_game_vb, w, (int16_t)ee_rd32(ctx, w + 0x1D8u) == 0 ? 0 : (int)(int16_t)(ee_rd32(ctx, w + 0x1D8u) >> 16),
+           rdf(ctx, w + 0x280u), (int)(int16_t)(ee_rd32(ctx, w + 0x278u) >> 16), p && ee_rd32(ctx, p + 0x218u) == w);
+    if (p) printf(" pitch=%.6f yaw=%.6f back=%.6f kick=%.6f speed=%.6f flags=%08X", rdf(ctx, p + 0x110u), rdf(ctx, p + 0x12Cu), rdf(ctx, p + 0x17Cu), rdf(ctx, p + 0x178u), rdf(ctx, p + 0x174u), ee_rd32(ctx, p + 0x200u));
+    printf(" ra=%08X type=%08X\n", ctx->r[31].u32[0], ee_rd32(ctx, w + 0x1ECu));
+}
+void hle_log_ray(EEContext *ctx) { /* $a4: start, direction of a new bullet */
+    if (!shot_log()) return;
+    uint32_t r = ctx->r[8].u32[0], p = g_log_player;
+    double x = rdf(ctx, r + 16), y = rdf(ctx, r + 20), z = rdf(ctx, r + 24);
+    printf("[SPREAD] vb=%.3f now=%.4f\n", g_game_vb, p ? rdf(ctx, p + 0x414u) : 0.0f);
+    printf("[RAY] vb=%.3f from=(%.3f,%.3f,%.3f) player=(%.3f,%.3f,%.3f) up=%.5f yaw=%.5f\n", g_game_vb, rdf(ctx, r), rdf(ctx, r + 4), rdf(ctx, r + 8),
+           p ? rdf(ctx, p + 0x90u) : 0.0f, p ? rdf(ctx, p + 0x94u) : 0.0f, p ? rdf(ctx, p + 0x98u) : 0.0f, atan2(z, sqrt(x * x + y * y)), atan2(y, x));
+}
+void hle_log_kick(EEContext *ctx) {
+    if (!shot_log()) return;
+    printf("[KICK] vb=%.3f p=%08X up=%.6f down=%.6f ra=%08X pitch=%.6f\n", g_game_vb, ctx->r[4].u32[0], ctx->f[12].f, ctx->f[13].f, ctx->r[31].u32[0], rdf(ctx, ctx->r[4].u32[0] + 0x110u));
+}
+
+/* 0x0019FF28: weapon $a0 fires a round. Two things in the weapon code count on frames of 1/30 s:
+ *
+ * One shot can be asked for twice, by the animation of the weapon and 1/30 s later by that of the hands (the
+ * BAR when aimed). At 30 both come before the weapon's next update and make one round. With shorter frames each
+ * made one, and the second went off with the view already kicked up: twice the rounds, half of them high.
+ * No weapon can fire twice within one frame of the PS2, so that is the same shot. (g_game_vb is the time at the
+ * start of the frame, and the clips start in the frame of the first request: never 2 VBLANKs apart.)
+ *
+ * A weapon that fires on its own (soldiers, state 0 of the update 0x0019FBB8) waits until its timer
+ * +0x280 has run out and fires in the frame after, so the pause was the interval plus one frame: at
+ * 180 a submachine gun of the enemy fired 18 rounds a second instead of 12. The timer makes up for
+ * the shorter frame; the interval is added to it in the function itself. A soldier with a rifle is told
+ * that the weapon is ready and pulls the trigger anew (state 2), which takes 2.7 frames on average. The
+ * player's mounted machine gun asks for each round when the timer has run out: one frame. The other
+ * weapons of the player are timed by hle_repeat_fire. */
+int hle_fire_round(EEContext *ctx) {
+    static struct { uint32_t weapon; double at; } last[64];
+    static unsigned next;
+    uint32_t w = ctx->r[4].u32[0];
+    unsigned i = 0;
+    while (i < 64 && last[i].weapon != w) i++;
+    if (i == 64) { i = next++ & 63u; last[i].weapon = w; last[i].at = -1000.0; }
+    double past = g_game_vb - last[i].at, dt = g_game_vb - g_game_vb_last;
+    if (g_moh_fps > 30 && past >= 0.0 && past < 1.9995) return 1;
+    last[i].at = g_game_vb;
+    log_bullet(ctx);
+    const uint32_t MOUNTED = 0x8EE65D66u;
+    double frames = ctx->r[31].u32[0] == 0x0019FCC8u || ee_rd32(ctx, w + 0x1ECu) == MOUNTED ? 1.0 : 2.7;
+    if (player_weapon(ctx, w)) frames = 0.0;
+    if (g_moh_fps > 30 && dt < 2.0 && frames > 0.0) {
+        float t = rdf(ctx, w + 0x280u) + (float)(frames * (2.0 - dt));
+        uint32_t u;
+        memcpy(&u, &t, 4);
+        ee_wr32(ctx, w + 0x280u, u);
+    }
+    return 0;
+}
+
+/* Spread of the player's weapon, 0x001E4BE0: once per frame it goes 8 * time step of the way to a target.
+ * Two of its inputs are divided or multiplied by the time step wrongly. */
+static float steps30(EEContext *ctx, uint32_t player) { /* this frame's length in frames of 1/30 s */
+    float dt = rdf(ctx, player + 0x210u);
+    return g_moh_fps > 30 && dt > 0.0f && dt < 2.0f ? dt * 0.5f : 1.0f;
+}
+/* $f2 = how fast the view turns, in radians per second. The game divides it by the time step as if it were
+ * the turn of one frame: at 180 fps turning spread the shots six times as much. */
+void hle_spread_turn(EEContext *ctx) { ctx->f[2].f *= steps30(ctx, ctx->r[17].u32[0]); }
+/* $f0 = what a shot adds to the target, for one frame only: with short frames next to nothing. */
+void hle_spread_push(EEContext *ctx) { ctx->f[0].f /= steps30(ctx, ctx->r[17].u32[0]); }
+/* $a0 = player + 0x1484. */
+int hle_boost_spread(EEContext *ctx) {
+    ctx->f[0].f = powf(0.75f, steps30(ctx, ctx->r[4].u32[0] - 0x1484u));
+    return 1;
+}
+/* The view goes a tenth of the way to its target per frame. */
+static float look_at_part(EEContext *ctx) {
+    float dt = rdf(ctx, 0x004F0458u);
+    return g_moh_fps > 30 && dt > 0.0f && dt < 2.0f ? 1.0f - powf(0.9f, dt * 0.5f) : 0.1f;
+}
+void hle_look_at_yaw(EEContext *ctx) { ctx->f[12].f = look_at_part(ctx); }
+void hle_look_at_pitch(EEContext *ctx) { ctx->f[0].f = look_at_part(ctx); }
+
+/* Timer start 0x002CC270($a0 = timer, $f12 = VBLANKs). A timer is noticed at the end of a frame, so at 30 an
+ * odd time lasts one VBLANK longer. Kept for the clicks of an empty weapon and for
+ * areas that do damage again and again (15). */
+void hle_start_timer(EEContext *ctx) {
+    uint32_t ra = ctx->r[31].u32[0];
+    if (g_moh_fps > 30 && (ra == 0x002E9B14u || ra == 0x002E9C10u || ra == 0x002CEC84u)) ctx->f[12].f = 2.0f * ceilf(ctx->f[12].f * 0.5f);
 }
 
 /* Clock of the Flash menus and movies: whole VBLANKs of the frame's step ($f20) times 16 ms. That is no

@@ -1,6 +1,6 @@
 [package]
 name = "moh_launcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Launcher of the Medal of Honor: Vanguard PC port: disc image, settings and keys"
 license = "GPL-3.0-or-later"

@@ -75,6 +75,11 @@ ENTRY_HOOKS = {
     # A weapon starts its fire animation, from the hip or aimed (hle/kernel.c).
     0x002EA6D0: "hle_shot",
     0x002EA7C0: "hle_shot",
+    # Test aid MOH_SHOT_LOG: the kick of a shot is set, a bullet starts (hle/kernel.c).
+    0x001DDB10: "hle_log_kick",
+    0x001A5410: "hle_log_ray",
+    # A timer starts: some counted on frames of 1/30 s (hle/kernel.c).
+    0x002CC270: "hle_start_timer",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
     # The host uses it to capture the mouse and to hand over one frame of mouse motion.
     0x001EE670: "hle_player_input_tick",
@@ -120,6 +125,13 @@ MID_HOOKS = {
     0x002B454C: ("hle_ws_menu_text_width", "", "f0"),
     # Clock of the Flash menus: milliseconds of this frame just computed (hle/kernel.c).
     0x002AC870: ("hle_menu_clock", "f20", "r17"),
+    # Spread of the player's weapon (0x001E4BE0): turn rate of the view; growth by a shot, by a hit taken.
+    0x001E4D60: ("hle_spread_turn", "r17 f2", "f2"),
+    0x001E4F68: ("hle_spread_push", "r17 f0", "f0"),
+    0x001E4F7C: ("hle_spread_push", "r17 f0", "f0"),
+    # A script turns the player's view towards something: part of the way per frame, yaw and pitch.
+    0x001F95FC: ("hle_look_at_yaw", "f12", "f12"),
+    0x001F9670: ("hle_look_at_pitch", "f0", "f0"),
     # Movie start: scale and offset of the picture known. $s4 = 1 for the menu's backdrop; $f6 x $f5 = its size.
     0x002C054C: ("hle_ws_movie_place", "r20 f5 f6", "f21 f22 f23 f24"),
     # Cinematic bars: height in $s0.
@@ -144,6 +156,10 @@ SKIP_HOOKS = {
     0x002E8C98: "hle_repeat_fire",
     0x002E8D78: "hle_repeat_fire",
     0x002EA298: "hle_may_fire",
+    # A weapon fires a round (hle/kernel.c).
+    0x0019FF28: "hle_fire_round",
+    # Factor on the spread in the player's boost state, once per frame.
+    0x001F6598: "hle_boost_spread",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest

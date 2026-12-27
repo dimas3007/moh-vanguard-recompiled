@@ -37,7 +37,10 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
 ## Open points
 
 - The heaviest scenes stay near 60 fps on a busy PC, far from 180 (table above).
-- Above 60 fps: the rate of fire of soldiers and vehicles were not compared with 60.
+- The sights sit lower than the point of aim, 25 pixels of 1080 on the Thompson and 8 on the Garand. It is the same at 4:3, 30 fps and
+  with a gamepad, so it comes from the game's own data or from something older; there was no console to compare.
+- Fixed from the code, not seen in play: the rate of the machine gun when the player mounts it, the boost state, the scripted look-at
+  and the damage areas. Guns of vehicles were not measured. The rifles of soldiers fire about 5 to 15 % faster at 180 than at 30.
 - Not tested: a real XInput pad, and a second monitor.
 - In the multiplayer player setup and lobby the mouse works only in the place of player 1 (top left).
 - `tools/test/window_test.py` moves the real pointer and fails when somebody uses the PC meanwhile. It was not
@@ -212,6 +215,13 @@ Parts that counted frames, corrected in `hle/kernel.c`:
 - Jump height (`0x001E7328`): gravity is added in whole steps, so a jump rose 5 cm (6 %) higher at 60.
 - Automatic fire (`0x002EA298`, `0x002E8C98`, `0x002E8D78`): the pause between shots was rounded up to whole
   frames, which gave 10, 12 and 14 rounds a second at 30, 60 and 180. It keeps the 1/30 s of the PS2.
+- Two rounds per shot (`0x0019FF28`): the clips of the weapon and of the hands both ask for the round, 1/30 s apart
+  (the aimed BAR). Above 30 each made one, and the second left with the view kicked up, about 3 degrees high.
+- Pause of the other automatic weapons (same place): the interval plus one frame. Submachine guns of soldiers
+  fired 17 rounds a second at 180 instead of 11; the player's mounted machine gun works the same way.
+- Spread of the player's weapon (`0x001E4BE0`): turning the view widened it six times as much at 180, a shot hardly
+  at all; the boost state narrowed it per frame.
+- Scripted look-at (`0x001F9460`), clicks of an empty weapon and damage areas (`0x002CC270`).
 - Menu clock (`0x002AC870`): whole VBLANKs of the step times 16 ms, so no time passed at an even rate above
   60 and the menus stood still. The fraction is carried on.
 
@@ -224,10 +234,10 @@ what follows from them, differ between the two rates. Levels other than 1_1, 1_2
 
 Compared at 30, 60, 120 and 180 in virtual time (1_2): jump height above the ground (0.91, 0.92, 0.92 and
 0.90 m), 1.5 s of walking (4.44, 4.37, 4.55 and 4.50 m), turn for 500 mouse counts (equal at 60 and 180),
-rifle and submachine gun rounds (equal). At 60 and 180 the texts and scenes of the 1_1 opening come at the
+rifle and submachine gun rounds (equal; `tools/test/fire_test.py` compares weapons at any rate). At 60 and 180 the texts and scenes of the 1_1 opening come at the
 same VBLANKs; from 120 up the logo at boot is about half a second shorter. The motion blur of the jump mixes
 each frame with the one before, so its trail should be shorter at a higher rate (not measured). Not checked
-above 60: the rate of fire of soldiers, vehicles, and levels other than 1_1 and 1_2.
+above 60: the guns of vehicles, and levels other than 1_1, 1_2, 1_5, 1_6 and 1_8.
 
 ### Frame pacing
 
