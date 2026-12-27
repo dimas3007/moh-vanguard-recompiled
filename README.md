@@ -47,6 +47,12 @@ from start to end yet. The list of known problems is in [docs/STATUS.md](docs/ST
 - The program in a release contains the game's code translated for the PC, but none of its data files. It reads those from your
   disc image at every start, after checking it.
 
+## Licence
+
+The code of this project is under the [GNU General Public License, version 3 or later](LICENSE): you may use, change and
+share it, and what you share that is based on it has to be under the same licence, with its source. The licence does not cover
+the game, its code, data, names and trademarks.
+
 ## Architecture
 
 | Subsystem | Files | Description |

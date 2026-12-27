@@ -35,6 +35,9 @@ Saves are in the folder memcard, settings in moh.ini. To move to a newer version
 copy these two into its folder.
 If something goes wrong, moh.log and crash.log say what the game did.
 
+The code of the port is free software under the GNU General Public License 3 or later (LICENSE.txt). Its source:
+https://github.com/dimas3007/moh-vanguard-recompiled
+
 This is a fan project, not made or supported by Electronic Arts. The game and its names belong to their owners.
 """
 
@@ -163,6 +166,7 @@ def main():
         check_game(name, content[name])
     check_dlls(files)
     content['README.txt'] = README.format(version=version).replace('\n', '\r\n').encode()
+    content['LICENSE.txt'] = open(os.path.join(ROOT, 'LICENSE'), 'rb').read()
     content['THIRD-PARTY-NOTICES.txt'] = notices().encode()
     folder = 'VanguardPCPort-' + version
     out = os.path.join(ROOT, 'build', 'release', folder + '-win64.zip')
