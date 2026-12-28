@@ -76,8 +76,10 @@ ENTRY_HOOKS = {
     0x002EA6D0: "hle_shot",
     0x002EA7C0: "hle_shot",
     # Test aid MOH_SHOT_LOG: the kick of a shot is set, a bullet starts (hle/kernel.c).
-    0x001DDB10: "hle_log_kick",
     0x001A5410: "hle_log_ray",
+    0x0019F270: "hle_log_weapon",
+    # Test aid MOH_GIVE_WEAPON: the player's first gun is another one.
+    0x001E04C0: "hle_give_weapon",
     # A timer starts: some counted on frames of 1/30 s (hle/kernel.c).
     0x002CC270: "hle_start_timer",
     # Per-frame input update of a local player: runs in gameplay only, not in menus or pause.
@@ -125,10 +127,6 @@ MID_HOOKS = {
     0x002B454C: ("hle_ws_menu_text_width", "", "f0"),
     # Clock of the Flash menus: milliseconds of this frame just computed (hle/kernel.c).
     0x002AC870: ("hle_menu_clock", "f20", "r17"),
-    # Spread of the player's weapon (0x001E4BE0): turn rate of the view; growth by a shot, by a hit taken.
-    0x001E4D60: ("hle_spread_turn", "r17 f2", "f2"),
-    0x001E4F68: ("hle_spread_push", "r17 f0", "f0"),
-    0x001E4F7C: ("hle_spread_push", "r17 f0", "f0"),
     # A script turns the player's view towards something: part of the way per frame, yaw and pitch.
     0x001F95FC: ("hle_look_at_yaw", "f12", "f12"),
     0x001F9670: ("hle_look_at_pitch", "f0", "f0"),
@@ -158,8 +156,10 @@ SKIP_HOOKS = {
     0x002EA298: "hle_may_fire",
     # A weapon fires a round (hle/kernel.c).
     0x0019FF28: "hle_fire_round",
-    # Factor on the spread in the player's boost state, once per frame.
-    0x001F6598: "hle_boost_spread",
+    # The kick of a shot on the view of player $a0: $f12 up, $f13 back per second.
+    0x001DDB10: "hle_kick",
+    # Spread of the player's weapon, one frame of $f12 VBLANKs.
+    0x001E4BE0: "hle_spread",
 }
 
 # libc setjmp. A recompiled function cannot resume in the middle of its C body after the guest

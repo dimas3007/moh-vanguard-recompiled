@@ -35,6 +35,9 @@ const SETTINGS = [
     ['pause_unfocused', 'Pause when you leave the window', '', ON_OFF],
     ['key_prompts', 'Hints in the game show', '', [['1', 'Your keys'], ['0', 'PS2 buttons']]],
   ]],
+  ['Soldiers', [
+    ['npc_fire_rate', 'Submachine guns of soldiers', 'Rate of fire, friend and enemy', [['0.6', 'Slow, 7 rounds a second'], ['0.75', 'Normal, 8 to 9'], ['1', 'As on the PS2, 11']]],
+  ]],
   ['Gamepad', [
     ['pad_triggers', 'Fire and aim with', '', [['0', 'RB and LB'], ['1', 'RT and LT']]],
     ['pad_player', 'The gamepad is', 'For two players on one PC: keyboard against gamepad', [['1', 'Player 1'], ['2', 'Player 2']]],

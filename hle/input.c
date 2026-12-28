@@ -643,7 +643,11 @@ static void add_look(EEContext *ctx, uint32_t ret, float *pending) {
     *pending = 0.0f;
 }
 void hle_look_yaw(EEContext *ctx) { add_look(ctx, 0x001DC494u, &g_look_yaw); }
-void hle_look_pitch(EEContext *ctx) { add_look(ctx, 0x001DC4A0u, &g_look_pitch); }
+extern void moh_before_pitch(EEContext *ctx, uint32_t player); /* hle/kernel.c */
+void hle_look_pitch(EEContext *ctx) {
+    moh_before_pitch(ctx, ctx->r[4].u32[0]);
+    add_look(ctx, 0x001DC4A0u, &g_look_pitch);
+}
 
 /* Entry hook of the parachute update 0x001E94B8: $a0 = player, $f14 = look x, $f15 = look y. It adds
  * look * 0.75 * frame time to the view angles (0x001E97B8, 0x001E9824). */
@@ -668,7 +672,13 @@ void hle_player_move(EEContext *ctx) {
     uint32_t f;
     if (!p) return;
     memcpy(&f, p, 4);
-    if (!(f & F_AIMING)) return;
+    if (!(f & F_AIMING)) {
+        /* A reload puts the sights down and leaves the lean flag set while the aim key is held: walk. */
+        if (!(f & F_LEANING) || !g_kbm || g_lean_on) return;
+        f &= ~F_LEANING;
+        memcpy(p, &f, 4);
+        return;
+    }
     if (!g_kbm || g_lean_on) f |= F_LEANING;
     else {
         f &= ~F_LEANING;

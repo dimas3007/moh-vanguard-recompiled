@@ -694,7 +694,47 @@ static void log_bullet(EEContext *ctx) {
     printf("[BULLET] vb=%.3f w=%08X int=%d timer=%.3f rounds=%d mine=%d", g_game_vb, w, (int16_t)ee_rd32(ctx, w + 0x1D8u) == 0 ? 0 : (int)(int16_t)(ee_rd32(ctx, w + 0x1D8u) >> 16),
            rdf(ctx, w + 0x280u), (int)(int16_t)(ee_rd32(ctx, w + 0x278u) >> 16), p && ee_rd32(ctx, p + 0x218u) == w);
     if (p) printf(" pitch=%.6f yaw=%.6f back=%.6f kick=%.6f speed=%.6f flags=%08X", rdf(ctx, p + 0x110u), rdf(ctx, p + 0x12Cu), rdf(ctx, p + 0x17Cu), rdf(ctx, p + 0x178u), rdf(ctx, p + 0x174u), ee_rd32(ctx, p + 0x200u));
-    printf(" ra=%08X type=%08X\n", ctx->r[31].u32[0], ee_rd32(ctx, w + 0x1ECu));
+    printf(" ra=%08X type=%08X bits=%08X\n", ctx->r[31].u32[0], ee_rd32(ctx, w + 0x1ECu), ee_rd32(ctx, w + 0x2E0u));
+}
+/* Entry hook of 0x001E04C0(player, name hash, rounds): a weapon goes into the player's hands. MOH_GIVE_WEAPON=PlayerKar98 or a hash in hex;
+ * MOH_WEAPON_NAMES=<file>: print those of its lines ("hash name") that the level has loaded. */
+static uint32_t weapon_known(EEContext *ctx, uint32_t name) {
+    EECpuSave sv;
+    EE_CPU_SAVE(ctx, sv);
+    ctx->r[4].u64[0] = (uint64_t)(int64_t)(int32_t)name;
+    moh_dispatch(ctx, 0x001BC4B0u);
+    uint32_t v = ctx->r[2].u32[0];
+    EE_CPU_RESTORE(ctx, sv);
+    return v;
+}
+static uint32_t name_hash(const char *s) {
+    uint32_t v = 0xFFFFFFFFu;
+    for (; *s; s++) { v ^= (uint8_t)*s; for (int b = 0; b < 8; b++) v = (v >> 1) ^ (0xEDB88320u & (0u - (v & 1u))); }
+    return ~v;
+}
+void hle_give_weapon(EEContext *ctx) {
+    static int listed;
+    if (!shot_log()) return;
+    const char *names = getenv("MOH_WEAPON_NAMES"), *give = getenv("MOH_GIVE_WEAPON");
+    uint32_t old = ctx->r[5].u32[0];
+    printf("[GIVE] ra=%08X object=%08X name=%08X a2=%08X owner=%08X\n", ctx->r[31].u32[0], ctx->r[4].u32[0], old, ctx->r[6].u32[0], ctx->r[7].u32[0]);
+    if (names && !listed++) {
+        FILE *f = fopen(names, "r");
+        char line[128], name[100];
+        uint32_t h;
+        while (f && fgets(line, sizeof(line), f))
+            if (sscanf(line, "%x %99s", &h, name) == 2) { uint32_t v = weapon_known(ctx, h); if (v) printf("[KNOWN] %08X %s at %08X\n", h, name, v); }
+        if (f) fclose(f);
+    }
+    if (give && old != name_hash("PlayerFrag") && old != name_hash("PlayerStick") && old != name_hash("MPPlayerFrag") && old != name_hash("MPPlayerStick")) {
+        uint32_t h = strlen(give) == 8 && strspn(give, "0123456789ABCDEF") == 8 ? (uint32_t)strtoul(give, NULL, 16) : name_hash(give);
+        if (weapon_known(ctx, h)) ctx->r[5].u64[0] = (uint64_t)(int64_t)(int32_t)h;
+        else printf("[GIVE] %s is not loaded here\n", give);
+    }
+}
+void hle_log_weapon(EEContext *ctx) { /* weapon $a0 is made from $a1 = { name hash, properties, owner } */
+    if (shot_log()) printf("[WEAPON] w=%08X name=%08X owner=%08X ra=%08X sp0=%08X\n", ctx->r[4].u32[0], ee_rd32(ctx, ctx->r[5].u32[0]),
+                           ee_rd32(ctx, ctx->r[5].u32[0] + 8u), ctx->r[31].u32[0], ee_rd32(ctx, ctx->r[29].u32[0]));
 }
 void hle_log_ray(EEContext *ctx) { /* $a4: start, direction of a new bullet */
     if (!shot_log()) return;
@@ -704,9 +744,113 @@ void hle_log_ray(EEContext *ctx) { /* $a4: start, direction of a new bullet */
     printf("[RAY] vb=%.3f from=(%.3f,%.3f,%.3f) player=(%.3f,%.3f,%.3f) up=%.5f yaw=%.5f\n", g_game_vb, rdf(ctx, r), rdf(ctx, r + 4), rdf(ctx, r + 8),
            p ? rdf(ctx, p + 0x90u) : 0.0f, p ? rdf(ctx, p + 0x94u) : 0.0f, p ? rdf(ctx, p + 0x98u) : 0.0f, atan2(z, sqrt(x * x + y * y)), atan2(y, x));
 }
-void hle_log_kick(EEContext *ctx) {
-    if (!shot_log()) return;
-    printf("[KICK] vb=%.3f p=%08X up=%.6f down=%.6f ra=%08X pitch=%.6f\n", g_game_vb, ctx->r[4].u32[0], ctx->f[12].f, ctx->f[13].f, ctx->r[31].u32[0], rdf(ctx, ctx->r[4].u32[0] + 0x110u));
+
+/* Spread of the player's weapon, 0x001E4BE0($a0 = player, $f12 = VBLANKs of this frame). It is made for steps of
+ * 1/30 s: the target jumps for one frame with the kick of a shot, then with the shot itself; it is divided by the
+ * step, pulled below the weapon's minimum while aiming, and only the result is limited. With shorter steps the
+ * kick won against the pull: an aimed Kar98 spread its shots twice as wide at 180 fps. So it runs in steps of 2
+ * VBLANKs here too, at once in the frame of a kick or a shot, and then rests for the time it is ahead. */
+static struct Aim { uint32_t player; float ahead, time, turn, pitch; int counted; float up, down; double at; } g_aim[4];
+static struct Aim *aim_of(uint32_t player) {
+    static unsigned next;
+    for (int i = 0; i < 4; i++) if (g_aim[i].player == player) return &g_aim[i];
+    struct Aim *a = &g_aim[next++ & 3u];
+    memset(a, 0, sizeof(*a));
+    a->player = player;
+    a->at = -1.0;
+    return a;
+}
+static void wrf(EEContext *ctx, uint32_t a, float f) { uint32_t u; memcpy(&u, &f, 4); ee_wr32(ctx, a, u); }
+static uint32_t gun_of(EEContext *ctx, uint32_t player) {
+    uint32_t gun = ee_rd32(ctx, player + 0x218u);
+    return gun ? ee_rd32(ctx, gun + 0x113Cu) : 0;
+}
+static int g_inside; /* the guest function itself is wanted, not its hook */
+static void call_inside(EEContext *ctx, uint32_t fn, uint32_t a0, float f12, float f13) {
+    EECpuSave sv;
+    EE_CPU_SAVE(ctx, sv);
+    ctx->r[4].u64[0] = (uint64_t)(int64_t)(int32_t)a0;
+    ctx->f[12].f = f12;
+    ctx->f[13].f = f13;
+    g_inside++;
+    moh_dispatch(ctx, fn);
+    g_inside--;
+    EE_CPU_RESTORE(ctx, sv);
+}
+/* One step of 2 VBLANKs, with the turn of the view since the last one as it would be in such a step. */
+static void spread_step(EEContext *ctx, struct Aim *a, float kick) {
+    uint32_t p = a->player;
+    float step = rdf(ctx, p + 0x10Cu), rate = rdf(ctx, p + 0x128u), frame = rdf(ctx, p + 0x210u);
+    wrf(ctx, p + 0x10Cu, (a->time > 0.0f ? a->pitch * 2.0f / a->time : 0.0f) + kick);
+    wrf(ctx, p + 0x128u, a->time > 0.0f ? a->turn / a->time : 0.0f);
+    wrf(ctx, p + 0x210u, 2.0f);
+    call_inside(ctx, 0x001E4BE0u, p, 2.0f, 0.0f);
+    wrf(ctx, p + 0x10Cu, step);
+    wrf(ctx, p + 0x128u, rate);
+    wrf(ctx, p + 0x210u, frame);
+    a->time = a->turn = a->pitch = 0.0f;
+    a->ahead = a->ahead > 2.0f ? 4.0f : a->ahead + 2.0f;
+}
+int hle_spread(EEContext *ctx) {
+    float dt = ctx->f[12].f;
+    if (g_inside || g_moh_fps <= 30) return 0;
+    uint32_t p = ctx->r[4].u32[0], weapon = gun_of(ctx, p);
+    struct Aim *a = aim_of(p);
+    float step = rdf(ctx, p + 0x10Cu), kick = 0.0f;
+    if (a->counted && !(rdf(ctx, p + 0x178u) > 0.0f)) { /* the kick is in this frame's pitch step, but in the spread since the shot */
+        kick = fminf(a->up, fmaxf(step, 0.0f)); /* less at the limit of the view */
+        a->counted = 0;
+    }
+    a->time += dt;
+    a->turn += rdf(ctx, p + 0x128u) * dt;
+    a->pitch += step - kick;
+    a->ahead -= dt;
+    if (!(dt < 2.0f)) {
+        a->ahead = a->time = a->turn = a->pitch = 0.0f;
+        if (kick == 0.0f) return 0;
+        wrf(ctx, p + 0x10Cu, step - kick);
+        call_inside(ctx, 0x001E4BE0u, p, dt, 0.0f);
+        wrf(ctx, p + 0x10Cu, step);
+        return 1;
+    }
+    if ((weapon && (ee_rd32(ctx, weapon + 0x2E0u) & 8u)) || a->ahead <= -1.99f) spread_step(ctx, a, 0.0f); /* 8: fired in the frame before */
+    return 1;
+}
+
+/* The kick of a shot. The animation asks for the round up to 1/30 s after the shot has started (Kar98, StG 44), the
+ * kick comes at once. At 30 both are in one frame, and the round leaves along the view that is on the screen. With
+ * shorter frames every round of a Kar98 left with the view kicked up, 4 degrees high. So the kick waits for the
+ * round, at most those 1/30 s. The spread counts it before the round leaves, as at 30. */
+static void give_kick(EEContext *ctx, struct Aim *a) {
+    a->at = -1.0;
+    call_inside(ctx, 0x001DDB10u, a->player, a->up, a->down);
+    a->up = rdf(ctx, a->player + 0x178u); /* scaled for the stance; the next pitch update adds it to the view */
+    a->counted = 1;
+    /* +0x144: the pitch has limits, +0x14C is the upper one: the view goes no further, nor does the spread. */
+    float room = ee_rd32(ctx, a->player + 0x144u) ? rdf(ctx, a->player + 0x14Cu) - rdf(ctx, a->player + 0x110u) : a->up;
+    spread_step(ctx, a, fminf(a->up, fmaxf(room, 0.0f)));
+}
+int hle_kick(EEContext *ctx) {
+    if (g_inside) return 0;
+    uint32_t p = ctx->r[4].u32[0];
+    if (shot_log()) printf("[KICK] vb=%.3f p=%08X up=%.6f down=%.6f ra=%08X pitch=%.6f\n", g_game_vb, p, ctx->f[12].f, ctx->f[13].f, ctx->r[31].u32[0], rdf(ctx, p + 0x110u));
+    if (g_moh_fps <= 30 || !(g_game_vb - g_game_vb_last < 2.0)) return 0;
+    struct Aim *a = aim_of(p);
+    a->up = ctx->f[12].f;
+    a->down = ctx->f[13].f;
+    a->at = g_game_vb;
+    return 1;
+}
+/* The pitch update 0x001DBEB0 of a player starts (hle/input.c). */
+void moh_before_pitch(EEContext *ctx, uint32_t player) {
+    struct Aim *a = aim_of(player);
+    if (a->at < 0.0 || g_game_vb - a->at < 1.9995) return;
+    if (g_game_vb - a->at < 10.0) give_kick(ctx, a); /* no round came */
+    else a->at = -1.0;                               /* from before a restart or a locked view */
+}
+/* Weapon $w fires a round now. */
+static void kick_for_round(EEContext *ctx, uint32_t w) {
+    for (int i = 0; i < 4; i++) if (g_aim[i].player && g_aim[i].at >= 0.0 && gun_of(ctx, g_aim[i].player) == w) give_kick(ctx, &g_aim[i]);
 }
 
 /* 0x0019FF28: weapon $a0 fires a round. Two things in the weapon code count on frames of 1/30 s:
@@ -734,8 +878,9 @@ int hle_fire_round(EEContext *ctx) {
     double past = g_game_vb - last[i].at, dt = g_game_vb - g_game_vb_last;
     if (g_moh_fps > 30 && past >= 0.0 && past < 1.9995) return 1;
     last[i].at = g_game_vb;
+    kick_for_round(ctx, w);
     log_bullet(ctx);
-    const uint32_t MOUNTED = 0x8EE65D66u;
+    const uint32_t MOUNTED = 0x8EE65D66u; /* MG 42 */
     double frames = ctx->r[31].u32[0] == 0x0019FCC8u || ee_rd32(ctx, w + 0x1ECu) == MOUNTED ? 1.0 : 2.7;
     if (player_weapon(ctx, w)) frames = 0.0;
     if (g_moh_fps > 30 && dt < 2.0 && frames > 0.0) {
@@ -744,25 +889,18 @@ int hle_fire_round(EEContext *ctx) {
         memcpy(&u, &t, 4);
         ee_wr32(ctx, w + 0x280u, u);
     }
+    /* npc_fire_rate: submachine guns of soldiers. The MG 42 stays as it is. */
+    static float slower = -1.0f;
+    if (slower < 0.0f) {
+        float rate = moh_cfg_float("npc_fire_rate", 0.75f);
+        slower = rate >= 0.3f && rate < 1.0f ? 1.0f / rate - 1.0f : 0.0f;
+    }
+    int interval = (int16_t)(ee_rd32(ctx, w + 0x1D8u) >> 16); /* 3 for submachine guns, 25 and more for rifles */
+    if (slower > 0.0f && ctx->r[31].u32[0] == 0x0019FCC8u && interval < 10 && ee_rd32(ctx, w + 0x1ECu) != MOUNTED)
+        wrf(ctx, w + 0x280u, rdf(ctx, w + 0x280u) + ((float)interval + 2.0f) * slower);
     return 0;
 }
 
-/* Spread of the player's weapon, 0x001E4BE0: once per frame it goes 8 * time step of the way to a target.
- * Two of its inputs are divided or multiplied by the time step wrongly. */
-static float steps30(EEContext *ctx, uint32_t player) { /* this frame's length in frames of 1/30 s */
-    float dt = rdf(ctx, player + 0x210u);
-    return g_moh_fps > 30 && dt > 0.0f && dt < 2.0f ? dt * 0.5f : 1.0f;
-}
-/* $f2 = how fast the view turns, in radians per second. The game divides it by the time step as if it were
- * the turn of one frame: at 180 fps turning spread the shots six times as much. */
-void hle_spread_turn(EEContext *ctx) { ctx->f[2].f *= steps30(ctx, ctx->r[17].u32[0]); }
-/* $f0 = what a shot adds to the target, for one frame only: with short frames next to nothing. */
-void hle_spread_push(EEContext *ctx) { ctx->f[0].f /= steps30(ctx, ctx->r[17].u32[0]); }
-/* $a0 = player + 0x1484. */
-int hle_boost_spread(EEContext *ctx) {
-    ctx->f[0].f = powf(0.75f, steps30(ctx, ctx->r[4].u32[0] - 0x1484u));
-    return 1;
-}
 /* The view goes a tenth of the way to its target per frame. */
 static float look_at_part(EEContext *ctx) {
     float dt = rdf(ctx, 0x004F0458u);

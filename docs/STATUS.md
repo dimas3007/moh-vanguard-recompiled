@@ -41,6 +41,11 @@ With the software renderer 1_1 reaches about 39 fps and 1_2 about 28.
   with a gamepad, so it comes from the game's own data or from something older; there was no console to compare.
 - Fixed from the code, not seen in play: the rate of the machine gun when the player mounts it, the boost state, the scripted look-at
   and the damage areas. Guns of vehicles were not measured. The rifles of soldiers fire about 5 to 15 % faster at 180 than at 30.
+- Guns of the player compared at 30 and 180: Kar98, M1 Garand, Thompson, MP40, StG 44, BAR, MG 42, bazooka. Not reached by the test: the pistol
+  and the weapons that exist in multiplayer only.
+- Soldiers fire automatic weapons at 0.75 of the original rate (`npc_fire_rate`), by choice: at 1 it is 11 rounds a second at every frame rate,
+  as the game does at 30.
+- Wish: multiplayer over the internet (input lockstep of the split-screen match, relay on a server). Not started.
 - Not tested: a real XInput pad, and a second monitor.
 - In the multiplayer player setup and lobby the mouse works only in the place of player 1 (top left).
 - `tools/test/window_test.py` moves the real pointer and fails when somebody uses the PC meanwhile. It was not
@@ -219,8 +224,11 @@ Parts that counted frames, corrected in `hle/kernel.c`:
   (the aimed BAR). Above 30 each made one, and the second left with the view kicked up, about 3 degrees high.
 - Pause of the other automatic weapons (same place): the interval plus one frame. Submachine guns of soldiers
   fired 17 rounds a second at 180 instead of 11; the player's mounted machine gun works the same way.
-- Spread of the player's weapon (`0x001E4BE0`): turning the view widened it six times as much at 180, a shot hardly
-  at all; the boost state narrowed it per frame.
+- Kick before the round (`0x001DDB10`): the clips of the Kar98 and the StG 44 ask for the round 1/30 s after the shot has
+  started, the kick came at once. Above 30 every round of theirs left with the view kicked up, about 4 degrees high. The
+  kick now waits for the round.
+- Spread of the player's weapon (`0x001E4BE0`): runs in steps of 1/30 s, and at once in the frame of a shot. With short steps
+  an aimed Kar98 spread its shots twice as wide, turning the view widened any gun six times as much, a shot hardly at all.
 - Scripted look-at (`0x001F9460`), clicks of an empty weapon and damage areas (`0x002CC270`).
 - Menu clock (`0x002AC870`): whole VBLANKs of the step times 16 ms, so no time passed at an even rate above
   60 and the menus stood still. The fraction is carried on.

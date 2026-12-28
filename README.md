@@ -178,6 +178,7 @@ The window build writes `moh.ini` next to the exe on its first start, with every
 | `window_size` | `1600x900` | picture area of the window at start |
 | `fullscreen` | `1` | `0` = start in a window |
 | `backend` | `auto` | `vulkan`, `dx12`, or `gdi` (no GPU, software renderer; also used when no GPU API starts) |
+| `npc_fire_rate` | `0.75` | submachine guns of soldiers, friend and enemy: `1` = as on the PS2, about 11 rounds a second; `0.3` is the slowest; the MG 42 stays as it is |
 | `sensitivity`, `aim_sensitivity` | `1.0` | mouse speed; one mouse count turns 0.0012 radian (0.069 degrees) at any frame rate, times the look speed option of the game and, when aiming, times the zoom |
 | `invert_y` | `0` | `1` = mouse forward looks down |
 | `aim_toggle`, `sprint_toggle` | `0` | `1` = press instead of hold |

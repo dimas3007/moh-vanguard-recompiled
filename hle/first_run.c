@@ -26,6 +26,9 @@ static const char *const TEXT[] = {
     "# window_size = 1600x900  # size of the window at start\n"
     "# fullscreen = 1          # 0 = start in a window (F11 and Alt+Enter change it any time)\n"
     "\n",
+    "# ---- Soldiers ----\n"
+    "# npc_fire_rate = 0.75    # submachine guns of soldiers: 1 = as on the PS2 (11 rounds a second), down to 0.3\n"
+    "\n"
     "# ---- Mouse and aiming ----\n"
     "# sensitivity = 1.0       # mouse speed; 1.0 turns 0.069 degrees per mouse count\n"
     "# aim_sensitivity = 1.0   # times this while aiming (the zoom is already taken into account)\n"
